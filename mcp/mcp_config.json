@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "openscreen": {
+      "command": "C:/Program Files/OpenScreen/openscreen.exe",
+      "args": ["--mcp"]
+    }
+  }
+}

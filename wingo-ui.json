@@ -1,0 +1,183 @@
+{
+  "$schema": "https://wingo-ui.com/schema/wingo-ui.json",
+  "registry": "https://wingo-ui.com",
+  "framework": "vite",
+  "tsx": true,
+  "srcDir": true,
+  "aliases": {
+    "ui": "@/components/ui",
+    "blocks": "@/components/blocks",
+    "hooks": "@/hooks",
+    "lib": "@/lib",
+    "utils": "@/lib/utils"
+  },
+  "css": "src/index.css",
+  "packageManager": "npm",
+  "items": {
+    "badge": {
+      "version": "1.0.0",
+      "hash": "sha256-d10ef26df1b93f13d452",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.043Z",
+      "files": {
+        "src/components/ui/badge.tsx": {
+          "sha256": "d1686fc7db6b87e5b156fe3514ea9c84ee1c0b25ba1075bbfcc2fd6a92e5278d"
+        }
+      }
+    },
+    "button": {
+      "version": "1.0.0",
+      "hash": "sha256-adf1989c7690f4cf550c",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.040Z",
+      "files": {
+        "src/components/ui/button.tsx": {
+          "sha256": "20c6b6a680528c00a7c8409aa58e4b39a0a4b9596382dea71dc95c6b34c636ba"
+        }
+      }
+    },
+    "field": {
+      "version": "1.0.1",
+      "hash": "sha256-06b380b56f9af092a516",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.041Z",
+      "files": {
+        "src/components/ui/field.tsx": {
+          "sha256": "eb443adcf887f30440d70d53c0b63de3c718e256a8c1a00935129b1bf7652e4f"
+        }
+      }
+    },
+    "kbd": {
+      "version": "1.0.0",
+      "hash": "sha256-b28683c505cda5c1d7d9",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.044Z",
+      "files": {
+        "src/components/ui/kbd.tsx": {
+          "sha256": "9bf5dc35795bffab55062c352b9dfae4b4d6790911253e9383dae35bc9d5cfa0"
+        }
+      }
+    },
+    "motion": {
+      "version": "1.1.0",
+      "hash": "sha256-fc27e081a01f44096b81",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.039Z",
+      "files": {
+        "src/lib/motion.ts": {
+          "sha256": "a19b0d035d57037958bed49d355cf26283065a9512472d055f9fa3932a44665b"
+        }
+      }
+    },
+    "segmented-control": {
+      "version": "1.0.0",
+      "hash": "sha256-cd97ae3322de9f9c84cf",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.045Z",
+      "files": {
+        "src/components/ui/segmented-control.tsx": {
+          "sha256": "cda0570911e17e3e3eab51aeff2ad4d4b9134ff9a430f7b7f32772f7ddfaf19e"
+        }
+      }
+    },
+    "spinner": {
+      "version": "1.0.0",
+      "hash": "sha256-fe2945819ab5e98a8a5b",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.042Z",
+      "files": {
+        "src/components/ui/spinner.tsx": {
+          "sha256": "ee3cc03347eac41ece3dc2a2719389ead0e98760962516b3fab9b1fe6ea46699"
+        }
+      }
+    },
+    "switch": {
+      "version": "1.0.1",
+      "hash": "sha256-47bb342e9393cf70b4e7",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.042Z",
+      "files": {
+        "src/components/ui/switch.tsx": {
+          "sha256": "9531450db6b96e5adf85aecd246cb32e99313d11119609d7511a5f0e5a9d53c9"
+        }
+      }
+    },
+    "tones": {
+      "version": "1.0.0",
+      "hash": "sha256-50919db9ac22b6056215",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.039Z",
+      "files": {
+        "src/lib/tones.ts": {
+          "sha256": "30e9db7bec6ce24e0c41a14ae4ffae9dc28338e6f1770845a47fd78c9d8a6757"
+        }
+      }
+    },
+    "tooltip": {
+      "version": "1.0.1",
+      "hash": "sha256-ac6edf63c115ac8e9e44",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.045Z",
+      "files": {
+        "src/components/ui/tooltip.tsx": {
+          "sha256": "0ea0061e42ed31e72422520267ab2dc33a1a2f4e9f07178ea3eb05acc2955660"
+        }
+      }
+    },
+    "ui-config": {
+      "version": "1.0.0",
+      "hash": "sha256-cad4f717267d4c78f934",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.040Z",
+      "files": {
+        "src/lib/ui-config.tsx": {
+          "sha256": "b8963eb237e5d4e856d42c9c939580cae7b16a2990478c7d5fefaad901855c50"
+        }
+      }
+    },
+    "use-controllable-state": {
+      "version": "1.0.0",
+      "hash": "sha256-647c54f84758256d2ef3",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.042Z",
+      "files": {
+        "src/hooks/use-controllable-state.ts": {
+          "sha256": "252ab07d8cb70186499dafb901d97326bda9aea30486b295a4731e0513523311"
+        }
+      }
+    },
+    "use-long-press": {
+      "version": "1.0.0",
+      "hash": "sha256-9141a5ac9a0a9f7a3b72",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.044Z",
+      "files": {
+        "src/hooks/use-long-press.ts": {
+          "sha256": "c9da618cf96fbf4f03d99a8ab21b6faf5913b98d165fb9beefe125388f62a708"
+        }
+      }
+    },
+    "use-media-query": {
+      "version": "1.0.0",
+      "hash": "sha256-7b34686867b45bbf38f1",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.036Z",
+      "files": {
+        "src/hooks/use-media-query.ts": {
+          "sha256": "725141918e1d3caeea779f26b6274b9463802ab3811c49b1921c6e56f3411cfb"
+        }
+      }
+    },
+    "use-shortcut": {
+      "version": "1.0.0",
+      "hash": "sha256-63415a7565ddd9125c6b",
+      "access": "free",
+      "installedAt": "2026-12-02T15:10:22.043Z",
+      "files": {
+        "src/hooks/use-shortcut.ts": {
+          "sha256": "f64f439e418acee45dc5395cafc27a2928ce13210ee5d3f6ad919ff457e6cf76"
+        }
+      }
+    }
+  }
+}

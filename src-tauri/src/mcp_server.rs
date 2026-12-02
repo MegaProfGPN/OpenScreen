@@ -1,0 +1,464 @@
+use crate::mcp_bridge::BRIDGE_ADDR;
+use crate::win32_apps::enumerate_detected_apps;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+pub const PROTOCOL_VERSION: &str = "2024-11-05";
+pub const SERVER_NAME: &str = "openscreen";
+pub const SERVER_VERSION: &str = "0.1.0";
+
+#[derive(Debug, Deserialize)]
+pub struct JsonRpcRequest {
+    #[allow(dead_code)]
+    pub jsonrpc: Option<String>,
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: &'static str,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonRpcError {
+    pub code: i32,
+    pub message: String,
+}
+
+pub fn tool_definitions() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "openscreen_launch",
+                "description": "Launch the OpenScreen desktop app if it is not already running and verify connection.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "openscreen_status",
+                "description": "Get live OpenScreen status: redaction live state, capture bypass (WDA_EXCLUDEFROMCAPTURE), Panic Blackout, Safe Screen window status, and all active rules.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "openscreen_list_detected_apps",
+                "description": "List all visible desktop applications and browser windows currently open on this Windows device (WhatsApp, YouTube tabs, Discord, VS Code, etc.).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "openscreen_set_app_rule",
+                "description": "Protect or unprotect a specific app or browser tab in OpenScreen using Blur, Cover, or Hide mode.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "description": "App or tab keyword to protect, e.g. 'whatsapp', 'youtube', 'discord', 'telegram', 'chrome'."
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["blur", "cover", "hide"],
+                            "description": "Redaction mode shown to the audience on Safe Screen."
+                        },
+                        "enabled": {
+                            "type": "boolean",
+                            "description": "True to activate protection, false to disable it."
+                        },
+                        "match_type": {
+                            "type": "string",
+                            "enum": ["process", "title"],
+                            "description": "Optional matching strategy when creating a new rule: 'process' for desktop apps or 'title' for browser tabs."
+                        }
+                    },
+                    "required": ["target", "mode", "enabled"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "openscreen_set_ocr",
+                "description": "Toggle local offline OCR secret detection for API keys/tokens (sk-..., ghp_..., AIza..., JWT) and/or currency balances (Rp, $).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "api_keys": {
+                            "type": "boolean",
+                            "description": "Enable or disable automatic blurring of API keys and tokens."
+                        },
+                        "balances": {
+                            "type": "boolean",
+                            "description": "Enable or disable automatic blurring of currency balances."
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "openscreen_set_capture_bypass",
+                "description": "Enable or disable WDA_EXCLUDEFROMCAPTURE on the OpenScreen flyout so only the local user sees OpenScreen during recording or screen sharing.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {
+                            "type": "boolean",
+                            "description": "True to hide OpenScreen from Zoom, OBS, Discord, and Windows screen capture."
+                        }
+                    },
+                    "required": ["enabled"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "openscreen_set_panic_blackout",
+                "description": "Instantly black out or uncover the Safe Screen audience feed.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {
+                            "type": "boolean",
+                            "description": "True to black out Safe Screen immediately, false to resume."
+                        }
+                    },
+                    "required": ["enabled"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "openscreen_set_safe_screen",
+                "description": "Open or close the shareable 'OpenScreen Safe Screen' mirror window used for Share Window in Zoom, Discord, Google Meet, or OBS.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "open": {
+                            "type": "boolean",
+                            "description": "True to open/focus Safe Screen window, false to close it."
+                        }
+                    },
+                    "required": ["open"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "openscreen_set_live",
+                "description": "Start or pause the live OpenScreen privacy redaction engine.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "live": {
+                            "type": "boolean",
+                            "description": "True to keep redaction active, false to pause."
+                        }
+                    },
+                    "required": ["live"],
+                    "additionalProperties": false
+                }
+            }
+        ]
+    })
+}
+
+pub fn tool_ok(data: Value) -> Value {
+    let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false
+    })
+}
+
+pub fn tool_err(message: String) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "isError": true
+    })
+}
+
+/// Core JSON-RPC 2.0 router shared by BOTH `openscreen.exe --mcp` (stdio)
+/// and `POST http://127.0.0.1:17420/mcp` (Streamable HTTP inside the live GUI app).
+pub fn handle_jsonrpc_with<F>(line: &str, mut exec_tool: F) -> Option<JsonRpcResponse>
+where
+    F: FnMut(&str, &Value) -> Result<Value, String>,
+{
+    let req: JsonRpcRequest = match serde_json::from_str(line) {
+        Ok(r) => r,
+        Err(err) => {
+            return Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: Value::Null,
+                result: None,
+                error: Some(JsonRpcError {
+                    code: -32700,
+                    message: format!("Parse error: {err}"),
+                }),
+            });
+        }
+    };
+
+    // Notifications (no id) require no response per JSON-RPC 2.0 / MCP spec
+    let id = req.id?;
+
+    match req.method.as_str() {
+        "initialize" => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": SERVER_NAME,
+                    "version": SERVER_VERSION
+                }
+            })),
+            error: None,
+        }),
+        "ping" => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({})),
+            error: None,
+        }),
+        "tools/list" => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(tool_definitions()),
+            error: None,
+        }),
+        "tools/call" => {
+            let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let tool_result = match exec_tool(name, &args) {
+                Ok(val) => tool_ok(val),
+                Err(msg) => tool_err(msg),
+            };
+            Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(tool_result),
+                error: None,
+            })
+        }
+        method => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32601,
+                message: format!("Method not found: {method}"),
+            }),
+        }),
+    }
+}
+
+fn call_local_gui_bridge(payload: Value) -> Result<Value, String> {
+    let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let mut stream = TcpStream::connect_timeout(
+        &BRIDGE_ADDR
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?,
+        Duration::from_millis(600),
+    )
+    .map_err(|_| {
+        "OpenScreen GUI is not running. Call `openscreen_launch` first or open openscreen.exe."
+            .to_string()
+    })?;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let req = format!(
+        "POST /command HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    let json_body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
+
+    let parsed: Value = serde_json::from_str(json_body)
+        .map_err(|e| format!("Invalid response from OpenScreen bridge: {e}"))?;
+
+    if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(parsed.get("data").cloned().unwrap_or(Value::Null))
+    } else {
+        let msg = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown OpenScreen bridge error");
+        Err(msg.to_string())
+    }
+}
+
+fn locate_self_exe() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("OPENSCREEN_EXE") {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    std::env::current_exe().ok()
+}
+
+fn launch_gui_instance() -> Result<Value, String> {
+    if let Ok(status) = call_local_gui_bridge(json!({ "action": "status" })) {
+        return Ok(json!({
+            "launched": false,
+            "alreadyRunning": true,
+            "status": status
+        }));
+    }
+
+    let exe =
+        locate_self_exe().ok_or_else(|| "Could not resolve openscreen.exe path".to_string())?;
+
+    // Spawn the SAME binary without `--mcp` so it opens the desktop flyout GUI.
+    Command::new(&exe)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {}: {e}", exe.display()))?;
+
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Ok(status) = call_local_gui_bridge(json!({ "action": "status" })) {
+            return Ok(json!({
+                "launched": true,
+                "alreadyRunning": false,
+                "exePath": exe.display().to_string(),
+                "status": status
+            }));
+        }
+    }
+
+    Ok(json!({
+        "launched": true,
+        "exePath": exe.display().to_string(),
+        "note": "GUI process spawned; localhost bridge is still starting."
+    }))
+}
+
+fn execute_stdio_tool(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "openscreen_launch" => launch_gui_instance(),
+        "openscreen_status" => call_local_gui_bridge(json!({ "action": "status" })),
+        "openscreen_list_detected_apps" => {
+            match call_local_gui_bridge(json!({ "action": "list_detected_apps" })) {
+                Ok(data) => Ok(data),
+                Err(_) => {
+                    let apps = enumerate_detected_apps(std::process::id());
+                    Ok(json!({
+                        "source": "direct_win32",
+                        "openscreenRunning": false,
+                        "count": apps.len(),
+                        "apps": apps
+                    }))
+                }
+            }
+        }
+        "openscreen_set_app_rule" => call_local_gui_bridge(json!({
+            "action": "set_app_rule",
+            "target": args.get("target").and_then(Value::as_str).unwrap_or(""),
+            "mode": args.get("mode").and_then(Value::as_str).unwrap_or("blur"),
+            "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            "match_type": args.get("match_type").and_then(Value::as_str)
+        })),
+        "openscreen_set_ocr" => call_local_gui_bridge(json!({
+            "action": "set_ocr",
+            "api_keys": args.get("api_keys").and_then(Value::as_bool),
+            "balances": args.get("balances").and_then(Value::as_bool)
+        })),
+        "openscreen_set_capture_bypass" => call_local_gui_bridge(json!({
+            "action": "set_capture_bypass",
+            "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+        })),
+        "openscreen_set_panic_blackout" => call_local_gui_bridge(json!({
+            "action": "set_panic_blackout",
+            "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+        })),
+        "openscreen_set_safe_screen" => call_local_gui_bridge(json!({
+            "action": "set_safe_screen",
+            "open": args.get("open").and_then(Value::as_bool).unwrap_or(true)
+        })),
+        "openscreen_set_live" => call_local_gui_bridge(json!({
+            "action": "set_live",
+            "live": args.get("live").and_then(Value::as_bool).unwrap_or(true)
+        })),
+        other => Err(format!("Unknown OpenScreen MCP tool: {other}")),
+    }
+}
+
+/// Runs the MCP JSON-RPC 2.0 stdio loop when invoked as `openscreen.exe --mcp`.
+pub fn run_stdio_server() {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(resp) = handle_jsonrpc_with(trimmed, execute_stdio_tool) {
+            if let Ok(serialized) = serde_json::to_string(&resp) {
+                let _ = writeln!(stdout, "{serialized}");
+                let _ = stdout.flush();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_initialize_handshake_response() {
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let resp = handle_jsonrpc_with(req, |_, _| Ok(json!({}))).expect("initialize response");
+        assert!(resp.error.is_none());
+        let res = resp.result.unwrap();
+        assert_eq!(res["serverInfo"]["name"], "openscreen");
+        assert_eq!(res["protocolVersion"], PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn test_tools_list_exposes_all_nine_tools() {
+        let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+        let resp = handle_jsonrpc_with(req, |_, _| Ok(json!({}))).expect("tools/list response");
+        assert_eq!(resp.result.unwrap()["tools"].as_array().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn test_notification_returns_none() {
+        let req = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert!(handle_jsonrpc_with(req, |_, _| Ok(json!({}))).is_none());
+    }
+}
