@@ -8,18 +8,25 @@ import {
   IconBrandWhatsapp,
   IconBrandYoutube,
   IconBroadcast,
+  IconCheck,
   IconChevronDown,
   IconClockShield,
   IconCode,
   IconDeviceDesktop,
+  IconDotsVertical,
   IconDualScreen,
   IconEye,
   IconEyeOff,
   IconKey,
+  IconKeyboard,
+  IconMinus,
+  IconPin,
+  IconPinnedOff,
   IconPlugConnected,
   IconRefresh,
-  IconCheck,
   IconShieldLock,
+  IconSnowflake,
+  IconTrash,
   IconX,
 } from "@tabler/icons-react";
 
@@ -53,6 +60,10 @@ export function TablerIcon({
       return <IconBellOff {...props} />;
     case "key":
       return <IconKey {...props} />;
+    case "keyboard":
+      return <IconKeyboard {...props} />;
+    case "snowflake":
+      return <IconSnowflake {...props} />;
     case "clockShield":
       return <IconClockShield {...props} />;
     case "blur":
@@ -65,6 +76,8 @@ export function TablerIcon({
       return <IconBroadcast {...props} />;
     case "desktop":
       return <IconDeviceDesktop {...props} />;
+    case "dotsVertical":
+      return <IconDotsVertical {...props} />;
     case "dualScreen":
       return <IconDualScreen {...props} />;
     case "shieldLock":
@@ -79,6 +92,14 @@ export function TablerIcon({
       return <IconPlugConnected {...props} />;
     case "check":
       return <IconCheck {...props} />;
+    case "minus":
+      return <IconMinus {...props} />;
+    case "pin":
+      return <IconPin {...props} />;
+    case "pinOff":
+      return <IconPinnedOff {...props} />;
+    case "trash":
+      return <IconTrash {...props} />;
     case "close":
       return <IconX {...props} />;
     case "appWindow":

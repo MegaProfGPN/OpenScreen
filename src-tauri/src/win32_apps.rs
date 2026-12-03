@@ -18,10 +18,10 @@ pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) 
     if title_lower.contains("youtube") {
         return ("YouTube".into(), "youtube".into());
     }
-    if lower.contains("whatsapp") {
+    if lower.contains("whatsapp") || title_lower.contains("whatsapp") {
         return ("WhatsApp".into(), "whatsapp".into());
     }
-    if lower.contains("discord") {
+    if lower.contains("discord") || title_lower.contains("discord") {
         return ("Discord".into(), "discord".into());
     }
     if lower.contains("chrome")
@@ -97,6 +97,303 @@ pub fn set_window_capture_bypass(
     _exclude_from_capture: bool,
 ) -> Result<(), Win32Error> {
     Err(Win32Error::UnsupportedPlatform)
+}
+
+/// Returns physical desktop bounds of a specific HWND if it is currently visible and not minimized.
+#[cfg(windows)]
+pub fn get_window_physical_rect(hwnd_raw: isize) -> Option<WindowRect> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible};
+
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            let _ = GetWindowRect(hwnd, &mut rect);
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w > 0 && h > 0 {
+            Some(WindowRect {
+                x: rect.left,
+                y: rect.top,
+                width: w,
+                height: h,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn get_window_physical_rect(_hwnd_raw: isize) -> Option<WindowRect> {
+    None
+}
+
+/// Returns physical rectangles of all visible non-minimized top-level windows sitting ABOVE
+/// `target_hwnd` in Z-order (excluding `exclude_pid`). Used to check whether `OpenScreen Safe Screen`
+/// is actually visible on screen or buried behind another app (like Discord) so Hall-of-Mirrors
+/// cleanup NEVER overwrites apps sitting in front of Safe Screen!
+#[cfg(windows)]
+pub fn get_windows_above_hwnd(target_hwnd_raw: isize, exclude_pid: u32) -> Vec<WindowRect> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GW_HWNDPREV,
+    };
+
+    let mut rects = Vec::new();
+    let mut cur = HWND(target_hwnd_raw as *mut core::ffi::c_void);
+    if cur.is_invalid() {
+        return rects;
+    }
+
+    unsafe {
+        let mut hops = 0;
+        while hops < 256 {
+            hops += 1;
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                break;
+            };
+            if prev.is_invalid() || prev == cur {
+                break;
+            }
+            cur = prev;
+
+            if !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() {
+                continue;
+            }
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(cur, Some(&mut pid));
+            if pid == 0 || pid == exclude_pid {
+                continue;
+            }
+
+            let mut cloaked: u32 = 0;
+            let _ = DwmGetWindowAttribute(
+                cur,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                continue;
+            }
+
+            let mut r = RECT::default();
+            if DwmGetWindowAttribute(
+                cur,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut r as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_err()
+            {
+                let _ = GetWindowRect(cur, &mut r);
+            }
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w >= 80 && h >= 60 {
+                rects.push(WindowRect {
+                    x: r.left,
+                    y: r.top,
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+    }
+
+    rects
+}
+
+#[cfg(not(windows))]
+pub fn get_windows_above_hwnd(_target_hwnd_raw: isize, _exclude_pid: u32) -> Vec<WindowRect> {
+    Vec::new()
+}
+
+/// Returns the Windows primary taskbar (`Shell_TrayWnd`) rectangle in physical screen coordinates
+/// so the audience Safe Screen view can cleanly exclude it when any `Hide` rule is active.
+#[cfg(windows)]
+pub fn get_taskbar_rect() -> Option<WindowRect> {
+    use windows::core::w;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, IsWindowVisible};
+
+    unsafe {
+        let hwnd = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w > 0 && h > 0 {
+            Some(WindowRect {
+                x: rect.left,
+                y: rect.top,
+                width: w,
+                height: h,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn get_taskbar_rect() -> Option<WindowRect> {
+    None
+}
+
+/// Returns the Windows taskbar clock rectangle (`TrayClockWClass` / rightmost `TrayNotifyWnd`
+/// on Windows 10 & 11) in physical screen coordinates so Freeze Screen can keep ONLY the system
+/// clock updating in real time while the rest of the screen and cursor stay frozen.
+#[cfg(windows)]
+pub fn get_taskbar_clock_rect() -> Option<WindowRect> {
+    use windows::core::w;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible,
+    };
+
+    unsafe {
+        let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        if tray.is_invalid() || !IsWindowVisible(tray).as_bool() {
+            return None;
+        }
+        let mut tray_r = RECT::default();
+        GetWindowRect(tray, &mut tray_r).ok()?;
+        let tray_w = tray_r.right - tray_r.left;
+        let tray_h = tray_r.bottom - tray_r.top;
+        if tray_w <= 0 || tray_h <= 0 {
+            return None;
+        }
+
+        if let Ok(notify) = FindWindowExW(tray, None, w!("TrayNotifyWnd"), None) {
+            if !notify.is_invalid() {
+                if let Ok(clock) = FindWindowExW(notify, None, w!("TrayClockWClass"), None) {
+                    if !clock.is_invalid() {
+                        let mut cr = RECT::default();
+                        if GetWindowRect(clock, &mut cr).is_ok() {
+                            let cw = cr.right - cr.left;
+                            let ch = cr.bottom - cr.top;
+                            if cw >= 32 && ch >= 16 {
+                                return Some(WindowRect {
+                                    x: cr.left,
+                                    y: cr.top,
+                                    width: cw,
+                                    height: ch,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // Windows 11 XAML taskbar fallback: rightmost clock + date + notification bell slice
+                let mut nr = RECT::default();
+                if GetWindowRect(notify, &mut nr).is_ok() {
+                    let nw = nr.right - nr.left;
+                    let nh = nr.bottom - nr.top;
+                    if nw >= 40 && nh >= 16 {
+                        let slice_w = nw.min(180);
+                        return Some(WindowRect {
+                            x: nr.right - slice_w,
+                            y: nr.top,
+                            width: slice_w,
+                            height: nh,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Universal fallback: rightmost 180px of horizontal taskbar
+        if tray_w > tray_h {
+            let slice_w = tray_w.min(180);
+            Some(WindowRect {
+                x: tray_r.right - slice_w,
+                y: tray_r.top,
+                width: slice_w,
+                height: tray_h,
+            })
+        } else {
+            let slice_h = tray_h.min(96);
+            Some(WindowRect {
+                x: tray_r.left,
+                y: tray_r.bottom - slice_h,
+                width: tray_w,
+                height: slice_h,
+            })
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn get_taskbar_clock_rect() -> Option<WindowRect> {
+    None
+}
+
+/// Loads the user's actual Windows desktop wallpaper image scaled to `(target_w, target_h)` RGBA
+/// so `Hide` mode immediately reveals the real desktop background even when a hidden app was
+/// already open before OpenScreen launched.
+#[cfg(windows)]
+pub fn load_desktop_wallpaper_rgba(target_w: u32, target_h: u32) -> Option<Vec<u8>> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+
+    if target_w == 0 || target_h == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u16; 520];
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            Some(buf.as_mut_ptr().cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if end == 0 {
+        return None;
+    }
+    let path = OsString::from_wide(&buf[..end]);
+    let img = image::open(path).ok()?;
+    let resized = img
+        .resize_to_fill(target_w, target_h, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    Some(resized.into_raw())
+}
+
+#[cfg(not(windows))]
+pub fn load_desktop_wallpaper_rgba(_target_w: u32, _target_h: u32) -> Option<Vec<u8>> {
+    None
 }
 
 /// Enumerates visible top-level windows currently running on this Windows device,

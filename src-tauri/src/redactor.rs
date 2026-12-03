@@ -12,18 +12,228 @@ fn clamp_rect(rect: WindowRect, width: u32, height: u32) -> Option<(usize, usize
     Some((x0, y0, x1, y1))
 }
 
-/// Applies an instant full-frame matte blackout (`#0B0D14`).
+/// Tracks uncovered desktop pixels per-coordinate so `Hide` (Stealth) and `Safe Screen`
+/// self-capture prevention can restore genuine background pixels even when other windows are open.
+#[derive(Debug, Clone, Default)]
+pub struct CleanBackground {
+    pub rgba: Vec<u8>,
+    pub known: Vec<bool>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CleanBackground {
+    pub fn update_outside_rects(
+        &mut self,
+        frame_rgba: &[u8],
+        width: u32,
+        height: u32,
+        excluded: &[WindowRect],
+    ) {
+        let pixel_count = (width as usize) * (height as usize);
+        if frame_rgba.len() != pixel_count * 4 {
+            return;
+        }
+
+        if self.width != width || self.height != height || self.rgba.len() != frame_rgba.len() {
+            self.width = width;
+            self.height = height;
+            let wallpaper = if width >= 320 && height >= 200 {
+                crate::win32_apps::load_desktop_wallpaper_rgba(width, height)
+            } else {
+                None
+            };
+            if let Some(wallpaper) = wallpaper {
+                if wallpaper.len() == frame_rgba.len() {
+                    self.rgba = wallpaper;
+                    self.known = vec![true; pixel_count];
+                } else {
+                    self.rgba = vec![0u8; frame_rgba.len()];
+                    self.known = vec![false; pixel_count];
+                }
+            } else {
+                self.rgba = vec![0u8; frame_rgba.len()];
+                self.known = vec![false; pixel_count];
+            }
+        }
+
+        let clamped: Vec<(usize, usize, usize, usize)> = excluded
+            .iter()
+            .filter_map(|&r| clamp_rect(r, width, height))
+            .collect();
+
+        if clamped.is_empty() {
+            self.rgba.copy_from_slice(frame_rgba);
+            self.known.fill(true);
+            return;
+        }
+
+        let stride = width as usize;
+        for y in 0..(height as usize) {
+            // Fast row-level filter: collect only X intervals intersecting row `y`
+            let mut x = 0usize;
+            while x < stride {
+                if let Some(&(_, _, ex1, _)) = clamped
+                    .iter()
+                    .find(|&&(ex0, ey0, ex1, ey1)| y >= ey0 && y < ey1 && x >= ex0 && x < ex1)
+                {
+                    x = ex1;
+                    continue;
+                }
+
+                // Find how far this uncovered span runs along row `y`
+                let next_excluded_x = clamped
+                    .iter()
+                    .filter(|&&(ex0, ey0, _, ey1)| y >= ey0 && y < ey1 && ex0 > x)
+                    .map(|&(ex0, _, _, _)| ex0)
+                    .min()
+                    .unwrap_or(stride);
+
+                let px_start = y * stride + x;
+                let px_end = y * stride + next_excluded_x;
+                self.rgba[px_start * 4..px_end * 4]
+                    .copy_from_slice(&frame_rgba[px_start * 4..px_end * 4]);
+                self.known[px_start..px_end].fill(true);
+
+                x = next_excluded_x;
+            }
+        }
+    }
+
+    pub fn restore_rect(&self, rgba: &mut [u8], width: u32, height: u32, rect: WindowRect) {
+        let Some((x0, y0, x1, y1)) = clamp_rect(rect, width, height) else {
+            return;
+        };
+
+        if self.width != width
+            || self.height != height
+            || self.rgba.len() != rgba.len()
+            || self.known.len() != (width as usize) * (height as usize)
+        {
+            apply_cover(rgba, width, height, rect);
+            return;
+        }
+
+        let stride = width as usize;
+        for y in y0..y1 {
+            let is_border_y = y < y0 + 2 || y + 2 >= y1;
+            for x in x0..x1 {
+                let p_idx = y * stride + x;
+                let b_idx = p_idx * 4;
+                if self.known[p_idx] {
+                    rgba[b_idx..b_idx + 4].copy_from_slice(&self.rgba[b_idx..b_idx + 4]);
+                } else {
+                    let is_border = is_border_y || x < x0 + 2 || x + 2 >= x1;
+                    if is_border {
+                        rgba[b_idx] = 43;
+                        rgba[b_idx + 1] = 48;
+                        rgba[b_idx + 2] = 64;
+                        rgba[b_idx + 3] = 255;
+                    } else {
+                        rgba[b_idx] = 19;
+                        rgba[b_idx + 1] = 21;
+                        rgba[b_idx + 2] = 27;
+                        rgba[b_idx + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Subtracts `occluder` from `target`, returning 0..=4 non-overlapping rectangles
+/// representing the portions of `target` not covered by `occluder`.
+pub fn subtract_rect(target: WindowRect, occluder: WindowRect) -> Vec<WindowRect> {
+    let tx0 = target.x;
+    let ty0 = target.y;
+    let tx1 = target.x + target.width;
+    let ty1 = target.y + target.height;
+
+    let ox0 = occluder.x;
+    let oy0 = occluder.y;
+    let ox1 = occluder.x + occluder.width;
+    let oy1 = occluder.y + occluder.height;
+
+    let ix0 = tx0.max(ox0);
+    let iy0 = ty0.max(oy0);
+    let ix1 = tx1.min(ox1);
+    let iy1 = ty1.min(oy1);
+
+    // No overlap
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return vec![target];
+    }
+
+    let mut pieces = Vec::with_capacity(4);
+    // Top strip
+    if iy0 > ty0 {
+        pieces.push(WindowRect {
+            x: tx0,
+            y: ty0,
+            width: tx1 - tx0,
+            height: iy0 - ty0,
+        });
+    }
+    // Bottom strip
+    if ty1 > iy1 {
+        pieces.push(WindowRect {
+            x: tx0,
+            y: iy1,
+            width: tx1 - tx0,
+            height: ty1 - iy1,
+        });
+    }
+    // Left middle strip
+    if ix0 > tx0 {
+        pieces.push(WindowRect {
+            x: tx0,
+            y: iy0,
+            width: ix0 - tx0,
+            height: iy1 - iy0,
+        });
+    }
+    // Right middle strip
+    if tx1 > ix1 {
+        pieces.push(WindowRect {
+            x: ix1,
+            y: iy0,
+            width: tx1 - ix1,
+            height: iy1 - iy0,
+        });
+    }
+    pieces
+}
+
+/// Computes the visible sub-rectangles of `target` after subtracting all higher-Z-order `occluders`.
+pub fn compute_visible_rects(target: WindowRect, occluders: &[WindowRect]) -> Vec<WindowRect> {
+    if !target.is_valid() {
+        return Vec::new();
+    }
+    let mut regions = vec![target];
+    for &occ in occluders {
+        if !occ.is_valid() || regions.is_empty() {
+            continue;
+        }
+        let mut next = Vec::with_capacity(regions.len());
+        for r in regions {
+            next.extend(subtract_rect(r, occ));
+        }
+        regions = next;
+    }
+    regions
+}
+
+/// Applies an instant full-frame pure black screen (`#000000`).
 pub fn apply_blackout(rgba: &mut [u8]) {
     for px in rgba.as_chunks_mut::<4>().0 {
-        px[0] = 11;
-        px[1] = 13;
-        px[2] = 20;
+        px[0] = 0;
+        px[1] = 0;
+        px[2] = 0;
         px[3] = 255;
     }
 }
 
-/// Draws a quiet dark matte cover panel (`#13151B`) with a 2px subtle border (`#2B3040`)
-/// over the sensitive window rectangle.
+/// Paints a pure solid black screen (`#000000`) over the sensitive window rectangle.
 pub fn apply_cover(rgba: &mut [u8], width: u32, height: u32, rect: WindowRect) {
     let Some((x0, y0, x1, y1)) = clamp_rect(rect, width, height) else {
         return;
@@ -31,27 +241,17 @@ pub fn apply_cover(rgba: &mut [u8], width: u32, height: u32, rect: WindowRect) {
     let stride = width as usize;
 
     for y in y0..y1 {
-        let is_border_y = y < y0 + 2 || y + 2 >= y1;
         for x in x0..x1 {
-            let is_border = is_border_y || x < x0 + 2 || x + 2 >= x1;
             let idx = (y * stride + x) * 4;
-            if is_border {
-                rgba[idx] = 43;
-                rgba[idx + 1] = 48;
-                rgba[idx + 2] = 64;
-                rgba[idx + 3] = 255;
-            } else {
-                rgba[idx] = 19;
-                rgba[idx + 1] = 21;
-                rgba[idx + 2] = 27;
-                rgba[idx + 3] = 255;
-            }
+            rgba[idx] = 0;
+            rgba[idx + 1] = 0;
+            rgba[idx + 2] = 0;
+            rgba[idx + 3] = 255;
         }
     }
 }
 
-/// Fast separable box blur (two passes for smooth Gaussian-like privacy blur)
-/// restricted to `rect`.
+/// O(1) per-pixel sliding-window separable box blur (3 passes for deep Gaussian-grade privacy blur).
 pub fn apply_blur(rgba: &mut [u8], width: u32, height: u32, rect: WindowRect, radius: usize) {
     let Some((x0, y0, x1, y1)) = clamp_rect(rect, width, height) else {
         return;
@@ -62,60 +262,87 @@ pub fn apply_blur(rgba: &mut [u8], width: u32, height: u32, rect: WindowRect, ra
 
     let rw = x1 - x0;
     let rh = y1 - y0;
+    if rw == 0 || rh == 0 {
+        return;
+    }
+
     let stride = width as usize;
     let mut temp = vec![0u8; rw * rh * 4];
+    let r_isize = radius as isize;
+    let win_size = (2 * radius + 1) as u32;
 
-    for _pass in 0..2 {
-        // Horizontal pass: rgba -> temp
+    for _pass in 0..3 {
+        // Horizontal O(1) sliding sum: rgba -> temp
+        let max_x = (rw - 1) as isize;
         for ry in 0..rh {
-            let y = y0 + ry;
+            let row_base = (y0 + ry) * stride + x0;
+            let mut sum = [0u32; 4];
+
+            for k in -r_isize..=r_isize {
+                let sx = k.clamp(0, max_x) as usize;
+                let idx = (row_base + sx) * 4;
+                sum[0] += rgba[idx] as u32;
+                sum[1] += rgba[idx + 1] as u32;
+                sum[2] += rgba[idx + 2] as u32;
+                sum[3] += rgba[idx + 3] as u32;
+            }
+
             for rx in 0..rw {
-                let mut sum = [0u32; 4];
-                let start = rx.saturating_sub(radius);
-                let end = (rx + radius).min(rw - 1);
-                let count = (end - start + 1) as u32;
-                for sx in start..=end {
-                    let idx = (y * stride + (x0 + sx)) * 4;
-                    sum[0] += rgba[idx] as u32;
-                    sum[1] += rgba[idx + 1] as u32;
-                    sum[2] += rgba[idx + 2] as u32;
-                    sum[3] += rgba[idx + 3] as u32;
-                }
                 let out = (ry * rw + rx) * 4;
-                temp[out] = (sum[0] / count) as u8;
-                temp[out + 1] = (sum[1] / count) as u8;
-                temp[out + 2] = (sum[2] / count) as u8;
-                temp[out + 3] = (sum[3] / count) as u8;
+                temp[out] = (sum[0] / win_size) as u8;
+                temp[out + 1] = (sum[1] / win_size) as u8;
+                temp[out + 2] = (sum[2] / win_size) as u8;
+                temp[out + 3] = (sum[3] / win_size) as u8;
+
+                let out_x = (rx as isize - r_isize).clamp(0, max_x) as usize;
+                let in_x = (rx as isize + r_isize + 1).clamp(0, max_x) as usize;
+                let out_idx = (row_base + out_x) * 4;
+                let in_idx = (row_base + in_x) * 4;
+
+                sum[0] = sum[0] + rgba[in_idx] as u32 - rgba[out_idx] as u32;
+                sum[1] = sum[1] + rgba[in_idx + 1] as u32 - rgba[out_idx + 1] as u32;
+                sum[2] = sum[2] + rgba[in_idx + 2] as u32 - rgba[out_idx + 2] as u32;
+                sum[3] = sum[3] + rgba[in_idx + 3] as u32 - rgba[out_idx + 3] as u32;
             }
         }
 
-        // Vertical pass: temp -> rgba
+        // Vertical O(1) sliding sum: temp -> rgba
+        let max_y = (rh - 1) as isize;
         for rx in 0..rw {
-            let x = x0 + rx;
+            let mut sum = [0u32; 4];
+
+            for k in -r_isize..=r_isize {
+                let sy = k.clamp(0, max_y) as usize;
+                let idx = (sy * rw + rx) * 4;
+                sum[0] += temp[idx] as u32;
+                sum[1] += temp[idx + 1] as u32;
+                sum[2] += temp[idx + 2] as u32;
+                sum[3] += temp[idx + 3] as u32;
+            }
+
+            let dst_x = x0 + rx;
             for ry in 0..rh {
-                let mut sum = [0u32; 4];
-                let start = ry.saturating_sub(radius);
-                let end = (ry + radius).min(rh - 1);
-                let count = (end - start + 1) as u32;
-                for sy in start..=end {
-                    let idx = (sy * rw + rx) * 4;
-                    sum[0] += temp[idx] as u32;
-                    sum[1] += temp[idx + 1] as u32;
-                    sum[2] += temp[idx + 2] as u32;
-                    sum[3] += temp[idx + 3] as u32;
-                }
-                let out = ((y0 + ry) * stride + x) * 4;
-                rgba[out] = (sum[0] / count) as u8;
-                rgba[out + 1] = (sum[1] / count) as u8;
-                rgba[out + 2] = (sum[2] / count) as u8;
-                rgba[out + 3] = (sum[3] / count) as u8;
+                let out = ((y0 + ry) * stride + dst_x) * 4;
+                rgba[out] = (sum[0] / win_size) as u8;
+                rgba[out + 1] = (sum[1] / win_size) as u8;
+                rgba[out + 2] = (sum[2] / win_size) as u8;
+                rgba[out + 3] = (sum[3] / win_size) as u8;
+
+                let out_y = (ry as isize - r_isize).clamp(0, max_y) as usize;
+                let in_y = (ry as isize + r_isize + 1).clamp(0, max_y) as usize;
+                let out_idx = (out_y * rw + rx) * 4;
+                let in_idx = (in_y * rw + rx) * 4;
+
+                sum[0] = sum[0] + temp[in_idx] as u32 - temp[out_idx] as u32;
+                sum[1] = sum[1] + temp[in_idx + 1] as u32 - temp[out_idx + 1] as u32;
+                sum[2] = sum[2] + temp[in_idx + 2] as u32 - temp[out_idx + 2] as u32;
+                sum[3] = sum[3] + temp[in_idx + 3] as u32 - temp[out_idx + 3] as u32;
             }
         }
     }
 }
 
-/// Stealth hide: restores cached clean desktop pixels behind the hidden window when available,
-/// falling back to a quiet dark canvas fill when no background snapshot exists yet.
+/// Legacy slice helper preserved for compatibility and direct buffer tests.
 pub fn apply_stealth_hide(
     rgba: &mut [u8],
     clean_background: Option<&[u8]>,
@@ -142,16 +369,16 @@ pub fn apply_stealth_hide(
 
 pub fn apply_redaction(
     rgba: &mut [u8],
-    clean_background: Option<&[u8]>,
+    clean_bg: &CleanBackground,
     width: u32,
     height: u32,
     rect: WindowRect,
     mode: RedactionMode,
 ) {
     match mode {
-        RedactionMode::Blur => apply_blur(rgba, width, height, rect, 10),
+        RedactionMode::Blur => apply_blur(rgba, width, height, rect, 18),
         RedactionMode::Cover => apply_cover(rgba, width, height, rect),
-        RedactionMode::Hide => apply_stealth_hide(rgba, clean_background, width, height, rect),
+        RedactionMode::Hide => clean_bg.restore_rect(rgba, width, height, rect),
     }
 }
 
@@ -160,10 +387,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_apply_blackout_sets_obsidian_color() {
+    fn test_clean_background_updates_only_outside_excluded_rects() {
+        let mut bg = CleanBackground::default();
+        let frame1 = vec![50u8; 4 * 4 * 4];
+        let excluded = vec![WindowRect {
+            x: 2,
+            y: 0,
+            width: 2,
+            height: 2,
+        }];
+        bg.update_outside_rects(&frame1, 4, 4, &excluded);
+
+        assert!(bg.known[0]);
+        assert!(!bg.known[2]);
+    }
+
+    #[test]
+    fn test_apply_blur_smooths_sharp_contrast() {
+        let mut buf = vec![0u8; 12 * 12 * 4];
+        // Right half bright white, left half black
+        for y in 0..12 {
+            for x in 6..12 {
+                let idx = (y * 12 + x) * 4;
+                buf[idx] = 255;
+                buf[idx + 1] = 255;
+                buf[idx + 2] = 255;
+                buf[idx + 3] = 255;
+            }
+        }
+        let rect = WindowRect {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 12,
+        };
+        apply_blur(&mut buf, 12, 12, rect, 3);
+        let boundary = (6 * 12 + 5) * 4;
+        assert!(buf[boundary] > 40 && buf[boundary] < 215);
+    }
+
+    #[test]
+    fn test_apply_blackout_sets_pure_black() {
         let mut buf = vec![255u8; 4 * 4];
         apply_blackout(&mut buf);
-        assert_eq!(&buf[0..4], &[11, 13, 20, 255]);
+        assert_eq!(&buf[0..4], &[0, 0, 0, 255]);
     }
 
     #[test]
@@ -176,11 +443,44 @@ mod tests {
             height: 6,
         };
         apply_cover(&mut buf, 10, 10, rect);
-        // Outside remains white
         assert_eq!(&buf[0..4], &[255, 255, 255, 255]);
-        // Center pixel inside cover is matte dark
         let center = (5 * 10 + 5) * 4;
-        assert_eq!(&buf[center..center + 4], &[19, 21, 27, 255]);
+        assert_eq!(&buf[center..center + 4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn test_compute_visible_rects_handles_full_and_partial_occlusion() {
+        let behind = WindowRect {
+            x: 10,
+            y: 10,
+            width: 100,
+            height: 100,
+        };
+        let full_front = WindowRect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200,
+        };
+        assert!(compute_visible_rects(behind, &[full_front]).is_empty());
+
+        let left_front = WindowRect {
+            x: 0,
+            y: 0,
+            width: 60,
+            height: 200,
+        };
+        let remaining = compute_visible_rects(behind, &[left_front]);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            remaining[0],
+            WindowRect {
+                x: 60,
+                y: 10,
+                width: 50,
+                height: 100
+            }
+        );
     }
 
     #[test]

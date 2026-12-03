@@ -8,6 +8,14 @@ pub enum RedactionMode {
     Hide,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareMode {
+    #[default]
+    SafeScreen,
+    EntireScreen,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleCategory {
@@ -53,6 +61,11 @@ pub struct ProtectionRule {
     pub source_label: String,
     pub match_process: Option<String>,
     pub match_title_contains: Option<String>,
+    /// When `true`, matches if EITHER `match_process` OR `match_title_contains` matches
+    /// (essential for apps that run as native `.exe`, Microsoft Store UWP `ApplicationFrameHost.exe`,
+    /// or web tabs like WhatsApp Web / Discord Web).
+    #[serde(default)]
+    pub match_any: bool,
     pub category: RuleCategory,
     pub icon_key: String,
     pub enabled: bool,
@@ -76,15 +89,23 @@ impl ProtectionRule {
         let proc_match = self
             .match_process
             .as_ref()
+            .filter(|p| !p.trim().is_empty())
             .map(|p| proc_lower.contains(&p.to_ascii_lowercase()));
 
         let title_match = self
             .match_title_contains
             .as_ref()
+            .filter(|t| !t.trim().is_empty())
             .map(|t| title_lower.contains(&t.to_ascii_lowercase()));
 
         match (proc_match, title_match) {
-            (Some(p), Some(t)) => p && t,
+            (Some(p), Some(t)) => {
+                if self.match_any {
+                    p || t
+                } else {
+                    p && t
+                }
+            }
             (Some(p), None) => p,
             (None, Some(t)) => t,
             (None, None) => false,
@@ -96,9 +117,16 @@ impl ProtectionRule {
 #[serde(rename_all = "camelCase")]
 pub struct EngineSnapshot {
     pub live: bool,
+    pub share_mode: ShareMode,
     pub panic_blackout: bool,
+    pub freeze_enabled: bool,
+    pub screen_frozen: bool,
+    pub freeze_shortcut: String,
     pub capture_bypass_enabled: bool,
+    pub always_on_top: bool,
     pub safe_screen_open: bool,
+    pub safe_screen_minimized: bool,
+    pub safe_screen_renderer: String,
     pub fps: f32,
     pub ocr_latency_ms: f32,
     pub rules: Vec<ProtectionRule>,
@@ -122,9 +150,10 @@ pub fn default_rules() -> Vec<ProtectionRule> {
             id: "whatsapp".into(),
             name: "WhatsApp".into(),
             short_name: "WhatsApp".into(),
-            source_label: "WhatsApp.exe".into(),
+            source_label: "App & Web".into(),
             match_process: Some("whatsapp".into()),
-            match_title_contains: None,
+            match_title_contains: Some("whatsapp".into()),
+            match_any: true,
             category: RuleCategory::App,
             icon_key: "whatsapp".into(),
             enabled: true,
@@ -138,6 +167,7 @@ pub fn default_rules() -> Vec<ProtectionRule> {
             source_label: "Browser tab".into(),
             match_process: None,
             match_title_contains: Some("youtube".into()),
+            match_any: false,
             category: RuleCategory::Tab,
             icon_key: "youtube".into(),
             enabled: true,
@@ -148,9 +178,10 @@ pub fn default_rules() -> Vec<ProtectionRule> {
             id: "discord".into(),
             name: "Discord".into(),
             short_name: "Discord".into(),
-            source_label: "Discord.exe".into(),
+            source_label: "App & Web".into(),
             match_process: Some("discord".into()),
-            match_title_contains: None,
+            match_title_contains: Some("discord".into()),
+            match_any: true,
             category: RuleCategory::App,
             icon_key: "discord".into(),
             enabled: true,
@@ -164,6 +195,7 @@ pub fn default_rules() -> Vec<ProtectionRule> {
             source_label: "Windows Shell".into(),
             match_process: Some("shellexperiencehost".into()),
             match_title_contains: Some("notification".into()),
+            match_any: true,
             category: RuleCategory::System,
             icon_key: "bellOff".into(),
             enabled: true,
@@ -177,6 +209,7 @@ pub fn default_rules() -> Vec<ProtectionRule> {
             source_label: "Local OCR · Regex".into(),
             match_process: None,
             match_title_contains: None,
+            match_any: false,
             category: RuleCategory::Ocr,
             icon_key: "key".into(),
             enabled: true,
@@ -190,6 +223,7 @@ pub fn default_rules() -> Vec<ProtectionRule> {
             source_label: "Local OCR · Regex".into(),
             match_process: None,
             match_title_contains: None,
+            match_any: false,
             category: RuleCategory::Ocr,
             icon_key: "clockShield".into(),
             enabled: false,
@@ -226,18 +260,25 @@ mod tests {
         let rules = default_rules();
         let wa_rule = &rules[0];
         let yt_rule = &rules[1];
+        let dc_rule = &rules[2];
 
         let wa_app = sample_app("WhatsApp.exe", "WhatsApp", false);
+        let wa_uwp = sample_app("ApplicationFrameHost.exe", "WhatsApp", false);
+        let wa_web = sample_app("chrome.exe", "(2) WhatsApp - Google Chrome", false);
         let yt_app = sample_app(
             "chrome.exe",
             "Lofi Hip Hop - YouTube - Google Chrome",
             false,
         );
+        let dc_web = sample_app("msedge.exe", "#general | Discord - Microsoft Edge", false);
         let minimized_wa = sample_app("WhatsApp.exe", "WhatsApp", true);
 
         assert!(wa_rule.matches_app(&wa_app));
+        assert!(wa_rule.matches_app(&wa_uwp));
+        assert!(wa_rule.matches_app(&wa_web));
         assert!(!wa_rule.matches_app(&minimized_wa));
         assert!(yt_rule.matches_app(&yt_app));
+        assert!(dc_rule.matches_app(&dc_web));
         assert!(!yt_rule.matches_app(&wa_app));
     }
 

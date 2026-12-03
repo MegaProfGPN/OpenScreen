@@ -131,6 +131,51 @@ pub fn tool_definitions() -> Value {
                 }
             },
             {
+                "name": "openscreen_set_freeze_enabled",
+                "description": "Arm or disarm the Freeze Safe Screen & cursor keybind feature in Windows (when ON, pressing the custom keybind toggles frozen/live without turning this switch off).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {
+                            "type": "boolean",
+                            "description": "True to arm the Freeze keybind in Windows, false to disable it."
+                        }
+                    },
+                    "required": ["enabled"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "openscreen_set_screen_freeze",
+                "description": "Freeze or unfreeze the Safe Screen audience view (including the mouse cursor position) while the local user continues moving their mouse and using apps freely.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "frozen": {
+                            "type": "boolean",
+                            "description": "True to freeze Safe Screen + cursor for the audience, false to resume live stream."
+                        }
+                    },
+                    "required": ["frozen"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "openscreen_set_freeze_shortcut",
+                "description": "Configure the custom global Windows keybind used to toggle Safe Screen + cursor freeze (e.g. 'Ctrl+Shift+F', 'Alt+F9', 'F8').",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "shortcut": {
+                            "type": "string",
+                            "description": "Keybind combination such as 'Ctrl+Shift+F', 'Alt+Z', or 'F8'."
+                        }
+                    },
+                    "required": ["shortcut"],
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "openscreen_set_panic_blackout",
                 "description": "Instantly black out or uncover the Safe Screen audience feed.",
                 "inputSchema": {
@@ -157,6 +202,22 @@ pub fn tool_definitions() -> Value {
                         }
                     },
                     "required": ["open"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "openscreen_set_share_mode",
+                "description": "Switch OpenScreen between 'safe_screen' (for sharing Applications -> OpenScreen Safe Screen; user screen stays clear) and 'entire_screen' (for sharing Screens -> Screen 1 directly in Discord/Zoom/OBS).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["safe_screen", "entire_screen"],
+                            "description": "Share mode: 'safe_screen' or 'entire_screen'."
+                        }
+                    },
+                    "required": ["mode"],
                     "additionalProperties": false
                 }
             },
@@ -400,6 +461,18 @@ fn execute_stdio_tool(name: &str, args: &Value) -> Result<Value, String> {
             "action": "set_capture_bypass",
             "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true)
         })),
+        "openscreen_set_freeze_enabled" => call_local_gui_bridge(json!({
+            "action": "set_freeze_enabled",
+            "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+        })),
+        "openscreen_set_screen_freeze" => call_local_gui_bridge(json!({
+            "action": "set_screen_freeze",
+            "frozen": args.get("frozen").and_then(Value::as_bool).unwrap_or(true)
+        })),
+        "openscreen_set_freeze_shortcut" => call_local_gui_bridge(json!({
+            "action": "set_freeze_shortcut",
+            "shortcut": args.get("shortcut").and_then(Value::as_str).unwrap_or("")
+        })),
         "openscreen_set_panic_blackout" => call_local_gui_bridge(json!({
             "action": "set_panic_blackout",
             "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true)
@@ -408,12 +481,22 @@ fn execute_stdio_tool(name: &str, args: &Value) -> Result<Value, String> {
             "action": "set_safe_screen",
             "open": args.get("open").and_then(Value::as_bool).unwrap_or(true)
         })),
+        "openscreen_set_share_mode" => call_local_gui_bridge(json!({
+            "action": "set_share_mode",
+            "mode": args.get("mode").and_then(Value::as_str).unwrap_or("safe_screen")
+        })),
         "openscreen_set_live" => call_local_gui_bridge(json!({
             "action": "set_live",
             "live": args.get("live").and_then(Value::as_bool).unwrap_or(true)
         })),
         other => Err(format!("Unknown OpenScreen MCP tool: {other}")),
     }
+}
+
+/// If an OpenScreen GUI instance is already listening on localhost, brings it to the foreground
+/// and returns `true` so a duplicate process exits cleanly.
+pub fn try_focus_existing_instance() -> bool {
+    call_local_gui_bridge(json!({ "action": "focus_main" })).is_ok()
 }
 
 /// Runs the MCP JSON-RPC 2.0 stdio loop when invoked as `openscreen.exe --mcp`.
@@ -450,10 +533,10 @@ mod tests {
     }
 
     #[test]
-    fn test_tools_list_exposes_all_nine_tools() {
+    fn test_tools_list_exposes_all_thirteen_tools() {
         let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
         let resp = handle_jsonrpc_with(req, |_, _| Ok(json!({}))).expect("tools/list response");
-        assert_eq!(resp.result.unwrap()["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(resp.result.unwrap()["tools"].as_array().unwrap().len(), 13);
     }
 
     #[test]

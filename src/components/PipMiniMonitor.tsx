@@ -6,6 +6,7 @@ interface PipMiniMonitorProps {
   rules: ProtectionRule[];
   live: boolean;
   panicBlackout: boolean;
+  screenFrozen?: boolean;
   audienceView: boolean;
   liveFrame: PreviewFrame | null;
   fullBleed?: boolean;
@@ -15,11 +16,13 @@ export function PipMiniMonitor({
   rules,
   live,
   panicBlackout,
+  screenFrozen = false,
   audienceView,
   liveFrame,
   fullBleed = false,
 }: PipMiniMonitorProps) {
   const showMask = live && audienceView;
+  const isFrozenView = Boolean(screenFrozen && audienceView && !panicBlackout);
 
   // When running natively in Tauri v2 and a real captured desktop frame is available, render it directly.
   if (liveFrame?.dataUrl) {
@@ -36,17 +39,25 @@ export function PipMiniMonitor({
           className="h-full w-full object-contain bg-background"
           draggable={false}
         />
-        <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1.5 rounded-[6px] bg-background/80 px-2 py-0.5 text-[11px] text-foreground backdrop-blur-xs border border-foreground/10">
-          <span
-            className={cn(
-              "size-1.5 rounded-full",
-              live ? "bg-success-soft-foreground" : "bg-muted-foreground"
-            )}
-          />
-          <span className="tabular-nums">
-            {audienceView ? "Audience" : "My screen"} · {liveFrame.maskedRegions} masked
-          </span>
-        </div>
+        {!fullBleed && (
+          <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1.5 rounded-[6px] bg-background/80 px-2 py-0.5 text-[11px] text-foreground backdrop-blur-xs border border-foreground/10">
+            <span
+              className={cn(
+                "size-1.5 rounded-full",
+                isFrozenView
+                  ? "bg-brand"
+                  : live
+                    ? "bg-success-soft-foreground"
+                    : "bg-muted-foreground"
+              )}
+            />
+            <span className="tabular-nums">
+              {isFrozenView
+                ? "Frozen · cursor locked"
+                : `${audienceView ? "Audience" : "My screen"} · ${liveFrame.maskedRegions} masked`}
+            </span>
+          </div>
+        )}
       </div>
     );
   }

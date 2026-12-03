@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default OpenScreen capabilities for main flyout and Safe Screen mirror window",
-  "windows": ["main", "safe-screen"],
+  "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
@@ -10,7 +10,6 @@
     "core:window:allow-minimize",
     "core:window:allow-set-always-on-top",
     "core:window:allow-set-focus",
-    "core:webview:allow-create-webview-window",
     "global-shortcut:allow-register",
     "global-shortcut:allow-unregister"
   ]

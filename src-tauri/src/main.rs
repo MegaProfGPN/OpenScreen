@@ -3,9 +3,13 @@
 fn main() {
     // Unified single binary:
     // - `openscreen.exe --mcp` -> runs MCP JSON-RPC 2.0 stdio server for Antigravity
-    // - `openscreen.exe`       -> runs the C05 desktop flyout GUI + built-in HTTP MCP at 127.0.0.1:17420/mcp
+    // - `openscreen.exe`       -> single-instance check + C05 desktop flyout GUI + HTTP MCP
     if std::env::args().any(|arg| arg == "--mcp") {
         openscreen_lib::mcp_server::run_stdio_server();
+        return;
+    }
+
+    if openscreen_lib::mcp_server::try_focus_existing_instance() {
         return;
     }
 

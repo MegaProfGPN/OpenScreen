@@ -1,7 +1,9 @@
 use crate::mcp_server::handle_jsonrpc_with;
-use crate::models::{ProtectionRule, RedactionMode, RuleCategory};
+use crate::models::{ProtectionRule, RedactionMode, RuleCategory, ShareMode};
 use crate::{
-    apply_bypass_to_main, build_snapshot, close_safe_screen_inner, open_safe_screen_inner, AppState,
+    apply_bypass_to_main, build_snapshot, close_safe_screen_inner, merged_detected_apps,
+    open_safe_screen_inner, persist_current_settings, set_freeze_enabled_inner,
+    set_screen_freeze_inner, set_share_mode_inner, update_freeze_shortcut_inner, AppState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,15 +18,28 @@ pub const BRIDGE_ADDR: &str = "127.0.0.1:17420";
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum BridgeCommand {
     Status,
+    FocusMain,
     ListDetectedApps,
     SetLive {
         live: bool,
+    },
+    SetShareMode {
+        mode: ShareMode,
     },
     SetPanicBlackout {
         enabled: bool,
     },
     SetCaptureBypass {
         enabled: bool,
+    },
+    SetFreezeEnabled {
+        enabled: bool,
+    },
+    SetScreenFreeze {
+        frozen: bool,
+    },
+    SetFreezeShortcut {
+        shortcut: String,
     },
     SetSafeScreen {
         open: bool,
@@ -49,10 +64,31 @@ pub struct BridgeResponse {
     pub error: Option<String>,
 }
 
+/// Validates HTTP headers against browser CSRF and DNS rebinding attacks.
+/// Rejects any request carrying browser origin/fetch headers (`Origin`, `Sec-Fetch-Site`, `Referer`)
+/// and requires `Host` (when present) to be strictly `127.0.0.1:17420` or `localhost:17420`.
+pub fn validate_bridge_headers(headers: &[(String, String)]) -> Result<(), &'static str> {
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("origin")
+            || k.eq_ignore_ascii_case("sec-fetch-site")
+            || k.eq_ignore_ascii_case("referer")
+        {
+            return Err("Browser cross-origin requests are not permitted");
+        }
+        if k.eq_ignore_ascii_case("host") {
+            let host = v.trim().to_ascii_lowercase();
+            if host != "127.0.0.1:17420" && host != "localhost:17420" {
+                return Err("Invalid Host header for localhost bridge");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Starts a strictly loopback-only (`127.0.0.1:17420`) HTTP server inside `openscreen.exe`
 /// serving BOTH:
 /// - `POST /mcp`     -> Direct Streamable HTTP MCP JSON-RPC 2.0 endpoint for Antigravity
-/// - `POST /command` -> Fast internal IPC for `openscreen.exe --mcp` stdio mode
+/// - `POST /command` -> Fast internal IPC for `openscreen.exe --mcp` stdio mode & single-instance focus
 pub fn start_bridge_server(app: AppHandle) {
     thread::spawn(move || {
         let Ok(listener) = TcpListener::bind(BRIDGE_ADDR) else {
@@ -69,6 +105,9 @@ pub fn start_bridge_server(app: AppHandle) {
 }
 
 fn handle_connection(mut stream: TcpStream, app: &AppHandle) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -79,13 +118,21 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle) {
         return;
     }
 
-    let path = request_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("/command")
-        .to_string();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/command").to_string();
+
+    if !method.eq_ignore_ascii_case("POST") {
+        write_http(
+            &mut stream,
+            "405 Method Not Allowed",
+            r#"{"ok":false,"error":"POST required"}"#,
+        );
+        return;
+    }
 
     let mut content_length: usize = 0;
+    let mut headers: Vec<(String, String)> = Vec::new();
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header).is_err() {
@@ -96,10 +143,20 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle) {
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse().unwrap_or(0);
             }
+            headers.push((key, val));
         }
+    }
+
+    if let Err(reason) = validate_bridge_headers(&headers) {
+        let msg = serde_json::to_string(&json!({ "ok": false, "error": reason }))
+            .unwrap_or_else(|_| r#"{"ok":false,"error":"Forbidden"}"#.into());
+        write_http(&mut stream, "403 Forbidden", &msg);
+        return;
     }
 
     let mut body = vec![0u8; content_length.min(1_048_576)];
@@ -118,7 +175,6 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle) {
                 write_http(&mut stream, "200 OK", &json);
             }
             None => {
-                // JSON-RPC notification -> 202 Accepted with empty body per Streamable HTTP spec
                 write_http(&mut stream, "202 Accepted", "");
             }
         }
@@ -158,6 +214,7 @@ fn dispatch_mcp_tool_in_process(
 ) -> Result<Value, String> {
     let cmd = match name {
         "openscreen_launch" => {
+            let _ = dispatch_command(BridgeCommand::FocusMain, app);
             let resp = dispatch_command(BridgeCommand::Status, app);
             return Ok(json!({
                 "launched": false,
@@ -170,11 +227,35 @@ fn dispatch_mcp_tool_in_process(
         "openscreen_set_live" => BridgeCommand::SetLive {
             live: args.get("live").and_then(Value::as_bool).unwrap_or(true),
         },
+        "openscreen_set_share_mode" => {
+            let m = match args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("safe_screen")
+            {
+                "entire_screen" => ShareMode::EntireScreen,
+                _ => ShareMode::SafeScreen,
+            };
+            BridgeCommand::SetShareMode { mode: m }
+        }
         "openscreen_set_panic_blackout" => BridgeCommand::SetPanicBlackout {
             enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         },
         "openscreen_set_capture_bypass" => BridgeCommand::SetCaptureBypass {
             enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        },
+        "openscreen_set_freeze_enabled" => BridgeCommand::SetFreezeEnabled {
+            enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        },
+        "openscreen_set_screen_freeze" => BridgeCommand::SetScreenFreeze {
+            frozen: args.get("frozen").and_then(Value::as_bool).unwrap_or(true),
+        },
+        "openscreen_set_freeze_shortcut" => BridgeCommand::SetFreezeShortcut {
+            shortcut: args
+                .get("shortcut")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         },
         "openscreen_set_safe_screen" => BridgeCommand::SetSafeScreen {
             open: args.get("open").and_then(Value::as_bool).unwrap_or(true),
@@ -221,30 +302,67 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
     let state = app.state::<AppState>();
 
     match cmd {
-        BridgeCommand::Status => ok_json(build_snapshot(app, &state)),
+        BridgeCommand::Status => ok_json(build_snapshot(&state)),
+        BridgeCommand::FocusMain => {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            ok_json(json!({ "focused": true }))
+        }
         BridgeCommand::ListDetectedApps => {
-            let apps = crate::win32_apps::enumerate_detected_apps(std::process::id());
+            let apps = merged_detected_apps(&state);
             ok_json(apps)
         }
         BridgeCommand::SetLive { live } => {
-            *state.live.lock().unwrap() = live;
+            *state.live.lock().unwrap_or_else(|e| e.into_inner()) = live;
+            state.sync_overlay();
+            state.invalidate_frame_caches();
             let _ = app.emit("openscreen://state-changed", ());
-            ok_json(build_snapshot(app, &state))
+            ok_json(build_snapshot(&state))
+        }
+        BridgeCommand::SetShareMode { mode } => {
+            let _ = set_share_mode_inner(app, &state, mode);
+            ok_json(build_snapshot(&state))
         }
         BridgeCommand::SetPanicBlackout { enabled } => {
-            *state.panic_blackout.lock().unwrap() = enabled;
+            *state
+                .panic_blackout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = enabled;
+            state.sync_overlay();
+            state.invalidate_frame_caches();
             let _ = app.emit("openscreen://panic-changed", enabled);
             let _ = app.emit("openscreen://state-changed", ());
-            ok_json(build_snapshot(app, &state))
+            ok_json(build_snapshot(&state))
         }
         BridgeCommand::SetCaptureBypass { enabled } => match apply_bypass_to_main(app, enabled) {
             Ok(()) => {
                 *state.capture_bypass_enabled.lock().unwrap() = enabled;
+                persist_current_settings(app, &state);
+                let _ = app.emit("openscreen://bypass-changed", enabled);
                 let _ = app.emit("openscreen://state-changed", ());
-                ok_json(build_snapshot(app, &state))
+                ok_json(build_snapshot(&state))
             }
             Err(e) => err_json(e),
         },
+        BridgeCommand::SetFreezeEnabled { enabled } => {
+            match set_freeze_enabled_inner(app, &state, enabled) {
+                Ok(_) => ok_json(build_snapshot(&state)),
+                Err(e) => err_json(e),
+            }
+        }
+        BridgeCommand::SetScreenFreeze { frozen } => {
+            let _ = set_screen_freeze_inner(app, &state, frozen);
+            ok_json(build_snapshot(&state))
+        }
+        BridgeCommand::SetFreezeShortcut { shortcut } => {
+            match update_freeze_shortcut_inner(app, &state, &shortcut) {
+                Ok(_) => ok_json(build_snapshot(&state)),
+                Err(e) => err_json(e),
+            }
+        }
         BridgeCommand::SetSafeScreen { open } => {
             let res = if open {
                 open_safe_screen_inner(app)
@@ -254,7 +372,7 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             match res {
                 Ok(_) => {
                     let _ = app.emit("openscreen://state-changed", ());
-                    ok_json(build_snapshot(app, &state))
+                    ok_json(build_snapshot(&state))
                 }
                 Err(e) => err_json(e),
             }
@@ -273,8 +391,9 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                     }
                 }
             }
+            persist_current_settings(app, &state);
             let _ = app.emit("openscreen://state-changed", ());
-            ok_json(build_snapshot(app, &state))
+            ok_json(build_snapshot(&state))
         }
         BridgeCommand::SetAppRule {
             target,
@@ -328,6 +447,7 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                             Some(normalized.clone())
                         },
                         match_title_contains: if by_title { Some(normalized) } else { None },
+                        match_any: false,
                         category: if by_title {
                             RuleCategory::Tab
                         } else {
@@ -341,8 +461,11 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                 }
             }
 
+            state.sync_overlay();
+            state.invalidate_frame_caches();
+            persist_current_settings(app, &state);
             let _ = app.emit("openscreen://state-changed", ());
-            ok_json(build_snapshot(app, &state))
+            ok_json(build_snapshot(&state))
         }
     }
 }
@@ -378,6 +501,21 @@ fn err_json(msg: String) -> BridgeResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_validate_bridge_headers_blocks_browser_origin_and_bad_host() {
+        let evil_origin = vec![
+            ("Host".into(), "127.0.0.1:17420".into()),
+            ("Origin".into(), "https://evil.example".into()),
+        ];
+        assert!(validate_bridge_headers(&evil_origin).is_err());
+
+        let rebind_host = vec![("Host".into(), "attacker-rebind.com:17420".into())];
+        assert!(validate_bridge_headers(&rebind_host).is_err());
+
+        let valid_local = vec![("Host".into(), "127.0.0.1:17420".into())];
+        assert!(validate_bridge_headers(&valid_local).is_ok());
+    }
 
     #[test]
     fn test_bridge_command_deserialization() {
