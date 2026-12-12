@@ -131,15 +131,12 @@ impl ProtectionRule {
         }
     }
 
-    /// Checks whether this protection rule applies to a detected desktop window.
-    pub fn matches_app(&self, app: &DetectedApp) -> bool {
-        if !self.enabled || self.category == RuleCategory::Ocr {
+    /// Checks whether this rule identifies `app` regardless of `enabled` or `is_minimized`
+    /// (used to detect whether an app already has an explicit enabled or opted-out rule).
+    pub fn matches_app_identity(&self, app: &DetectedApp) -> bool {
+        if self.category == RuleCategory::Ocr || self.category == RuleCategory::System {
             return false;
         }
-        if app.is_minimized || !app.rect.is_valid() {
-            return false;
-        }
-
         let proc_lower = app.process_name.to_ascii_lowercase();
         let title_lower = app.window_title.to_ascii_lowercase();
 
@@ -168,6 +165,93 @@ impl ProtectionRule {
             (None, None) => false,
         }
     }
+
+    /// Builds a normalized enabled protection rule for a newly detected desktop application.
+    pub fn from_detected_app(app: &DetectedApp, mode: RedactionMode) -> Self {
+        let proc_lower = app.process_name.trim().to_ascii_lowercase();
+        let is_uwp_host = proc_lower == "applicationframehost.exe";
+        let stem = proc_lower
+            .strip_suffix(".root.exe")
+            .or_else(|| proc_lower.strip_suffix(".exe"))
+            .unwrap_or(&proc_lower);
+        let slug_base = if is_uwp_host {
+            app.display_name.trim().to_ascii_lowercase()
+        } else {
+            stem.to_string()
+        };
+        let slug: String = slug_base
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let display_kw = app.display_name.trim().to_ascii_lowercase();
+
+        let mut rule = Self {
+            id: format!("app-{}", slug.trim_matches('-')),
+            name: app.display_name.clone(),
+            short_name: app.display_name.clone(),
+            source_label: app.process_name.clone(),
+            match_process: if is_uwp_host {
+                (!display_kw.is_empty()).then_some(display_kw.clone())
+            } else {
+                (!stem.is_empty()).then_some(stem.to_string())
+            },
+            match_title_contains: if is_uwp_host && !display_kw.is_empty() {
+                Some(display_kw)
+            } else {
+                None
+            },
+            match_any: is_uwp_host,
+            category: RuleCategory::App,
+            icon_key: app.icon_key.clone(),
+            enabled: true,
+            mode,
+            pinned: false,
+        };
+        rule.normalize();
+        rule
+    }
+
+    /// Checks whether this protection rule applies to a detected desktop window.
+    pub fn matches_app(&self, app: &DetectedApp) -> bool {
+        if !self.enabled || self.category == RuleCategory::Ocr {
+            return false;
+        }
+        if app.is_minimized || !app.rect.is_valid() {
+            return false;
+        }
+        self.matches_app_identity(app)
+    }
+}
+
+/// Automatically registers & enables (`enabled = true`) a `Hide` rule for any newly opened
+/// desktop application that does not yet have an explicit rule (enabled or manually toggled OFF).
+/// Runs ONLY in `Blacklist` mode so `Show only` (Allowlist) never accidentally exposes new apps!
+pub fn auto_register_new_apps(
+    rules: &mut Vec<ProtectionRule>,
+    detected: &[DetectedApp],
+    strategy: ProtectionStrategy,
+) -> bool {
+    if strategy != ProtectionStrategy::Blacklist {
+        return false;
+    }
+
+    let mut changed = false;
+    for app in detected {
+        if crate::win32_apps::is_windows_notification_toast(app) {
+            continue;
+        }
+        if app.process_name.eq_ignore_ascii_case("unknown.exe") {
+            continue;
+        }
+        let already_known = rules
+            .iter()
+            .any(|r| r.category == RuleCategory::App && r.matches_app_identity(app));
+        if !already_known {
+            rules.push(ProtectionRule::from_detected_app(app, RedactionMode::Hide));
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,5 +418,59 @@ mod tests {
             false
         )));
         assert!(!rule.matches_app(&sample_app("Discord.exe", "Discord", false)));
+    }
+
+    #[test]
+    fn test_auto_register_new_apps_enables_new_app_and_respects_manual_opt_out() {
+        let mut rules: Vec<ProtectionRule> = Vec::new();
+        let telegram = sample_app("Telegram.exe", "Telegram", false);
+        let toast = DetectedApp {
+            process_name: "ShellExperienceHost.exe".into(),
+            display_name: "ShellExperienceHost".into(),
+            window_title: "New notification".into(),
+            rect: WindowRect {
+                x: 1500,
+                y: 900,
+                width: 380,
+                height: 140,
+            },
+            ..sample_app("ShellExperienceHost.exe", "New notification", false)
+        };
+
+        // New multitasking app auto-enables immediately; Windows toast is ignored
+        assert!(auto_register_new_apps(
+            &mut rules,
+            &[telegram.clone(), toast],
+            ProtectionStrategy::Blacklist
+        ));
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].enabled);
+        assert_eq!(rules[0].mode, RedactionMode::Hide);
+
+        // Next frame: already known -> no change / no duplicate
+        assert!(!auto_register_new_apps(
+            &mut rules,
+            std::slice::from_ref(&telegram),
+            ProtectionStrategy::Blacklist
+        ));
+        assert_eq!(rules.len(), 1);
+
+        // User manually toggles Telegram OFF -> must stay OFF on subsequent frames!
+        rules[0].enabled = false;
+        assert!(!auto_register_new_apps(
+            &mut rules,
+            std::slice::from_ref(&telegram),
+            ProtectionStrategy::Blacklist
+        ));
+        assert!(!rules[0].enabled);
+
+        // In Allowlist ("Show only") mode, newly opened apps must NOT auto-enable!
+        let spotify = sample_app("Spotify.exe", "Spotify", false);
+        assert!(!auto_register_new_apps(
+            &mut rules,
+            &[spotify],
+            ProtectionStrategy::Allowlist
+        ));
+        assert_eq!(rules.len(), 1);
     }
 }

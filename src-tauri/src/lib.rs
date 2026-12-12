@@ -9,8 +9,8 @@ pub mod win32_apps;
 
 use capture::{FrozenState, TaskbarButtonCache};
 use models::{
-    default_rules, CoverStyle, DetectedApp, EngineSnapshot, PreviewFrame, ProtectionRule,
-    ProtectionStrategy, RedactionMode, RuleCategory,
+    auto_register_new_apps, default_rules, CoverStyle, DetectedApp, EngineSnapshot, PreviewFrame,
+    ProtectionRule, ProtectionStrategy, RedactionMode, RuleCategory,
 };
 use persistence::{
     default_freeze_shortcut, load_settings_from_path, save_settings_to_path, PersistedSettings,
@@ -392,6 +392,28 @@ pub(crate) fn apply_bypass_to_main(app: &AppHandle, enabled: bool) -> Result<(),
     Ok(())
 }
 
+/// Auto-enables protection for any newly opened app during multitasking (when in `Blacklist`
+/// mode) so its toggle is ON immediately without waiting for the user to click it manually.
+/// Fast zero-write path when all detected apps already have a rule (enabled or opted-out).
+pub(crate) fn auto_protect_detected_apps(
+    app: &AppHandle,
+    state: &AppState,
+    detected: &[DetectedApp],
+) -> Vec<ProtectionRule> {
+    let strategy = *lock_safe(&state.strategy);
+    let (changed, rules_snapshot) = {
+        let mut rules = lock_safe(&state.rules);
+        let did_change = auto_register_new_apps(&mut rules, detected, strategy);
+        (did_change, rules.clone())
+    };
+    if changed {
+        let _ = sync_main_capture_bypass(app, state);
+        persist_current_settings(app, state);
+        let _ = app.emit("openscreen://state-changed", ());
+    }
+    rules_snapshot
+}
+
 pub(crate) fn merged_detected_apps(_state: &AppState) -> Vec<DetectedApp> {
     win32_apps::enumerate_detected_apps(std::process::id())
         .into_iter()
@@ -477,30 +499,30 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         }
     }
 
-    let rules = lock_safe(&state.rules).clone();
+    let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
+    let taskbar_rect = win32_apps::get_taskbar_rect();
+    let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
     let strategy = *lock_safe(&state.strategy);
     let cover_style = *lock_safe(&state.cover_style);
     let hide_notifications = *lock_safe(&state.hide_notifications);
+    let want_local_preview = lock_safe(&state.last_local_preview_request)
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+    // Enumerate desktop windows and immediately auto-enable any newly opened multitasking app
+    // BEFORE redacting so its protection & toggle activate on Frame 0!
+    let detected = win32_apps::enumerate_detected_apps(std::process::id());
+    let rules = auto_protect_detected_apps(app, &state, &detected);
     let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
         || should_hide_openscreen_from_audience(
             *lock_safe(&state.capture_bypass_enabled),
             live,
             &rules,
         );
-    let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
-    let taskbar_rect = win32_apps::get_taskbar_rect();
-    let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
     let any_taskbar_hide = hide_openscreen_taskbar
         || strategy == ProtectionStrategy::Allowlist
         || rules
             .iter()
             .any(|r| r.enabled && r.mode == RedactionMode::Hide);
     let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
-    let want_local_preview = lock_safe(&state.last_local_preview_request)
-        .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
-    // Enumerate desktop windows AFTER UIA taskbar refresh (right before DXGI/BitBlt!) to minimize
-    // any gap where Discord/WhatsApp can restore mid-capture.
-    let detected = win32_apps::enumerate_detected_apps(std::process::id());
 
     let mut bg = lock_safe(&state.clean_bg);
     let req = capture::CaptureRequest {
@@ -733,7 +755,9 @@ pub(crate) fn close_safe_screen_inner(app: &AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn get_snapshot(state: State<'_, AppState>) -> EngineSnapshot {
+fn get_snapshot(app: AppHandle, state: State<'_, AppState>) -> EngineSnapshot {
+    let detected = merged_detected_apps(&state);
+    let _ = auto_protect_detected_apps(&app, &state, &detected);
     build_snapshot(&state)
 }
 
@@ -866,10 +890,10 @@ fn toggle_rule(app: AppHandle, state: State<'_, AppState>, id: String) -> Vec<Pr
         let mut rules = lock_safe(&state.rules);
         if let Some(idx) = rules.iter().position(|r| r.id == id) {
             let next_enabled = !rules[idx].enabled;
-            if !next_enabled {
+            if !next_enabled && rules[idx].category == RuleCategory::Tab {
                 rules.remove(idx);
             } else {
-                rules[idx].enabled = true;
+                rules[idx].enabled = next_enabled;
             }
         }
         rules.clone()
@@ -1230,9 +1254,9 @@ pub fn run() {
                 .rules
                 .into_iter()
                 .filter(|r| {
-                    r.enabled
-                        && r.category != RuleCategory::Ocr
+                    r.category != RuleCategory::Ocr
                         && r.category != RuleCategory::System
+                        && (r.category == RuleCategory::App || r.enabled)
                 })
                 .collect();
 

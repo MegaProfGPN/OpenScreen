@@ -278,10 +278,11 @@ export function App() {
     const existing = matchingRules[0];
 
     if (!enabled) {
-      if (matchingRules.length > 0) {
-        lastModeByAppRef.current[key] = matchingRules[0].mode;
+      const activeMatches = matchingRules.filter((r) => r.enabled);
+      if (activeMatches.length > 0) {
+        lastModeByAppRef.current[key] = activeMatches[0].mode;
         let rules = snapshot.rules;
-        for (const r of matchingRules) {
+        for (const r of activeMatches) {
           rules = await openscreenBridge.toggleRule(r.id);
         }
         setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
