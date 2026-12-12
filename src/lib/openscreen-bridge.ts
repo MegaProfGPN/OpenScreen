@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  CoverStyle,
   DetectedApp,
   EngineSnapshot,
   PreviewFrame,
   ProtectionRule,
+  ProtectionStrategy,
   RedactionMode,
 } from "@/types/openscreen";
 
@@ -69,6 +71,9 @@ const mockState: EngineSnapshot = {
   freezeShortcut: "Ctrl+Shift+F",
   captureBypassEnabled: true,
   alwaysOnTop: true,
+  strategy: "blacklist",
+  coverStyle: "frosted",
+  hideNotifications: true,
   safeScreenOpen: true,
   safeScreenMinimized: false,
   safeScreenRenderer: "d3d11-flip-hw",
@@ -164,6 +169,30 @@ export const openscreenBridge = {
       return invoke<boolean>("set_panic_blackout", { enabled });
     }
     mockState.panicBlackout = enabled;
+    return enabled;
+  },
+
+  async setStrategy(strategy: ProtectionStrategy): Promise<ProtectionStrategy> {
+    if (isTauriRuntime()) {
+      return invoke<ProtectionStrategy>("set_strategy", { strategy });
+    }
+    mockState.strategy = strategy;
+    return strategy;
+  },
+
+  async setCoverStyle(style: CoverStyle): Promise<CoverStyle> {
+    if (isTauriRuntime()) {
+      return invoke<CoverStyle>("set_cover_style", { style });
+    }
+    mockState.coverStyle = style;
+    return style;
+  },
+
+  async setHideNotifications(enabled: boolean): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("set_hide_notifications", { enabled });
+    }
+    mockState.hideNotifications = enabled;
     return enabled;
   },
 
@@ -291,6 +320,61 @@ export function buildRuleForDetectedApp(
   };
 }
 
+export function isBrowserApp(app: DetectedApp): boolean {
+  const proc = app.processName.toLowerCase();
+  return (
+    proc.includes("chrome") ||
+    proc.includes("brave") ||
+    proc.includes("msedge") ||
+    proc.includes("firefox") ||
+    proc.includes("opera") ||
+    proc.includes("vivaldi")
+  );
+}
+
+const BROWSER_SUFFIX_RE =
+  /\s*[-–—]\s*(google chrome|brave|microsoft edge|mozilla firefox|opera|vivaldi)\s*$/i;
+
+export function extractTabKeyword(windowTitle: string): string | null {
+  const cleaned = windowTitle
+    .replace(BROWSER_SUFFIX_RE, "")
+    .replace(/^\(\d+\)\s*/, "")
+    .trim();
+  if (cleaned.length < 2) return null;
+
+  // Prefer recognizable site/app suffix after " - " or " | " (e.g. "Lofi - YouTube" -> "YouTube")
+  const segments = cleaned
+    .split(/\s+[-–—|]\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+  const candidate =
+    segments.length >= 2 ? segments[segments.length - 1] : cleaned;
+  if (/^(new tab|untitled|about:blank)$/i.test(candidate)) return null;
+  return candidate.slice(0, 28);
+}
+
+export function buildTabRule(
+  keyword: string,
+  mode: RedactionMode = "blur"
+): ProtectionRule {
+  const label = keyword.trim();
+  const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  return {
+    id: `tab-${slug}`,
+    name: label,
+    shortName: label,
+    sourceLabel: "Browser tab",
+    matchProcess: null,
+    matchTitleContains: label.toLowerCase(),
+    matchAny: false,
+    category: "tab",
+    iconKey: label.toLowerCase().includes("youtube") ? "youtube" : "chrome",
+    enabled: true,
+    mode,
+    pinned: false,
+  };
+}
+
 export function findAllMatchingRulesForApp(
   app: DetectedApp,
   rules: ProtectionRule[]
@@ -299,7 +383,7 @@ export function findAllMatchingRulesForApp(
   const titleLower = app.windowTitle.toLowerCase();
 
   const candidates = rules.filter((r) => {
-    if (r.category === "ocr" || r.category === "system") return false;
+    if (r.category !== "app") return false;
     const pMatch = r.matchProcess
       ? procLower.includes(r.matchProcess.toLowerCase())
       : null;

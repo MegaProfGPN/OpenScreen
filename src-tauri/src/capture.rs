@@ -1,9 +1,13 @@
-use crate::models::{DetectedApp, PreviewFrame, ProtectionRule, RedactionMode, WindowRect};
+use crate::models::{
+    CoverStyle, DetectedApp, PreviewFrame, ProtectionRule, ProtectionStrategy, RedactionMode,
+    RuleCategory, WindowRect,
+};
 use crate::redactor::{
-    apply_blackout, apply_blur, apply_redaction, compute_visible_rects, CleanBackground,
+    apply_blackout, apply_blur, apply_cover_with_style, compute_visible_rects, CleanBackground,
 };
 use crate::win32_apps::{
-    is_openscreen_taskbar_button, taskbar_button_matches_rule, TaskbarAppButton,
+    is_openscreen_taskbar_button, is_windows_notification_toast, taskbar_button_matches_rule,
+    TaskbarAppButton,
 };
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
@@ -1649,6 +1653,9 @@ pub struct CaptureRequest<'a> {
     pub taskbar_clock_rect: Option<WindowRect>,
     pub taskbar_buttons: &'a [TaskbarAppButton],
     pub hide_openscreen_taskbar: bool,
+    pub strategy: ProtectionStrategy,
+    pub cover_style: CoverStyle,
+    pub hide_notifications: bool,
     pub drop_if_mid_capture_appearance: bool,
     /// When > 0, also extracts a compact unredacted BGRA copy at this max width BEFORE applying
     /// Blur/Cover/Hide so the `My screen` preview tab runs at high FPS without extra captures.
@@ -1666,7 +1673,50 @@ pub struct BracketedApps {
     pub protected_appeared_mid_capture: bool,
 }
 
-/// Merges window snapshots taken immediately BEFORE (`pre`) and immediately AFTER (`post`) `BitBlt`
+/// Resolves the effective redaction mode for `app` under the active `strategy` (`Blacklist` vs
+/// `Allowlist` / Focus mode), prioritizing Windows Toast Notification Auto-Shield and explicit
+/// browser-tab rules (`RuleCategory::Tab`).
+pub fn resolve_effective_redaction_mode(
+    app: &DetectedApp,
+    rules: &[ProtectionRule],
+    strategy: ProtectionStrategy,
+    hide_notifications: bool,
+) -> Option<RedactionMode> {
+    if app.is_minimized || !app.rect.is_valid() {
+        return None;
+    }
+
+    // 1. Notification Toast Auto-Shield: hide Windows toast popups automatically
+    if is_windows_notification_toast(app) {
+        return hide_notifications.then_some(RedactionMode::Hide);
+    }
+
+    // 2. Per-Tab browser rules take priority even when the browser itself is allowed!
+    if let Some(tab_rule) = rules
+        .iter()
+        .find(|r| r.enabled && r.category == RuleCategory::Tab && r.matches_app(app))
+    {
+        return Some(tab_rule.mode);
+    }
+
+    // 3. App-level strategy: Blacklist ("Hide selected") vs Allowlist ("Show only selected")
+    let matched_app_rule = rules
+        .iter()
+        .find(|r| r.enabled && r.category == RuleCategory::App && r.matches_app(app));
+
+    match strategy {
+        ProtectionStrategy::Blacklist => matched_app_rule.map(|r| r.mode),
+        ProtectionStrategy::Allowlist => {
+            if matched_app_rule.is_some() {
+                None
+            } else {
+                Some(RedactionMode::Hide)
+            }
+        }
+    }
+}
+
+/// Merges window snapshots taken immediately BEFORE (`pre`) and immediately AFTER (`post`) capture
 /// so a protected window that unminimizes, launches, moves, or closes mid-capture can NEVER flash
 /// unredacted on the audience stream or poison `CleanBackground`.
 pub fn merge_bracketed_apps(
@@ -1674,8 +1724,18 @@ pub fn merge_bracketed_apps(
     post: &[DetectedApp],
     rules: &[ProtectionRule],
 ) -> BracketedApps {
+    merge_bracketed_apps_with_strategy(pre, post, rules, ProtectionStrategy::Blacklist, true)
+}
+
+pub fn merge_bracketed_apps_with_strategy(
+    pre: &[DetectedApp],
+    post: &[DetectedApp],
+    rules: &[ProtectionRule],
+    strategy: ProtectionStrategy,
+    hide_notifications: bool,
+) -> BracketedApps {
     let is_visible_protected = |app: &DetectedApp| -> bool {
-        !app.is_minimized && app.rect.is_valid() && rules.iter().any(|rule| rule.matches_app(app))
+        resolve_effective_redaction_mode(app, rules, strategy, hide_notifications).is_some()
     };
 
     let pre_prot: Vec<(isize, WindowRect)> = pre
@@ -1746,10 +1806,22 @@ pub fn capture_and_redact_raw(
     // to immediate post-capture enumeration for the GDI path.
     let (effective_apps, protected_transitioned) = if req.live && req.audience_view {
         let bracketed = if let Some((ref pre_slot, ref post_slot)) = frame.paired_apps {
-            merge_bracketed_apps(pre_slot, post_slot, req.rules)
+            merge_bracketed_apps_with_strategy(
+                pre_slot,
+                post_slot,
+                req.rules,
+                req.strategy,
+                req.hide_notifications,
+            )
         } else {
             let post_apps = crate::win32_apps::enumerate_detected_apps(std::process::id());
-            merge_bracketed_apps(req.detected_apps, &post_apps, req.rules)
+            merge_bracketed_apps_with_strategy(
+                req.detected_apps,
+                &post_apps,
+                req.rules,
+                req.strategy,
+                req.hide_notifications,
+            )
         };
         if req.drop_if_mid_capture_appearance && bracketed.protected_appeared_mid_capture {
             return None;
@@ -1796,11 +1868,8 @@ pub fn capture_and_redact_raw(
             continue;
         }
 
-        let matched_mode = req
-            .rules
-            .iter()
-            .find(|rule| rule.matches_app(app))
-            .map(|rule| rule.mode);
+        let matched_mode =
+            resolve_effective_redaction_mode(app, req.rules, req.strategy, req.hide_notifications);
 
         if let Some(mode) = matched_mode {
             let visible_rects = compute_visible_rects(scaled, &upper_occluders);
@@ -1874,13 +1943,12 @@ pub fn capture_and_redact_raw(
                             apply_blur(&mut frame.rgba, frame.width, frame.height, vrect, 18);
                         }
                         RedactionMode::Cover => {
-                            apply_redaction(
+                            apply_cover_with_style(
                                 &mut frame.rgba,
-                                clean_bg,
                                 frame.width,
                                 frame.height,
                                 vrect,
-                                RedactionMode::Cover,
+                                req.cover_style,
                             );
                         }
                     }
@@ -1900,10 +1968,25 @@ pub fn capture_and_redact_raw(
                     .taskbar_buttons
                     .iter()
                     .map(|btn| {
-                        let hidden = req
-                            .rules
-                            .iter()
-                            .any(|r| taskbar_button_matches_rule(btn, r))
+                        let hidden_by_rule = match req.strategy {
+                            ProtectionStrategy::Blacklist => req
+                                .rules
+                                .iter()
+                                .any(|r| taskbar_button_matches_rule(btn, r)),
+                            ProtectionStrategy::Allowlist => {
+                                // In Focus / Show-only mode, hide taskbar icons of unselected apps
+                                btn.is_app
+                                    && !req.rules.iter().any(|r| {
+                                        if !r.enabled || r.category != RuleCategory::App {
+                                            return false;
+                                        }
+                                        let mut probe = r.clone();
+                                        probe.mode = RedactionMode::Hide;
+                                        taskbar_button_matches_rule(btn, &probe)
+                                    })
+                            }
+                        };
+                        let hidden = hidden_by_rule
                             || (req.hide_openscreen_taskbar && is_openscreen_taskbar_button(btn));
                         (scale_rect(btn.rect, sx, sy), hidden)
                     })
@@ -2291,5 +2374,124 @@ mod tests {
         assert_eq!((ow, oh), (4, 2));
         assert_eq!(bgra.len(), 4 * 2 * 4);
         assert_eq!(&bgra[0..4], &[40, 100, 210, 255]);
+    }
+
+    #[test]
+    fn test_resolve_effective_mode_handles_allowlist_tab_priority_and_toast_shield() {
+        let chrome_allowed = ProtectionRule {
+            id: "app-chrome".into(),
+            name: "Chrome".into(),
+            short_name: "Chrome".into(),
+            source_label: "chrome.exe".into(),
+            match_process: Some("chrome".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: RuleCategory::App,
+            icon_key: "chrome".into(),
+            enabled: true,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+        let yt_tab_blur = ProtectionRule {
+            id: "tab-youtube".into(),
+            name: "YouTube".into(),
+            short_name: "YouTube".into(),
+            source_label: "Browser tab".into(),
+            match_process: None,
+            match_title_contains: Some("youtube".into()),
+            match_any: false,
+            category: RuleCategory::Tab,
+            icon_key: "youtube".into(),
+            enabled: true,
+            mode: RedactionMode::Blur,
+            pinned: false,
+        };
+        let rules = [chrome_allowed, yt_tab_blur];
+
+        let chrome_docs = DetectedApp {
+            hwnd: 1,
+            pid: 10,
+            process_name: "chrome.exe".into(),
+            display_name: "Chrome".into(),
+            window_title: "Project Plan - Google Docs - Google Chrome".into(),
+            rect: WindowRect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 800,
+            },
+            is_minimized: false,
+            icon_key: "chrome".into(),
+        };
+        let chrome_yt = DetectedApp {
+            window_title: "Music - YouTube - Google Chrome".into(),
+            ..chrome_docs.clone()
+        };
+        let random_whatsapp = DetectedApp {
+            hwnd: 2,
+            pid: 20,
+            process_name: "WhatsApp.Root.exe".into(),
+            display_name: "WhatsApp".into(),
+            window_title: "WhatsApp".into(),
+            rect: WindowRect {
+                x: 100,
+                y: 100,
+                width: 900,
+                height: 700,
+            },
+            is_minimized: false,
+            icon_key: "whatsapp".into(),
+        };
+        let toast = DetectedApp {
+            hwnd: 3,
+            pid: 30,
+            process_name: "ShellExperienceHost.exe".into(),
+            display_name: "ShellExperienceHost".into(),
+            window_title: "New notification".into(),
+            rect: WindowRect {
+                x: 1500,
+                y: 900,
+                width: 380,
+                height: 140,
+            },
+            is_minimized: false,
+            icon_key: "appWindow".into(),
+        };
+
+        assert_eq!(
+            resolve_effective_redaction_mode(
+                &chrome_docs,
+                &rules,
+                ProtectionStrategy::Allowlist,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_effective_redaction_mode(
+                &chrome_yt,
+                &rules,
+                ProtectionStrategy::Allowlist,
+                true
+            ),
+            Some(RedactionMode::Blur)
+        );
+        assert_eq!(
+            resolve_effective_redaction_mode(
+                &random_whatsapp,
+                &rules,
+                ProtectionStrategy::Allowlist,
+                true
+            ),
+            Some(RedactionMode::Hide)
+        );
+        assert_eq!(
+            resolve_effective_redaction_mode(&toast, &rules, ProtectionStrategy::Blacklist, true),
+            Some(RedactionMode::Hide)
+        );
+        assert_eq!(
+            resolve_effective_redaction_mode(&toast, &rules, ProtectionStrategy::Blacklist, false),
+            None
+        );
     }
 }

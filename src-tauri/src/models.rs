@@ -8,6 +8,26 @@ pub enum RedactionMode {
     Hide,
 }
 
+/// Controls whether selected app rules are hidden (`Blacklist` / "Hide selected") or whether
+/// ONLY selected apps remain visible while everything else is auto-hidden (`Allowlist` / "Show only").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProtectionStrategy {
+    #[default]
+    Blacklist,
+    Allowlist,
+}
+
+/// Visual style rendered over windows in `Cover` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoverStyle {
+    Solid,
+    #[default]
+    Frosted,
+    Paused,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleCategory {
@@ -160,6 +180,9 @@ pub struct EngineSnapshot {
     pub freeze_shortcut: String,
     pub capture_bypass_enabled: bool,
     pub always_on_top: bool,
+    pub strategy: ProtectionStrategy,
+    pub cover_style: CoverStyle,
+    pub hide_notifications: bool,
     pub safe_screen_open: bool,
     pub safe_screen_minimized: bool,
     pub safe_screen_renderer: String,

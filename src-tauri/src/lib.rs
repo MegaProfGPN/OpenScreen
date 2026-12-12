@@ -9,8 +9,8 @@ pub mod win32_apps;
 
 use capture::{FrozenState, TaskbarButtonCache};
 use models::{
-    default_rules, DetectedApp, EngineSnapshot, PreviewFrame, ProtectionRule, RedactionMode,
-    RuleCategory,
+    default_rules, CoverStyle, DetectedApp, EngineSnapshot, PreviewFrame, ProtectionRule,
+    ProtectionStrategy, RedactionMode, RuleCategory,
 };
 use persistence::{
     default_freeze_shortcut, load_settings_from_path, save_settings_to_path, PersistedSettings,
@@ -70,6 +70,9 @@ pub struct AppState {
     pub freeze_shortcut_parsed: Mutex<Shortcut>,
     pub capture_bypass_enabled: Mutex<bool>,
     pub always_on_top: Mutex<bool>,
+    pub strategy: Mutex<ProtectionStrategy>,
+    pub cover_style: Mutex<CoverStyle>,
+    pub hide_notifications: Mutex<bool>,
     pub rules: Mutex<Vec<ProtectionRule>>,
     pub safe_screen: Arc<SafeScreenHandle>,
     pub clean_bg: Arc<Mutex<CleanBackground>>,
@@ -129,6 +132,9 @@ impl Default for AppState {
             freeze_shortcut_parsed: Mutex::new(default_sc),
             capture_bypass_enabled: Mutex::new(true),
             always_on_top: Mutex::new(true),
+            strategy: Mutex::new(ProtectionStrategy::Blacklist),
+            cover_style: Mutex::new(CoverStyle::Frosted),
+            hide_notifications: Mutex::new(true),
             rules: Mutex::new(initial_rules),
             safe_screen: SafeScreenHandle::new(),
             clean_bg: Arc::new(Mutex::new(CleanBackground::default())),
@@ -339,6 +345,9 @@ pub(crate) fn persist_current_settings(app: &AppHandle, state: &AppState) {
         always_on_top: *lock_safe(&state.always_on_top),
         freeze_enabled: *lock_safe(&state.freeze_enabled),
         freeze_shortcut: lock_safe(&state.freeze_shortcut).clone(),
+        strategy: *lock_safe(&state.strategy),
+        cover_style: *lock_safe(&state.cover_style),
+        hide_notifications: *lock_safe(&state.hide_notifications),
         rules: lock_safe(&state.rules).clone(),
     };
     let _ = save_settings_to_path(&path, &settings);
@@ -358,8 +367,10 @@ pub(crate) fn should_hide_openscreen_from_audience(
 pub(crate) fn sync_main_capture_bypass(app: &AppHandle, state: &AppState) -> Result<(), String> {
     let manual = *lock_safe(&state.capture_bypass_enabled);
     let live = *lock_safe(&state.live);
+    let strategy = *lock_safe(&state.strategy);
     let rules = lock_safe(&state.rules).clone();
-    let effective = should_hide_openscreen_from_audience(manual, live, &rules);
+    let effective = (live && strategy == ProtectionStrategy::Allowlist)
+        || should_hide_openscreen_from_audience(manual, live, &rules);
     apply_bypass_to_main(app, effective)
 }
 
@@ -383,6 +394,9 @@ pub(crate) fn apply_bypass_to_main(app: &AppHandle, enabled: bool) -> Result<(),
 
 pub(crate) fn merged_detected_apps(_state: &AppState) -> Vec<DetectedApp> {
     win32_apps::enumerate_detected_apps(std::process::id())
+        .into_iter()
+        .filter(|app| !win32_apps::is_windows_notification_toast(app))
+        .collect()
 }
 
 pub(crate) fn build_snapshot(state: &AppState) -> EngineSnapshot {
@@ -394,6 +408,9 @@ pub(crate) fn build_snapshot(state: &AppState) -> EngineSnapshot {
     let freeze_shortcut = lock_safe(&state.freeze_shortcut).clone();
     let capture_bypass_enabled = *lock_safe(&state.capture_bypass_enabled);
     let always_on_top = *lock_safe(&state.always_on_top);
+    let strategy = *lock_safe(&state.strategy);
+    let cover_style = *lock_safe(&state.cover_style);
+    let hide_notifications = *lock_safe(&state.hide_notifications);
     let rules = lock_safe(&state.rules).clone();
     let latency_ms = *lock_safe(&state.last_latency_ms);
     let safe_screen_open = state.safe_screen.is_open();
@@ -404,7 +421,7 @@ pub(crate) fn build_snapshot(state: &AppState) -> EngineSnapshot {
         if tracked > 0.5 {
             tracked
         } else {
-            16.0
+            30.0
         }
     } else {
         0.0
@@ -418,6 +435,9 @@ pub(crate) fn build_snapshot(state: &AppState) -> EngineSnapshot {
         freeze_shortcut,
         capture_bypass_enabled,
         always_on_top,
+        strategy,
+        cover_style,
+        hide_notifications,
         safe_screen_open,
         safe_screen_minimized,
         safe_screen_renderer,
@@ -458,15 +478,20 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
     }
 
     let rules = lock_safe(&state.rules).clone();
-    let hide_openscreen_taskbar = should_hide_openscreen_from_audience(
-        *lock_safe(&state.capture_bypass_enabled),
-        live,
-        &rules,
-    );
+    let strategy = *lock_safe(&state.strategy);
+    let cover_style = *lock_safe(&state.cover_style);
+    let hide_notifications = *lock_safe(&state.hide_notifications);
+    let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
+        || should_hide_openscreen_from_audience(
+            *lock_safe(&state.capture_bypass_enabled),
+            live,
+            &rules,
+        );
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
     let taskbar_rect = win32_apps::get_taskbar_rect();
     let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
     let any_taskbar_hide = hide_openscreen_taskbar
+        || strategy == ProtectionStrategy::Allowlist
         || rules
             .iter()
             .any(|r| r.enabled && r.mode == RedactionMode::Hide);
@@ -486,6 +511,9 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         taskbar_clock_rect,
         taskbar_buttons: &taskbar_buttons,
         hide_openscreen_taskbar,
+        strategy,
+        cover_style,
+        hide_notifications,
         drop_if_mid_capture_appearance: true,
         capture_unredacted_local_max_width: if want_local_preview { 560 } else { 0 },
         live,
@@ -589,15 +617,20 @@ pub(crate) fn set_screen_freeze_inner(app: &AppHandle, state: &AppState, frozen:
     if frozen {
         let rules = lock_safe(&state.rules).clone();
         let live = *lock_safe(&state.live);
+        let strategy = *lock_safe(&state.strategy);
+        let cover_style = *lock_safe(&state.cover_style);
+        let hide_notifications = *lock_safe(&state.hide_notifications);
         let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
-        let hide_openscreen_taskbar = should_hide_openscreen_from_audience(
-            *lock_safe(&state.capture_bypass_enabled),
-            live,
-            &rules,
-        );
+        let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
+            || should_hide_openscreen_from_audience(
+                *lock_safe(&state.capture_bypass_enabled),
+                live,
+                &rules,
+            );
         let taskbar_rect = win32_apps::get_taskbar_rect();
         let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
         let any_taskbar_hide = hide_openscreen_taskbar
+            || strategy == ProtectionStrategy::Allowlist
             || rules
                 .iter()
                 .any(|r| r.enabled && r.mode == RedactionMode::Hide);
@@ -612,6 +645,9 @@ pub(crate) fn set_screen_freeze_inner(app: &AppHandle, state: &AppState, frozen:
             taskbar_clock_rect,
             taskbar_buttons: &taskbar_buttons,
             hide_openscreen_taskbar,
+            strategy,
+            cover_style,
+            hide_notifications,
             drop_if_mid_capture_appearance: false,
             capture_unredacted_local_max_width: 0,
             live,
@@ -988,11 +1024,15 @@ async fn capture_safe_frame(
     }
 
     let rules = lock_safe(&state.rules).clone();
-    let hide_openscreen_taskbar = should_hide_openscreen_from_audience(
-        *lock_safe(&state.capture_bypass_enabled),
-        live,
-        &rules,
-    );
+    let strategy = *lock_safe(&state.strategy);
+    let cover_style = *lock_safe(&state.cover_style);
+    let hide_notifications = *lock_safe(&state.hide_notifications);
+    let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
+        || should_hide_openscreen_from_audience(
+            *lock_safe(&state.capture_bypass_enabled),
+            live,
+            &rules,
+        );
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
 
     let clean_bg_arc = Arc::clone(&state.clean_bg);
@@ -1005,6 +1045,7 @@ async fn capture_safe_frame(
         let taskbar_rect = win32_apps::get_taskbar_rect();
         let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
         let any_taskbar_hide = hide_openscreen_taskbar
+            || strategy == ProtectionStrategy::Allowlist
             || rules
                 .iter()
                 .any(|r| r.enabled && r.mode == RedactionMode::Hide);
@@ -1019,6 +1060,9 @@ async fn capture_safe_frame(
             taskbar_clock_rect,
             taskbar_buttons: &taskbar_buttons,
             hide_openscreen_taskbar,
+            strategy,
+            cover_style,
+            hide_notifications,
             drop_if_mid_capture_appearance: false,
             capture_unredacted_local_max_width: 0,
             live,
@@ -1069,6 +1113,38 @@ async fn capture_safe_frame(
     .map_err(|e| e.to_string())?;
 
     Ok(frame)
+}
+
+#[tauri::command]
+fn set_strategy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    strategy: ProtectionStrategy,
+) -> ProtectionStrategy {
+    *lock_safe(&state.strategy) = strategy;
+    let _ = sync_main_capture_bypass(&app, &state);
+    state.invalidate_frame_caches();
+    persist_current_settings(&app, &state);
+    let _ = app.emit("openscreen://state-changed", ());
+    strategy
+}
+
+#[tauri::command]
+fn set_cover_style(app: AppHandle, state: State<'_, AppState>, style: CoverStyle) -> CoverStyle {
+    *lock_safe(&state.cover_style) = style;
+    state.invalidate_frame_caches();
+    persist_current_settings(&app, &state);
+    let _ = app.emit("openscreen://state-changed", ());
+    style
+}
+
+#[tauri::command]
+fn set_hide_notifications(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> bool {
+    *lock_safe(&state.hide_notifications) = enabled;
+    state.invalidate_frame_caches();
+    persist_current_settings(&app, &state);
+    let _ = app.emit("openscreen://state-changed", ());
+    enabled
 }
 
 #[tauri::command]
@@ -1162,6 +1238,9 @@ pub fn run() {
 
             *lock_safe(&state.capture_bypass_enabled) = persisted.capture_bypass_enabled;
             *lock_safe(&state.always_on_top) = persisted.always_on_top;
+            *lock_safe(&state.strategy) = persisted.strategy;
+            *lock_safe(&state.cover_style) = persisted.cover_style;
+            *lock_safe(&state.hide_notifications) = persisted.hide_notifications;
             *lock_safe(&state.rules) = cleaned_rules;
 
             let (freeze_sc, canonical_freeze) = parse_shortcut_string(&persisted.freeze_shortcut)
@@ -1224,7 +1303,7 @@ pub fn run() {
                 });
             }
 
-            // Build Windows System Tray icon so user can reopen anytime or Quit completely
+            // Build Windows System Tray icon with quick live controls (Freeze, Blackout, Focus, Toasts)
             let open_item = MenuItem::with_id(app, "open", "Open OpenScreen", true, None::<&str>)?;
             let toggle_item = MenuItem::with_id(
                 app,
@@ -1233,12 +1312,51 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let freeze_item = MenuItem::with_id(
+                app,
+                "toggle_freeze",
+                "Toggle Freeze Screen",
+                true,
+                None::<&str>,
+            )?;
+            let blackout_item = MenuItem::with_id(
+                app,
+                "toggle_blackout",
+                "Toggle Panic Blackout",
+                true,
+                None::<&str>,
+            )?;
+            let strategy_item = MenuItem::with_id(
+                app,
+                "toggle_strategy",
+                "Switch Mode (Hide Selected / Show Only)",
+                true,
+                None::<&str>,
+            )?;
+            let toast_item = MenuItem::with_id(
+                app,
+                "toggle_notifications",
+                "Toggle Notification Auto-Shield",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit OpenScreen", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&open_item, &toggle_item, &quit_item])?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &open_item,
+                    &toggle_item,
+                    &freeze_item,
+                    &blackout_item,
+                    &strategy_item,
+                    &toast_item,
+                    &quit_item,
+                ],
+            )?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .tooltip("OpenScreen — Click to open, right-click to Quit")
+                .tooltip("OpenScreen — Click to open, right-click for Quick Controls")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app_handle, event| match event.id().as_ref() {
                     "open" => {
@@ -1264,6 +1382,50 @@ pub fn run() {
                             enter_pass_through_mode(&st);
                         }
                         let _ = sync_main_capture_bypass(app_handle, &st);
+                        let _ = app_handle.emit("openscreen://state-changed", ());
+                    }
+                    "toggle_freeze" => {
+                        let st = app_handle.state::<AppState>();
+                        let next = !*lock_safe(&st.screen_frozen);
+                        let handle = app_handle.clone();
+                        std::thread::spawn(move || {
+                            let st = handle.state::<AppState>();
+                            let _ = set_screen_freeze_inner(&handle, &st, next);
+                        });
+                    }
+                    "toggle_blackout" => {
+                        let st = app_handle.state::<AppState>();
+                        let next = {
+                            let mut panic = lock_safe(&st.panic_blackout);
+                            *panic = !*panic;
+                            *panic
+                        };
+                        st.invalidate_frame_caches();
+                        let _ = app_handle.emit("openscreen://panic-changed", next);
+                        let _ = app_handle.emit("openscreen://state-changed", ());
+                    }
+                    "toggle_strategy" => {
+                        let st = app_handle.state::<AppState>();
+                        let next = match *lock_safe(&st.strategy) {
+                            ProtectionStrategy::Blacklist => ProtectionStrategy::Allowlist,
+                            ProtectionStrategy::Allowlist => ProtectionStrategy::Blacklist,
+                        };
+                        *lock_safe(&st.strategy) = next;
+                        let _ = sync_main_capture_bypass(app_handle, &st);
+                        st.invalidate_frame_caches();
+                        persist_current_settings(app_handle, &st);
+                        let _ = app_handle.emit("openscreen://state-changed", ());
+                    }
+                    "toggle_notifications" => {
+                        let st = app_handle.state::<AppState>();
+                        let next = {
+                            let mut guard = lock_safe(&st.hide_notifications);
+                            *guard = !*guard;
+                            *guard
+                        };
+                        let _ = next;
+                        st.invalidate_frame_caches();
+                        persist_current_settings(app_handle, &st);
                         let _ = app_handle.emit("openscreen://state-changed", ());
                     }
                     "quit" => {
@@ -1333,6 +1495,9 @@ pub fn run() {
             minimize_main_window,
             set_live,
             set_panic_blackout,
+            set_strategy,
+            set_cover_style,
+            set_hide_notifications,
             toggle_rule,
             set_rule_mode,
             upsert_rule,

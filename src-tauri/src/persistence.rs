@@ -1,4 +1,4 @@
-use crate::models::{default_rules, ProtectionRule, RuleCategory};
+use crate::models::{default_rules, CoverStyle, ProtectionRule, ProtectionStrategy, RuleCategory};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -22,6 +22,12 @@ pub struct PersistedSettings {
     #[serde(default = "default_freeze_shortcut")]
     pub freeze_shortcut: String,
     #[serde(default)]
+    pub strategy: ProtectionStrategy,
+    #[serde(default)]
+    pub cover_style: CoverStyle,
+    #[serde(default = "default_true")]
+    pub hide_notifications: bool,
+    #[serde(default)]
     pub rules: Vec<ProtectionRule>,
 }
 
@@ -32,6 +38,9 @@ impl Default for PersistedSettings {
             always_on_top: true,
             freeze_enabled: false,
             freeze_shortcut: default_freeze_shortcut(),
+            strategy: ProtectionStrategy::Blacklist,
+            cover_style: CoverStyle::Frosted,
+            hide_notifications: true,
             rules: default_rules(),
         }
     }
@@ -95,6 +104,9 @@ mod tests {
             always_on_top: false,
             freeze_enabled: true,
             freeze_shortcut: "Alt+F9".into(),
+            strategy: ProtectionStrategy::Allowlist,
+            cover_style: CoverStyle::Paused,
+            hide_notifications: false,
             rules: vec![ProtectionRule {
                 id: "app-discord".into(),
                 name: "Discord".into(),
@@ -120,6 +132,9 @@ mod tests {
         assert!(!loaded.always_on_top);
         assert!(loaded.freeze_enabled);
         assert_eq!(loaded.freeze_shortcut, "Alt+F9");
+        assert_eq!(loaded.strategy, ProtectionStrategy::Allowlist);
+        assert_eq!(loaded.cover_style, CoverStyle::Paused);
+        assert!(!loaded.hide_notifications);
         assert_eq!(loaded.rules.len(), 1);
         assert_eq!(loaded.rules[0].mode, RedactionMode::Cover);
     }

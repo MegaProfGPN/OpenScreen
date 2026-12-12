@@ -10,17 +10,23 @@ import {
 import { Switch } from "@/components/ui/switch";
 import {
   buildRuleForDetectedApp,
+  buildTabRule,
+  extractTabKeyword,
   findAllMatchingRulesForApp,
   findMatchingRuleForApp,
+  isBrowserApp,
   isTauriRuntime,
   keyboardEventToShortcut,
   openscreenBridge,
 } from "@/lib/openscreen-bridge";
 import { cn } from "@/lib/utils";
 import type {
+  CoverStyle,
   DetectedApp,
   EngineSnapshot,
   PreviewFrame,
+  ProtectionRule,
+  ProtectionStrategy,
   RedactionMode,
 } from "@/types/openscreen";
 
@@ -34,6 +40,13 @@ const MODES: { value: RedactionMode; label: string }[] = [
   { value: "cover", label: "Cover" },
   { value: "hide", label: "Hide" },
 ];
+
+const COVER_STYLE_ORDER: CoverStyle[] = ["frosted", "solid", "paused"];
+const COVER_STYLE_LABEL: Record<CoverStyle, string> = {
+  frosted: "Frosted",
+  solid: "Solid",
+  paused: "Paused",
+};
 
 function shortcutKeysList(shortcut: string): string[] {
   return shortcut
@@ -240,6 +253,11 @@ export function App() {
     ).length;
   }, [runningApps, snapshot]);
 
+  const tabRules = useMemo(
+    () => (snapshot?.rules ?? []).filter((r) => r.category === "tab" && r.enabled),
+    [snapshot?.rules]
+  );
+
   const handleToggleLive = async (next: boolean) => {
     const applied = await openscreenBridge.setLive(next);
     setSnapshot((prev) =>
@@ -343,6 +361,49 @@ export function App() {
     setSnapshot((prev) => (prev ? { ...prev, panicBlackout: applied } : prev));
   };
 
+  const handleSetStrategy = async (strategy: ProtectionStrategy) => {
+    const applied = await openscreenBridge.setStrategy(strategy);
+    setSnapshot((prev) => (prev ? { ...prev, strategy: applied } : prev));
+  };
+
+  const handleCycleCoverStyle = async () => {
+    if (!snapshot) return;
+    const idx = COVER_STYLE_ORDER.indexOf(snapshot.coverStyle);
+    const next = COVER_STYLE_ORDER[(idx + 1) % COVER_STYLE_ORDER.length];
+    const applied = await openscreenBridge.setCoverStyle(next);
+    setSnapshot((prev) => (prev ? { ...prev, coverStyle: applied } : prev));
+  };
+
+  const handleToggleHideNotifications = async () => {
+    if (!snapshot) return;
+    const applied = await openscreenBridge.setHideNotifications(
+      !snapshot.hideNotifications
+    );
+    setSnapshot((prev) =>
+      prev ? { ...prev, hideNotifications: applied } : prev
+    );
+  };
+
+  const handleProtectBrowserTab = async (app: DetectedApp) => {
+    const keyword = extractTabKeyword(app.windowTitle);
+    if (!keyword) return;
+    const rule = buildTabRule(keyword, "blur");
+    const rules = await openscreenBridge.upsertRule(rule);
+    setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+  };
+
+  const handleCycleTabRuleMode = async (rule: ProtectionRule) => {
+    const order: RedactionMode[] = ["blur", "cover", "hide"];
+    const next = order[(order.indexOf(rule.mode) + 1) % order.length];
+    const rules = await openscreenBridge.setRuleMode(rule.id, next);
+    setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+  };
+
+  const handleRemoveTabRule = async (id: string) => {
+    const rules = await openscreenBridge.toggleRule(id);
+    setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+  };
+
   const handleFocusSafeScreen = async () => {
     const open = await openscreenBridge.openSafeScreen();
     setSnapshot((prev) =>
@@ -406,6 +467,8 @@ export function App() {
           ? "Pass-through"
           : `${Math.round(snapshot.fps)} fps · ${effectiveLatencyMs} ms`;
 
+  const isAllowlist = snapshot.strategy === "allowlist";
+
   const footerText =
     statusTone === "blackout"
       ? "Blackout active · Audience output hidden"
@@ -413,14 +476,16 @@ export function App() {
         ? "Screen frozen · Taskbar clock stays live"
         : !snapshot.live
           ? "Pass-through · Sharing plain Screen 1"
-          : snapshot.safeScreenOpen
-            ? "Taskbar icons hidden for Hide mode · Kept visible for Blur & Cover"
-            : "Safe Screen closed · Reopen mirror to stream";
+          : !snapshot.safeScreenOpen
+            ? "Safe Screen closed · Reopen mirror to stream"
+            : isAllowlist
+              ? "Focus mode · Only selected apps are visible to audience"
+              : "Taskbar hidden on Hide · Kept visible on Blur & Cover";
 
   const autoHideEngaged =
     snapshot.live &&
     !snapshot.captureBypassEnabled &&
-    snapshot.rules.some((r) => r.enabled);
+    (isAllowlist || snapshot.rules.some((r) => r.enabled));
 
   return (
     <div className="fixed inset-0 flex flex-col overflow-hidden bg-canvas text-foreground select-none">
@@ -694,20 +759,88 @@ export function App() {
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={handleRefreshApps}
-              aria-label="Refresh applications"
-              className="flex items-center gap-1 rounded-[6px] px-2 py-1 text-xs text-muted-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
-            >
-              <TablerIcon
-                name="refresh"
-                size={14}
-                className={cn(refreshingApps && "animate-spin")}
-              />
-              <span>Refresh</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              {/* Quiet 1-click Strategy Switch: Hide selected (Blacklist) | Show only (Allowlist) */}
+              <div
+                role="group"
+                aria-label="Protection mode"
+                className="flex items-center rounded-[7px] border border-border bg-background p-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => void handleSetStrategy("blacklist")}
+                  className={cn(
+                    "rounded-[5px] px-2 py-0.5 text-[11px] font-medium transition-colors duration-fast",
+                    !isAllowlist
+                      ? "bg-card text-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                  title="Hide, blur, or cover selected applications"
+                >
+                  Hide
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSetStrategy("allowlist")}
+                  className={cn(
+                    "rounded-[5px] px-2 py-0.5 text-[11px] font-medium transition-colors duration-fast",
+                    isAllowlist
+                      ? "bg-card text-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                  title="Focus mode: show ONLY selected apps; auto-hide everything else"
+                >
+                  Show only
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleRefreshApps}
+                aria-label="Refresh applications"
+                title="Refresh applications"
+                className="flex size-6 items-center justify-center rounded-[6px] text-muted-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
+              >
+                <TablerIcon
+                  name="refresh"
+                  size={14}
+                  className={cn(refreshingApps && "animate-spin")}
+                />
+              </button>
+            </div>
           </div>
+
+          {/* Active Per-Tab Browser Shield Chips (shown only when tab rules exist) */}
+          {tabRules.length > 0 && (
+            <div className="mb-2.5 flex shrink-0 flex-wrap items-center gap-1.5">
+              {tabRules.map((tr) => (
+                <div
+                  key={tr.id}
+                  className="inline-flex items-center gap-1.5 rounded-[7px] border border-border bg-surface px-2 py-1 text-[11px]"
+                >
+                  <span className="max-w-[110px] truncate font-medium text-foreground">
+                    {tr.name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCycleTabRuleMode(tr)}
+                    title="Click to cycle tab mode (Blur / Cover / Hide)"
+                    className="rounded-[4px] bg-card px-1.5 py-0.5 text-[10px] capitalize text-secondary-foreground hover:text-foreground"
+                  >
+                    {tr.mode}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveTabRule(tr.id)}
+                    aria-label={`Remove ${tr.name} tab rule`}
+                    className="text-muted-foreground hover:text-foreground"
+                  >
+                    <TablerIcon name="close" size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
 
           {runningApps.length === 0 ? (
             <div className="flex flex-1 items-center justify-center rounded-[10px] border border-border bg-surface px-4 text-center text-xs text-muted-foreground">
@@ -717,7 +850,7 @@ export function App() {
             <div className="openscreen-scroll min-h-0 flex-1 space-y-2 overflow-y-auto overflow-x-hidden pr-1">
               {runningApps.map((app) => {
                 const rule = findMatchingRuleForApp(app, snapshot.rules);
-                const isProtected = Boolean(rule?.enabled);
+                const isSelected = Boolean(rule?.enabled);
                 const activeMode: RedactionMode =
                   rule?.mode ??
                   lastModeByAppRef.current[appIdentityKey(app)] ??
@@ -726,32 +859,56 @@ export function App() {
                 const subtitle = app.isMinimized
                   ? `Minimized · ${rawTitle}`
                   : rawTitle;
+                const tabKeyword = isBrowserApp(app)
+                  ? extractTabKeyword(app.windowTitle)
+                  : null;
+                const tabAlreadyProtected =
+                  tabKeyword !== null &&
+                  tabRules.some(
+                    (tr) =>
+                      tr.matchTitleContains?.toLowerCase() ===
+                      tabKeyword.toLowerCase()
+                  );
 
                 return (
                   <div
                     key={appIdentityKey(app)}
                     className={cn(
                       "space-y-2 rounded-[10px] border px-3.5 py-2.5 transition-colors duration-fast",
-                      isProtected
+                      isSelected
                         ? "border-foreground/[0.13] bg-surface"
                         : "border-border bg-surface/65 hover:bg-surface"
                     )}
                   >
-                    <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center justify-between gap-2.5">
                       <div className="flex min-w-0 flex-1 items-center gap-2.5">
                         <TablerIcon
                           name={app.iconKey}
                           size={16}
                           className={cn(
                             "shrink-0 transition-colors duration-fast",
-                            isProtected
+                            isSelected
                               ? "text-foreground"
                               : "text-muted-foreground"
                           )}
                         />
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-[13px] font-medium text-foreground">
-                            {app.displayName}
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[13px] font-medium text-foreground">
+                              {app.displayName}
+                            </span>
+                            {isAllowlist && (
+                              <span
+                                className={cn(
+                                  "shrink-0 text-[10px]",
+                                  isSelected
+                                    ? "text-success-soft-foreground"
+                                    : "text-muted-foreground"
+                                )}
+                              >
+                                {isSelected ? "Visible" : "Hidden"}
+                              </span>
+                            )}
                           </div>
                           <div className="truncate text-[11px] text-muted-foreground">
                             {subtitle}
@@ -759,17 +916,34 @@ export function App() {
                         </div>
                       </div>
 
-                      <Switch
-                        size="sm"
-                        checked={isProtected}
-                        onCheckedChange={(checked) =>
-                          void handleToggleAppProtection(app, checked)
-                        }
-                        aria-label={`Protect ${app.displayName}`}
-                      />
+                      <div className="flex shrink-0 items-center gap-2">
+                        {tabKeyword && !tabAlreadyProtected && (!isSelected || isAllowlist) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleProtectBrowserTab(app)}
+                            title={`Protect only "${tabKeyword}" tab`}
+                            className="rounded-[6px] border border-border bg-background px-1.5 py-0.5 text-[10px] font-medium text-secondary-foreground transition-colors duration-fast hover:bg-card hover:text-foreground"
+                          >
+                            + Tab
+                          </button>
+                        )}
+
+                        <Switch
+                          size="sm"
+                          checked={isSelected}
+                          onCheckedChange={(checked) =>
+                            void handleToggleAppProtection(app, checked)
+                          }
+                          aria-label={
+                            isAllowlist
+                              ? `Allow ${app.displayName}`
+                              : `Protect ${app.displayName}`
+                          }
+                        />
+                      </div>
                     </div>
 
-                    {isProtected && (
+                    {!isAllowlist && isSelected && (
                       <div className="flex items-center justify-between gap-2 border-t border-border pt-2">
                         <span className="text-[11px] text-muted-foreground">
                           Audience effect
@@ -813,14 +987,40 @@ export function App() {
       {/* Quiet Footer Bar (38px) */}
       <footer className="flex h-[38px] shrink-0 items-center justify-between gap-3 border-t border-border bg-background px-5 text-xs text-muted-foreground">
         <span className="truncate">{footerText}</span>
-        <button
-          type="button"
-          onClick={handleFocusSafeScreen}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-[6px] px-2 py-1 text-xs text-secondary-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
-        >
-          <span>{snapshot.safeScreenOpen ? "Show mirror" : "Reopen mirror"}</span>
-          <TablerIcon name="dualScreen" size={14} />
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleToggleHideNotifications()}
+            title="Auto-hide incoming Windows toast notifications on audience screen"
+            className={cn(
+              "inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-[11px] transition-colors duration-fast hover:bg-foreground/[0.06]",
+              snapshot.hideNotifications
+                ? "text-success-soft-foreground"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            <TablerIcon name="bellOff" size={13} />
+            <span>Toasts {snapshot.hideNotifications ? "Shield" : "Off"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleCycleCoverStyle()}
+            title="Cycle Cover style: Frosted / Solid / Paused"
+            className="rounded-[6px] px-2 py-1 text-[11px] text-secondary-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
+          >
+            Cover: {COVER_STYLE_LABEL[snapshot.coverStyle]}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleFocusSafeScreen}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-[6px] px-2 py-1 text-xs text-secondary-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
+          >
+            <span>{snapshot.safeScreenOpen ? "Show mirror" : "Reopen mirror"}</span>
+            <TablerIcon name="dualScreen" size={14} />
+          </button>
+        </div>
       </footer>
     </div>
   );

@@ -1,5 +1,9 @@
 export type RedactionMode = "blur" | "cover" | "hide";
 
+export type ProtectionStrategy = "blacklist" | "allowlist";
+
+export type CoverStyle = "solid" | "frosted" | "paused";
+
 export type RuleCategory = "app" | "tab" | "system" | "ocr";
 
 export interface WindowRect {
@@ -43,6 +47,9 @@ export interface EngineSnapshot {
   freezeShortcut: string;
   captureBypassEnabled: boolean;
   alwaysOnTop: boolean;
+  strategy: ProtectionStrategy;
+  coverStyle: CoverStyle;
+  hideNotifications: boolean;
   safeScreenOpen: boolean;
   safeScreenMinimized: boolean;
   safeScreenRenderer?: string;

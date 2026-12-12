@@ -1,4 +1,4 @@
-use crate::models::{RedactionMode, WindowRect};
+use crate::models::{CoverStyle, RedactionMode, WindowRect};
 
 fn clamp_rect(rect: WindowRect, width: u32, height: u32) -> Option<(usize, usize, usize, usize)> {
     let x0 = rect.x.max(0) as usize;
@@ -247,6 +247,102 @@ pub fn apply_cover(rgba: &mut [u8], width: u32, height: u32, rect: WindowRect) {
             rgba[idx + 1] = 0;
             rgba[idx + 2] = 0;
             rgba[idx + 3] = 255;
+        }
+    }
+}
+
+/// Applies the selected `CoverStyle` (`Solid`, `Frosted`, or `Paused`) over a protected rectangle.
+pub fn apply_cover_with_style(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    rect: WindowRect,
+    style: CoverStyle,
+) {
+    match style {
+        CoverStyle::Solid => apply_cover(rgba, width, height, rect),
+        CoverStyle::Frosted => {
+            let Some((x0, y0, x1, y1)) = clamp_rect(rect, width, height) else {
+                return;
+            };
+            // Heavy fast pyramid blur + dark frosted graphite tint + 1px quiet hairline border
+            apply_blur(rgba, width, height, rect, 28);
+            let stride = width as usize;
+            for y in y0..y1 {
+                let border_y = y == y0 || y + 1 == y1;
+                for x in x0..x1 {
+                    let idx = (y * stride + x) * 4;
+                    if border_y || x == x0 || x + 1 == x1 {
+                        rgba[idx] = 44;
+                        rgba[idx + 1] = 48;
+                        rgba[idx + 2] = 56;
+                        rgba[idx + 3] = 255;
+                    } else {
+                        // Blend 64% dark frosted surface (#101216) over deeply blurred image
+                        rgba[idx] = ((rgba[idx] as u32 * 92 + 16 * 164) >> 8) as u8;
+                        rgba[idx + 1] = ((rgba[idx + 1] as u32 * 92 + 18 * 164) >> 8) as u8;
+                        rgba[idx + 2] = ((rgba[idx + 2] as u32 * 92 + 22 * 164) >> 8) as u8;
+                        rgba[idx + 3] = 255;
+                    }
+                }
+            }
+        }
+        CoverStyle::Paused => {
+            let Some((x0, y0, x1, y1)) = clamp_rect(rect, width, height) else {
+                return;
+            };
+            let stride = width as usize;
+            let rw = x1 - x0;
+            let rh = y1 - y0;
+            let cx = x0 + rw / 2;
+            let cy = y0 + rh / 2;
+            let badge_r = (rw.min(rh) / 10).clamp(14, 28) as isize;
+            let r_outer_sq = badge_r * badge_r;
+            let r_inner_sq = (badge_r - 2).max(1) * (badge_r - 2).max(1);
+            let bar_h = (badge_r * 45 / 100).max(5);
+            let bar_w = (badge_r / 5).max(2);
+            let bar_gap = (badge_r / 4).max(3);
+
+            for y in y0..y1 {
+                let border_y = y == y0 || y + 1 == y1;
+                let dy = y as isize - cy as isize;
+                for x in x0..x1 {
+                    let idx = (y * stride + x) * 4;
+                    if border_y || x == x0 || x + 1 == x1 {
+                        rgba[idx] = 38;
+                        rgba[idx + 1] = 42;
+                        rgba[idx + 2] = 50;
+                        rgba[idx + 3] = 255;
+                        continue;
+                    }
+
+                    let dx = x as isize - cx as isize;
+                    let d2 = dx * dx + dy * dy;
+                    let in_ring = rw >= 80 && rh >= 60 && d2 <= r_outer_sq && d2 >= r_inner_sq;
+                    let in_bars = rw >= 80
+                        && rh >= 60
+                        && dy.abs() <= bar_h
+                        && ((dx >= -bar_gap - bar_w && dx <= -bar_gap)
+                            || (dx >= bar_gap && dx <= bar_gap + bar_w));
+
+                    if in_bars {
+                        rgba[idx] = 212;
+                        rgba[idx + 1] = 216;
+                        rgba[idx + 2] = 224;
+                        rgba[idx + 3] = 255;
+                    } else if in_ring {
+                        rgba[idx] = 74;
+                        rgba[idx + 1] = 80;
+                        rgba[idx + 2] = 92;
+                        rgba[idx + 3] = 255;
+                    } else {
+                        rgba[idx] = 17;
+                        rgba[idx + 1] = 19;
+                        rgba[idx + 2] = 23;
+                        rgba[idx + 3] = 255;
+                    }
+                }
+            }
         }
     }
 }
@@ -629,6 +725,27 @@ mod tests {
         assert_eq!(&buf[0..4], &[255, 255, 255, 255]);
         let center = (5 * 10 + 5) * 4;
         assert_eq!(&buf[center..center + 4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn test_apply_cover_with_frosted_and_paused_styles() {
+        let rect = WindowRect {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 90,
+        };
+        let mut frosted = vec![240u8; 120 * 90 * 4];
+        apply_cover_with_style(&mut frosted, 120, 90, rect, CoverStyle::Frosted);
+        // Border should be subtle hairline and interior dimmed frosted (not pure white, not pure black)
+        assert_eq!(&frosted[0..3], &[44, 48, 56]);
+        let mid = (45 * 120 + 60) * 4;
+        assert!(frosted[mid] > 20 && frosted[mid] < 140);
+
+        let mut paused = vec![240u8; 120 * 90 * 4];
+        apply_cover_with_style(&mut paused, 120, 90, rect, CoverStyle::Paused);
+        let corner_bg = (5 * 120 + 5) * 4;
+        assert_eq!(&paused[corner_bg..corner_bg + 3], &[17, 19, 23]);
     }
 
     #[test]

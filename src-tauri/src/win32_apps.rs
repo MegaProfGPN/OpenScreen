@@ -615,24 +615,119 @@ pub fn should_include_untitled_startup_window(
     )
 }
 
+/// Returns `true` when `app` is a Windows 10/11 Shell toast notification popup banner
+/// (e.g. incoming WhatsApp, Discord, SMS, or OTP toast in the bottom-right corner) so OpenScreen's
+/// Notification Auto-Shield can automatically hide it from the audience stream without touching
+/// Start Menu or normal applications.
+pub fn is_windows_notification_toast(app: &DetectedApp) -> bool {
+    if app.is_minimized || !app.rect.is_valid() {
+        return false;
+    }
+    let proc_lower = app.process_name.to_ascii_lowercase();
+    if !proc_lower.contains("shellexperiencehost") {
+        return false;
+    }
+    // Real Windows toast banners are compact popups (never full-screen overlays)
+    if app.rect.width > 540 || app.rect.height > 360 {
+        return false;
+    }
+    let title_lower = app.window_title.to_ascii_lowercase();
+    title_lower.contains("notification")
+        || title_lower.contains("toast")
+        || title_lower == "windows shell experience host"
+}
+
 #[cfg(windows)]
-pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
+fn resolve_process_exe_name(pid: u32) -> Option<String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows::core::PWSTR;
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
-    use windows::Win32::Graphics::Dwm::{
-        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-    };
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
+
+    unsafe {
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut path_buf = vec![0u16; 1024];
+        let mut size = path_buf.len() as u32;
+        let resolved = if QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok()
+        {
+            let full_path = OsString::from_wide(&path_buf[..size as usize])
+                .to_string_lossy()
+                .to_string();
+            std::path::Path::new(&full_path)
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
+        resolved
+    }
+}
+
+/// For Microsoft Store / UWP windows hosted inside `ApplicationFrameHost.exe`, inspects child
+/// windows (`Windows.UI.Core.CoreWindow`) to extract the real underlying application PID so
+/// EVERY Store app (WhatsApp, Spotify Store, Instagram, Mail, Photos, Notion, etc.) gets its
+/// true unique process identity without hardcoding app names!
+#[cfg(windows)]
+fn resolve_uwp_child_pid(
+    host_hwnd: windows::Win32::Foundation::HWND,
+    host_pid: u32,
+) -> Option<u32> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetWindowThreadProcessId};
+
+    struct ChildProbe {
+        host_pid: u32,
+        child_pid: u32,
+    }
+
+    unsafe extern "system" fn child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let probe = &mut *(lparam.0 as *mut ChildProbe);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && pid != probe.host_pid {
+            probe.child_pid = pid;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut probe = ChildProbe {
+        host_pid,
+        child_pid: 0,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            host_hwnd,
+            Some(child_proc),
+            LPARAM((&mut probe as *mut ChildProbe) as isize),
+        );
+    }
+    (probe.child_pid != 0).then_some(probe.child_pid)
+}
+
+#[cfg(windows)]
+pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect,
+        EnumWindows, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-        WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GW_OWNER, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     struct Collector {
@@ -698,36 +793,30 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             return BOOL(1);
         }
 
-        // Resolve executable name
-        let mut process_name = String::from("unknown.exe");
-        if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            let mut path_buf = vec![0u16; 1024];
-            let mut size = path_buf.len() as u32;
-            if QueryFullProcessImageNameW(
-                proc_handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(path_buf.as_mut_ptr()),
-                &mut size,
-            )
-            .is_ok()
-            {
-                let full_path = OsString::from_wide(&path_buf[..size as usize])
-                    .to_string_lossy()
-                    .to_string();
-                if let Some(file_name) = std::path::Path::new(&full_path).file_name() {
-                    process_name = file_name.to_string_lossy().to_string();
+        // Resolve executable name — for Microsoft Store UWP `ApplicationFrameHost.exe`, resolve
+        // the real child `CoreWindow` PID so every Store app gets its true unique process name!
+        let mut effective_pid = pid;
+        let mut process_name =
+            resolve_process_exe_name(pid).unwrap_or_else(|| String::from("unknown.exe"));
+        if process_name.eq_ignore_ascii_case("applicationframehost.exe") {
+            if let Some(child_pid) = resolve_uwp_child_pid(hwnd, pid) {
+                if let Some(child_exe) = resolve_process_exe_name(child_pid) {
+                    effective_pid = child_pid;
+                    process_name = child_exe;
                 }
             }
-            let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
         }
 
         let is_toolwindow = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+        let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
         let proc_lower = process_name.to_ascii_lowercase();
         let title_lower = window_title.to_ascii_lowercase();
 
-        // Skip generic toolwindows (tray popups, overlays, helper bars) unless they are Windows
-        // Shell toasts or startup splash/updater windows for chat apps (e.g. Discord Updater).
+        // Skip generic unowned toolwindows (tray popups, helper bars) unless they are Windows
+        // Shell toasts, app-owned pop-out/dialog windows (e.g. Discord pop-out call), or startup
+        // splash/updater windows.
         if is_toolwindow
+            && !has_owner
             && !proc_lower.contains("shellexperiencehost")
             && !title_lower.contains("discord")
             && !title_lower.contains("whatsapp")
@@ -760,6 +849,14 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
         if !is_minimized && (win_rect.width < 80 || win_rect.height < 60) {
             return BOOL(1);
         }
+        // Filter tiny owned toolwindows (tooltips / floating micro-pills) while keeping pop-out calls
+        if is_toolwindow
+            && has_owner
+            && !proc_lower.contains("shellexperiencehost")
+            && (is_minimized || win_rect.width < 140 || win_rect.height < 90)
+        {
+            return BOOL(1);
+        }
 
         if window_title.is_empty()
             && !should_include_untitled_startup_window(
@@ -779,7 +876,7 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
 
         collector.apps.push(DetectedApp {
             hwnd: hwnd.0 as isize,
-            pid,
+            pid: effective_pid,
             process_name,
             display_name,
             window_title,
@@ -848,10 +945,19 @@ pub fn taskbar_button_matches_rule(button: &TaskbarAppButton, rule: &ProtectionR
         if stem.len() >= 2 {
             match stem.as_str() {
                 "code" => keywords.push("visual studio code".into()),
+                "devenv" => keywords.push("visual studio".into()),
                 "msedge" => keywords.push("microsoft edge".into()),
                 "chrome" => keywords.push("google chrome".into()),
                 "explorer" => keywords.push("file explorer".into()),
                 "firefox" => keywords.push("mozilla firefox".into()),
+                "winword" => keywords.push("word".into()),
+                "powerpnt" => keywords.push("powerpoint".into()),
+                "excel" => keywords.push("excel".into()),
+                "obs64" | "obs32" => keywords.push("obs studio".into()),
+                "acrobat" | "acrord32" => keywords.push("adobe acrobat".into()),
+                "soffice" => keywords.push("libreoffice".into()),
+                "windowsterminal" => keywords.push("terminal".into()),
+                "ms-teams" | "teams" => keywords.push("microsoft teams".into()),
                 _ => {}
             }
             keywords.push(stem);
@@ -1231,5 +1337,74 @@ mod tests {
             false,
             tiny
         ));
+    }
+
+    #[test]
+    fn test_is_windows_notification_toast_catches_banners_and_skips_apps() {
+        let toast = DetectedApp {
+            hwnd: 500,
+            pid: 99,
+            process_name: "ShellExperienceHost.exe".into(),
+            display_name: "ShellExperienceHost".into(),
+            window_title: "New notification".into(),
+            rect: WindowRect {
+                x: 1500,
+                y: 900,
+                width: 396,
+                height: 152,
+            },
+            is_minimized: false,
+            icon_key: "appWindow".into(),
+        };
+        assert!(is_windows_notification_toast(&toast));
+
+        // Fullscreen ShellExperienceHost overlay or regular Discord window must NOT match
+        let big_shell = DetectedApp {
+            rect: WindowRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            ..toast.clone()
+        };
+        assert!(!is_windows_notification_toast(&big_shell));
+
+        let discord = DetectedApp {
+            process_name: "Discord.exe".into(),
+            window_title: "New notification - Discord".into(),
+            ..toast
+        };
+        assert!(!is_windows_notification_toast(&discord));
+    }
+
+    #[test]
+    fn test_taskbar_button_matches_office_and_obs_aliases() {
+        let ppt_rule = ProtectionRule {
+            id: "app-powerpnt".into(),
+            name: "Powerpnt".into(),
+            short_name: "Powerpnt".into(),
+            source_label: "POWERPNT.EXE".into(),
+            match_process: Some("powerpnt".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: crate::models::RuleCategory::App,
+            icon_key: "appWindow".into(),
+            enabled: true,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+        let ppt_btn = TaskbarAppButton {
+            name: "PowerPoint - 1 running window".into(),
+            automation_id: "Appid: Microsoft.Office.POWERPNT.EXE.15".into(),
+            rect: WindowRect {
+                x: 700,
+                y: 1152,
+                width: 44,
+                height: 48,
+            },
+            is_app: true,
+        };
+        assert!(taskbar_button_matches_rule(&ppt_btn, &ppt_rule));
     }
 }
