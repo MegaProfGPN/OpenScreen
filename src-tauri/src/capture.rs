@@ -1,9 +1,9 @@
-use crate::models::{
-    DetectedApp, PreviewFrame, ProtectionRule, RedactionMode, RuleCategory, WindowRect,
-};
-use crate::ocr::{scan_rgba_for_secrets, SecretMatch};
+use crate::models::{DetectedApp, PreviewFrame, ProtectionRule, RedactionMode, WindowRect};
 use crate::redactor::{
     apply_blackout, apply_blur, apply_redaction, compute_visible_rects, CleanBackground,
+};
+use crate::win32_apps::{
+    is_openscreen_taskbar_button, taskbar_button_matches_rule, TaskbarAppButton,
 };
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
@@ -17,12 +17,28 @@ pub struct RawDesktopFrame {
     pub phys_height: u32,
 }
 
+/// Caches UI Automation taskbar button rectangles for ~400ms so per-app taskbar icon hiding
+/// adds virtually zero overhead to the 16 FPS audience capture loop.
 #[derive(Debug, Default)]
-pub struct OcrCache {
+pub struct TaskbarButtonCache {
     pub last_scan: Option<Instant>,
-    pub last_flags: (bool, bool),
-    pub matches: Vec<SecretMatch>,
-    pub last_ocr_duration_ms: f32,
+    pub buttons: Vec<TaskbarAppButton>,
+}
+
+impl TaskbarButtonCache {
+    pub fn get_or_refresh(&mut self, any_active: bool) -> Vec<TaskbarAppButton> {
+        if !any_active {
+            return Vec::new();
+        }
+        let stale = self
+            .last_scan
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(600));
+        if stale {
+            self.buttons = crate::win32_apps::enumerate_taskbar_app_buttons();
+            self.last_scan = Some(Instant::now());
+        }
+        self.buttons.clone()
+    }
 }
 
 /// Holds the frozen audience framebuffer (with locked screen + locked cursor) so that ONLY
@@ -35,7 +51,6 @@ pub struct FrozenState {
     pub phys_height: u32,
     pub clock_phys_rect: Option<WindowRect>,
     pub masked_regions: usize,
-    pub ocr_hits: usize,
     pub last_clock_patch: Instant,
     pub frame: PreviewFrame,
 }
@@ -304,7 +319,6 @@ pub fn refresh_frozen_frame_with_dirty(frozen: &mut FrozenState) -> (PreviewFram
                 frozen.width,
                 frozen.height,
                 frozen.masked_regions,
-                frozen.ocr_hits,
                 started.elapsed().as_secs_f32() * 1000.0,
             ) {
                 frozen.frame = updated;
@@ -660,62 +674,203 @@ fn scale_rect(rect: WindowRect, sx: f32, sy: f32) -> WindowRect {
     }
 }
 
-/// Masks ONLY the app-buttons section of the Windows taskbar on the audience Safe Screen
-/// (sampling the taskbar's own background color) so hidden app icons never leak to viewers,
-/// while preserving the real live Windows clock (`TrayClock`) on the right side!
-pub fn mask_taskbar_app_icons(
+/// Compacts & re-centers contiguous taskbar button clusters on the audience frame when one or
+/// more apps are set to `Hide`:
+/// - Erases the hidden app button(s) cleanly with the sampled surrounding taskbar background.
+/// - Slides the remaining visible icons tightly together (preserving native inter-button spacing)
+///   with zero empty gap, and re-centers centered Windows 11 taskbars (or keeps left-aligned
+///   taskbars anchored left) so the audience taskbar looks 100% native!
+pub fn compact_taskbar_icons(
     rgba: &mut [u8],
     width: u32,
     height: u32,
-    taskbar: WindowRect,
-    clock: Option<WindowRect>,
+    buttons: &[(WindowRect, bool)],
+    taskbar_rect: Option<WindowRect>,
 ) {
-    let tx0 = taskbar.x.max(0) as usize;
-    let ty0 = taskbar.y.max(0) as usize;
-    let tx1 = (taskbar.x + taskbar.width).min(width as i32).max(0) as usize;
-    let ty1 = (taskbar.y + taskbar.height).min(height as i32).max(0) as usize;
-    if tx1 <= tx0 || ty1 <= ty0 {
+    if !buttons.iter().any(|&(_, hidden)| hidden) {
         return;
     }
 
-    // Keep the clock region untouched so the real-time taskbar clock remains visible
-    let mask_x1 = match clock.filter(WindowRect::is_valid) {
-        Some(c) if taskbar.width > taskbar.height => (c.x.max(0) as usize).clamp(tx0, tx1),
-        _ => tx1,
-    };
-
-    // Sample 5 pixels across the unobstructed inner top strip (preferring right-of-center near
-    // the tray, away from Windows 11's left-side Widgets icon) and take the median RGB color!
+    let fw = width as i32;
+    let fh = height as i32;
     let stride = width as usize;
-    let sample_y = (ty0 + 2).min(ty1 - 1);
-    let span = mask_x1.saturating_sub(tx0).max(1);
-    let sample_xs = [
-        (tx0 + span / 5).min(mask_x1.saturating_sub(1)),
-        (tx0 + span / 3).min(mask_x1.saturating_sub(1)),
-        (tx0 + (span * 2) / 3).min(mask_x1.saturating_sub(1)),
-        (tx0 + (span * 4) / 5).min(mask_x1.saturating_sub(1)),
-        mask_x1.saturating_sub(4).max(tx0),
-    ];
-    let mut rs = [0u8; 5];
-    let mut gs = [0u8; 5];
-    let mut bs = [0u8; 5];
-    for (i, &sx) in sample_xs.iter().enumerate() {
-        let s_idx = (sample_y * stride + sx) * 4;
-        rs[i] = rgba[s_idx];
-        gs[i] = rgba[s_idx + 1];
-        bs[i] = rgba[s_idx + 2];
-    }
-    rs.sort_unstable();
-    gs.sort_unstable();
-    bs.sort_unstable();
-    let bg = [rs[2], gs[2], bs[2], 255];
 
-    // Preserve 1px top taskbar border line for a completely natural Windows appearance
-    let fill_y0 = (ty0 + 1).min(ty1);
-    for y in fill_y0..ty1 {
-        for x in tx0..mask_x1 {
-            let idx = (y * stride + x) * 4;
-            rgba[idx..idx + 4].copy_from_slice(&bg);
+    // Partition sorted buttons into contiguous horizontal clusters (gap <= 24px)
+    let mut clusters: Vec<Vec<(WindowRect, bool)>> = Vec::new();
+    for &(rect, hidden) in buttons {
+        if !rect.is_valid() {
+            continue;
+        }
+        let join_prev = clusters
+            .last()
+            .and_then(|c| c.last())
+            .is_some_and(|(p, _)| {
+                let gap = rect.x - (p.x + p.width);
+                gap <= 24
+            });
+        if join_prev {
+            if let Some(last) = clusters.last_mut() {
+                last.push((rect, hidden));
+            }
+        } else {
+            clusters.push(vec![(rect, hidden)]);
+        }
+    }
+
+    let tb_valid = taskbar_rect.filter(WindowRect::is_valid);
+
+    for cluster in clusters {
+        if !cluster.iter().any(|&(_, hidden)| hidden) {
+            continue;
+        }
+
+        let cx0 = cluster
+            .iter()
+            .map(|(r, _)| r.x)
+            .min()
+            .unwrap_or(0)
+            .clamp(0, fw) as usize;
+        let cx1 = cluster
+            .iter()
+            .map(|(r, _)| r.x + r.width)
+            .max()
+            .unwrap_or(0)
+            .clamp(0, fw) as usize;
+        if cx1 <= cx0 {
+            continue;
+        }
+
+        let (tb_y0, tb_y1) = match tb_valid {
+            Some(tb) => (
+                tb.y.clamp(0, fh) as usize,
+                (tb.y + tb.height).clamp(0, fh) as usize,
+            ),
+            None => (
+                cluster
+                    .iter()
+                    .map(|(r, _)| r.y)
+                    .min()
+                    .unwrap_or(0)
+                    .clamp(0, fh) as usize,
+                cluster
+                    .iter()
+                    .map(|(r, _)| r.y + r.height)
+                    .max()
+                    .unwrap_or(0)
+                    .clamp(0, fh) as usize,
+            ),
+        };
+        let fill_y0 = (tb_y0 + 1).min(tb_y1);
+        let band_h = tb_y1.saturating_sub(fill_y0);
+        let cluster_w = cx1 - cx0;
+        if band_h == 0 || cluster_w == 0 {
+            continue;
+        }
+
+        // Snapshot original cluster pixels so we can cleanly re-blit kept buttons without overlap corruption
+        let mut scratch = vec![0u8; cluster_w * band_h * 4];
+        for row in 0..band_h {
+            let src_start = ((fill_y0 + row) * stride + cx0) * 4;
+            let dst_start = row * cluster_w * 4;
+            scratch[dst_start..dst_start + cluster_w * 4]
+                .copy_from_slice(&rgba[src_start..src_start + cluster_w * 4]);
+        }
+
+        // Sample 6 clean taskbar background pixels strictly OUTSIDE `[cx0..cx1)`
+        let max_x = width.saturating_sub(1) as usize;
+        let mid_y = (fill_y0 + band_h / 2).min(height.saturating_sub(1) as usize);
+        let top_y = fill_y0.min(height.saturating_sub(1) as usize);
+        let sample_pts = [
+            (cx0.saturating_sub(3), mid_y),
+            (cx0.saturating_sub(8), top_y),
+            (cx0.saturating_sub(14), mid_y),
+            ((cx1 + 2).min(max_x), mid_y),
+            ((cx1 + 7).min(max_x), top_y),
+            ((cx1 + 13).min(max_x), mid_y),
+        ];
+        let mut rs = [0u8; 6];
+        let mut gs = [0u8; 6];
+        let mut bs = [0u8; 6];
+        for (i, &(sx, sy)) in sample_pts.iter().enumerate() {
+            let idx = (sy * stride + sx) * 4;
+            rs[i] = rgba[idx];
+            gs[i] = rgba[idx + 1];
+            bs[i] = rgba[idx + 2];
+        }
+        rs.sort_unstable();
+        gs.sort_unstable();
+        bs.sort_unstable();
+        let bg = [rs[3], gs[3], bs[3], 255];
+
+        // Clear the entire cluster band to the clean taskbar background color
+        for y in fill_y0..tb_y1 {
+            for x in cx0..cx1 {
+                let idx = (y * stride + x) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&bg);
+            }
+        }
+
+        let kept: Vec<WindowRect> = cluster
+            .iter()
+            .filter_map(|&(r, hidden)| (!hidden).then_some(r))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+
+        // Preserve native inter-button pixel spacing (median adjacent gap inside this cluster)
+        let mut gaps: Vec<usize> = cluster
+            .windows(2)
+            .filter_map(|w| {
+                let g = w[1].0.x - (w[0].0.x + w[0].0.width);
+                (g >= 0).then_some((g as usize).min(12))
+            })
+            .collect();
+        let std_gap = if gaps.is_empty() {
+            0
+        } else {
+            gaps.sort_unstable();
+            gaps[gaps.len() / 2]
+        };
+
+        let kept_widths: Vec<usize> = kept
+            .iter()
+            .map(|r| {
+                let bx0 = r.x.clamp(0, fw) as usize;
+                let bx1 = (r.x + r.width).clamp(0, fw) as usize;
+                bx1.saturating_sub(bx0)
+            })
+            .collect();
+        let compacted_w: usize =
+            kept_widths.iter().sum::<usize>() + std_gap * kept.len().saturating_sub(1);
+
+        let is_left_aligned = tb_valid.is_some_and(|tb| {
+            let tb_x = tb.x.max(0) as usize;
+            let tb_w = tb.width.max(1) as usize;
+            cx0 < tb_x + tb_w / 8
+        });
+
+        let mut dst_x = if is_left_aligned {
+            cx0
+        } else {
+            cx0 + cluster_w.saturating_sub(compacted_w) / 2
+        };
+
+        for (btn, bw) in kept.iter().zip(kept_widths.iter().copied()) {
+            if bw == 0 {
+                continue;
+            }
+            let src_rel_x = (btn.x.clamp(0, fw) as usize).saturating_sub(cx0);
+            let copy_w = bw
+                .min(cluster_w.saturating_sub(src_rel_x))
+                .min((width as usize).saturating_sub(dst_x));
+            for row in 0..band_h {
+                let s_off = (row * cluster_w + src_rel_x) * 4;
+                let d_off = ((fill_y0 + row) * stride + dst_x) * 4;
+                rgba[d_off..d_off + copy_w * 4]
+                    .copy_from_slice(&scratch[s_off..s_off + copy_w * 4]);
+            }
+            dst_x = dst_x.saturating_add(bw + std_gap);
         }
     }
 }
@@ -725,7 +880,6 @@ fn encode_rgba_to_preview(
     width: u32,
     height: u32,
     masked_regions: usize,
-    ocr_hits: usize,
     latency_ms: f32,
 ) -> Option<PreviewFrame> {
     let mut rgb = Vec::with_capacity((width * height * 3) as usize);
@@ -747,7 +901,6 @@ fn encode_rgba_to_preview(
         width,
         height,
         masked_regions,
-        ocr_hits,
         latency_ms,
     })
 }
@@ -758,6 +911,8 @@ pub struct CaptureRequest<'a> {
     pub safe_screen_visible_rects: &'a [WindowRect],
     pub taskbar_rect: Option<WindowRect>,
     pub taskbar_clock_rect: Option<WindowRect>,
+    pub taskbar_buttons: &'a [TaskbarAppButton],
+    pub hide_openscreen_taskbar: bool,
     pub live: bool,
     pub panic_blackout: bool,
     pub audience_view: bool,
@@ -771,7 +926,6 @@ pub struct CaptureRequest<'a> {
 pub fn capture_and_redact_with_frozen_state(
     req: &CaptureRequest<'_>,
     clean_bg: &mut CleanBackground,
-    ocr_cache: &mut OcrCache,
 ) -> Option<(PreviewFrame, FrozenState)> {
     let started = Instant::now();
     let work_max_w = req.max_width.clamp(640, 1280);
@@ -852,7 +1006,6 @@ pub fn capture_and_redact_with_frozen_state(
     }
 
     let mut masked_regions = 0usize;
-    let mut ocr_hits = 0usize;
 
     if req.live && req.audience_view {
         if req.panic_blackout {
@@ -886,7 +1039,7 @@ pub fn capture_and_redact_with_frozen_state(
                             }
                         }
                         RedactionMode::Blur => {
-                            apply_blur(&mut frame.rgba, frame.width, frame.height, vrect, 16);
+                            apply_blur(&mut frame.rgba, frame.width, frame.height, vrect, 18);
                         }
                         RedactionMode::Cover => {
                             apply_redaction(
@@ -903,65 +1056,33 @@ pub fn capture_and_redact_with_frozen_state(
                 masked_regions += 1;
             }
 
-            let detect_keys = req
-                .rules
-                .iter()
-                .any(|r| r.id == "apikeys" && r.enabled && r.category == RuleCategory::Ocr);
-            let detect_bal = req
-                .rules
-                .iter()
-                .any(|r| r.id == "balances" && r.enabled && r.category == RuleCategory::Ocr);
-
-            if detect_keys || detect_bal {
-                let needs_rescan = ocr_cache.last_flags != (detect_keys, detect_bal)
-                    || ocr_cache
-                        .last_scan
-                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(850));
-
-                if needs_rescan {
-                    let ocr_start = Instant::now();
-                    ocr_cache.matches = scan_rgba_for_secrets(
-                        &frame.rgba,
-                        frame.width,
-                        frame.height,
-                        detect_keys,
-                        detect_bal,
-                    );
-                    ocr_cache.last_ocr_duration_ms = ocr_start.elapsed().as_secs_f32() * 1000.0;
-                    ocr_cache.last_scan = Some(Instant::now());
-                    ocr_cache.last_flags = (detect_keys, detect_bal);
-                }
-
-                for hit in &ocr_cache.matches {
-                    apply_blur(&mut frame.rgba, frame.width, frame.height, hit.rect, 10);
-                }
-                ocr_hits = ocr_cache.matches.len();
-                masked_regions += ocr_hits;
-            } else {
-                ocr_cache.matches.clear();
-                ocr_cache.last_flags = (false, false);
-            }
-
-            // Mask taskbar app icons on the audience feed when any Hide rule is active,
-            // while keeping the Windows taskbar clock untouched so it stays visible & realtime!
-            let hide_taskbar_icons = req.rules.iter().any(|r| {
-                r.enabled && r.category != RuleCategory::Ocr && r.mode == RedactionMode::Hide
-            });
-            if hide_taskbar_icons {
-                if let Some(tb_phys) = req.taskbar_rect.filter(WindowRect::is_valid) {
-                    let tb_scaled = scale_rect(tb_phys, sx, sy);
-                    let clock_scaled = req
-                        .taskbar_clock_rect
-                        .filter(WindowRect::is_valid)
-                        .map(|c| scale_rect(c, sx, sy));
-                    mask_taskbar_app_icons(
-                        &mut frame.rgba,
-                        frame.width,
-                        frame.height,
-                        tb_scaled,
-                        clock_scaled,
-                    );
-                }
+            // Compact & re-center the Windows taskbar icon strip for ALL active rules (Blur,
+            // Cover, and Hide) plus OpenScreen itself when `Hide OpenScreen` is ON — removing
+            // protected app icons cleanly without blurring the taskbar!
+            if !req.taskbar_buttons.is_empty() {
+                let tb_scaled = req
+                    .taskbar_rect
+                    .filter(WindowRect::is_valid)
+                    .map(|t| scale_rect(t, sx, sy));
+                let scaled_buttons: Vec<(WindowRect, bool)> = req
+                    .taskbar_buttons
+                    .iter()
+                    .map(|btn| {
+                        let hidden = req
+                            .rules
+                            .iter()
+                            .any(|r| taskbar_button_matches_rule(btn, r))
+                            || (req.hide_openscreen_taskbar && is_openscreen_taskbar_button(btn));
+                        (scale_rect(btn.rect, sx, sy), hidden)
+                    })
+                    .collect();
+                compact_taskbar_icons(
+                    &mut frame.rgba,
+                    frame.width,
+                    frame.height,
+                    &scaled_buttons,
+                    tb_scaled,
+                );
             }
 
             // Composite live mouse cursor on top of redacted audience feed (skipped on blackout)
@@ -989,7 +1110,6 @@ pub fn capture_and_redact_with_frozen_state(
         frame.width,
         frame.height,
         masked_regions,
-        ocr_hits,
         latency_ms,
     )?;
 
@@ -1001,7 +1121,6 @@ pub fn capture_and_redact_with_frozen_state(
         phys_height: frame.phys_height,
         clock_phys_rect: req.taskbar_clock_rect,
         masked_regions,
-        ocr_hits,
         last_clock_patch: Instant::now(),
         frame: preview.clone(),
     };
@@ -1014,44 +1133,176 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_mask_taskbar_app_icons_preserves_clock_region() {
-        let mut rgba = vec![200u8; 20 * 10 * 4];
-        // Fill taskbar top-inner strip (y=8, x=0..15) with dark gray taskbar color
-        for x in 0..15 {
-            let idx = (8 * 20 + x) * 4;
-            rgba[idx] = 24;
-            rgba[idx + 1] = 24;
-            rgba[idx + 2] = 24;
-            rgba[idx + 3] = 255;
+    fn test_compact_taskbar_icons_closes_gap_and_recenters_centered_cluster() {
+        // 60x10 frame, taskbar at y=6..10, background RGB=(24,24,24)
+        let mut rgba = vec![24u8; 60 * 10 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
         }
-        // Put a bright blue Widgets pixel on the far left (x=1, y=8) to verify median ignores it!
-        let widget_idx = (8 * 20 + 1) * 4;
-        rgba[widget_idx] = 50;
-        rgba[widget_idx + 1] = 150;
-        rgba[widget_idx + 2] = 255;
-        rgba[widget_idx + 3] = 255;
+
+        // Centered cluster of 3 buttons (each 6px wide, 2px gap):
+        // x=20..26 (Start, white), x=28..34 (Discord, purple - HIDDEN), x=36..42 (Chrome, red)
+        // Cluster span: 20..42 (width 22). After hiding middle 6px button:
+        // Kept width = 6 + 2 + 6 = 14 -> recentered start = 20 + (22 - 14) / 2 = 24!
+        // Expected positions: Start at 24..30 (white), gap 30..32 (bg), Chrome at 32..38 (red).
+        for y in 7..10 {
+            for x in 20..26 {
+                let idx = (y * 60 + x) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&[240, 240, 240, 255]);
+            }
+            for x in 28..34 {
+                let idx = (y * 60 + x) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&[88, 101, 242, 255]);
+            }
+            for x in 36..42 {
+                let idx = (y * 60 + x) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&[234, 67, 53, 255]);
+            }
+        }
 
         let taskbar = WindowRect {
             x: 0,
             y: 6,
-            width: 20,
+            width: 60,
             height: 4,
         };
-        let clock = Some(WindowRect {
-            x: 15,
+        let buttons = [
+            (
+                WindowRect {
+                    x: 20,
+                    y: 6,
+                    width: 6,
+                    height: 4,
+                },
+                false,
+            ),
+            (
+                WindowRect {
+                    x: 28,
+                    y: 6,
+                    width: 6,
+                    height: 4,
+                },
+                true,
+            ),
+            (
+                WindowRect {
+                    x: 36,
+                    y: 6,
+                    width: 6,
+                    height: 4,
+                },
+                false,
+            ),
+        ];
+
+        compact_taskbar_icons(&mut rgba, 60, 10, &buttons, Some(taskbar));
+
+        // Outer margins of old cluster (x=21 and x=40) should now be clean taskbar background
+        assert_eq!(
+            &rgba[(8 * 60 + 21) * 4..(8 * 60 + 21) * 4 + 4],
+            &[24, 24, 24, 255]
+        );
+        assert_eq!(
+            &rgba[(8 * 60 + 40) * 4..(8 * 60 + 40) * 4 + 4],
+            &[24, 24, 24, 255]
+        );
+
+        // Start shifted right to 24..30
+        assert_eq!(
+            &rgba[(8 * 60 + 26) * 4..(8 * 60 + 26) * 4 + 4],
+            &[240, 240, 240, 255]
+        );
+
+        // 2px native gap at 30..32 (clean background, NO purple Discord pixels left!)
+        assert_eq!(
+            &rgba[(8 * 60 + 31) * 4..(8 * 60 + 31) * 4 + 4],
+            &[24, 24, 24, 255]
+        );
+
+        // Chrome shifted left to 32..38 right next to Start — zero empty icon gap!
+        assert_eq!(
+            &rgba[(8 * 60 + 34) * 4..(8 * 60 + 34) * 4 + 4],
+            &[234, 67, 53, 255]
+        );
+    }
+
+    #[test]
+    fn test_compact_taskbar_icons_slides_left_on_left_aligned_taskbar() {
+        let mut rgba = vec![20u8; 60 * 10 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+
+        // Left-aligned cluster starting at x=2 (< 60/8 = 7):
+        // x=2..8 (Start, white), x=10..16 (Discord, purple - HIDDEN), x=18..24 (Chrome, red)
+        for y in 7..10 {
+            for x in 2..8 {
+                let idx = (y * 60 + x) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&[240, 240, 240, 255]);
+            }
+            for x in 10..16 {
+                let idx = (y * 60 + x) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&[88, 101, 242, 255]);
+            }
+            for x in 18..24 {
+                let idx = (y * 60 + x) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&[234, 67, 53, 255]);
+            }
+        }
+
+        let taskbar = WindowRect {
+            x: 0,
             y: 6,
-            width: 5,
+            width: 60,
             height: 4,
-        });
+        };
+        let buttons = [
+            (
+                WindowRect {
+                    x: 2,
+                    y: 6,
+                    width: 6,
+                    height: 4,
+                },
+                false,
+            ),
+            (
+                WindowRect {
+                    x: 10,
+                    y: 6,
+                    width: 6,
+                    height: 4,
+                },
+                true,
+            ),
+            (
+                WindowRect {
+                    x: 18,
+                    y: 6,
+                    width: 6,
+                    height: 4,
+                },
+                false,
+            ),
+        ];
 
-        mask_taskbar_app_icons(&mut rgba, 20, 10, taskbar, clock);
+        compact_taskbar_icons(&mut rgba, 60, 10, &buttons, Some(taskbar));
 
-        // App icon area (x=8, y=8) should be masked to median taskbar background color
-        let masked_idx = (8 * 20 + 8) * 4;
-        assert_eq!(&rgba[masked_idx..masked_idx + 4], &[24, 24, 24, 255]);
-
-        // Clock area (x=17, y=8) must remain untouched
-        let clock_idx = (8 * 20 + 17) * 4;
-        assert_eq!(&rgba[clock_idx..clock_idx + 4], &[200, 200, 200, 200]);
+        // Start stays anchored at x=2..8
+        assert_eq!(
+            &rgba[(8 * 60 + 4) * 4..(8 * 60 + 4) * 4 + 4],
+            &[240, 240, 240, 255]
+        );
+        // Chrome slides directly left into Discord's old slot at x=10..16!
+        assert_eq!(
+            &rgba[(8 * 60 + 12) * 4..(8 * 60 + 12) * 4 + 4],
+            &[234, 67, 53, 255]
+        );
+        // Old Chrome slot (x=18..24) is clean background
+        assert_eq!(
+            &rgba[(8 * 60 + 20) * 4..(8 * 60 + 20) * 4 + 4],
+            &[20, 20, 20, 255]
+        );
     }
 }

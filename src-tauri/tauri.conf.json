@@ -14,15 +14,15 @@
       {
         "label": "main",
         "title": "OpenScreen",
-        "width": 448,
-        "height": 680,
-        "minWidth": 380,
-        "minHeight": 540,
+        "width": 940,
+        "height": 560,
+        "minWidth": 780,
+        "minHeight": 480,
         "resizable": true,
         "decorations": false,
         "transparent": false,
         "alwaysOnTop": true,
-        "center": false
+        "center": true
       }
     ],
     "security": {

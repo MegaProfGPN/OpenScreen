@@ -1,7 +1,5 @@
 export type RedactionMode = "blur" | "cover" | "hide";
 
-export type ShareMode = "safe_screen" | "entire_screen";
-
 export type RuleCategory = "app" | "tab" | "system" | "ocr";
 
 export interface WindowRect {
@@ -39,7 +37,6 @@ export interface ProtectionRule {
 
 export interface EngineSnapshot {
   live: boolean;
-  shareMode: ShareMode;
   panicBlackout: boolean;
   freezeEnabled: boolean;
   screenFrozen: boolean;
@@ -50,7 +47,7 @@ export interface EngineSnapshot {
   safeScreenMinimized: boolean;
   safeScreenRenderer?: string;
   fps: number;
-  ocrLatencyMs: number;
+  latencyMs: number;
   rules: ProtectionRule[];
   detectedApps: DetectedApp[];
 }
@@ -60,6 +57,5 @@ export interface PreviewFrame {
   width: number;
   height: number;
   maskedRegions: number;
-  ocrHits: number;
   latencyMs: number;
 }

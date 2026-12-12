@@ -1,19 +1,16 @@
 pub mod capture;
-pub mod desktop_overlay;
 pub mod mcp_bridge;
 pub mod mcp_server;
 pub mod models;
-pub mod ocr;
 pub mod persistence;
 pub mod redactor;
 pub mod safe_screen_window;
 pub mod win32_apps;
 
-use capture::{FrozenState, OcrCache};
-use desktop_overlay::{OverlayConfig, OverlayController};
+use capture::{FrozenState, TaskbarButtonCache};
 use models::{
     default_rules, DetectedApp, EngineSnapshot, PreviewFrame, ProtectionRule, RedactionMode,
-    RuleCategory, ShareMode,
+    RuleCategory,
 };
 use persistence::{
     default_freeze_shortcut, load_settings_from_path, save_settings_to_path, PersistedSettings,
@@ -21,8 +18,11 @@ use persistence::{
 use redactor::CleanBackground;
 use safe_screen_window::SafeScreenHandle;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
@@ -44,7 +44,6 @@ pub struct FpsTracker {
 
 pub struct AppState {
     pub live: Mutex<bool>,
-    pub share_mode: Mutex<ShareMode>,
     pub panic_blackout: Mutex<bool>,
     /// Master switch: whether the Freeze custom keybind feature is armed in Windows.
     /// Pressing the custom keybind NEVER turns this toggle off — it only flips `screen_frozen`.
@@ -59,30 +58,38 @@ pub struct AppState {
     pub always_on_top: Mutex<bool>,
     pub rules: Mutex<Vec<ProtectionRule>>,
     pub safe_screen: Arc<SafeScreenHandle>,
-    pub overlay: Arc<OverlayController>,
     pub clean_bg: Arc<Mutex<CleanBackground>>,
-    pub ocr_cache: Arc<Mutex<OcrCache>>,
+    pub taskbar_cache: Arc<Mutex<TaskbarButtonCache>>,
     pub cached_audience_frame: Arc<Mutex<Option<CachedFrame>>>,
     pub cached_local_frame: Arc<Mutex<Option<CachedFrame>>>,
     pub frozen_state: Arc<Mutex<Option<FrozenState>>>,
     pub fps_tracker: Arc<Mutex<FpsTracker>>,
     pub last_latency_ms: Arc<Mutex<f32>>,
+    pub quitting: AtomicBool,
+}
+
+/// Switches OpenScreen into Pass-Through mode when hidden to the System Tray:
+/// turns off all redaction, blackout, and freeze while keeping `OpenScreen Safe Screen`
+/// alive so Discord / OBS continues streaming plain Screen 1 without disconnecting.
+pub(crate) fn enter_pass_through_mode(state: &AppState) {
+    *lock_safe(&state.live) = false;
+    *lock_safe(&state.panic_blackout) = false;
+    *lock_safe(&state.screen_frozen) = false;
+    *lock_safe(&state.frozen_state) = None;
+    lock_safe(&state.fps_tracker).smoothed_fps = 0.0;
+    state.invalidate_frame_caches();
+}
+
+/// Resumes live privacy protection when the user reopens OpenScreen from the System Tray.
+pub(crate) fn resume_from_tray(state: &AppState) {
+    *lock_safe(&state.live) = true;
+    state.invalidate_frame_caches();
 }
 
 impl AppState {
     pub(crate) fn invalidate_frame_caches(&self) {
         *lock_safe(&self.cached_audience_frame) = None;
         *lock_safe(&self.cached_local_frame) = None;
-    }
-
-    pub(crate) fn sync_overlay(&self) {
-        let cfg = OverlayConfig {
-            live: *lock_safe(&self.live),
-            share_mode: *lock_safe(&self.share_mode),
-            panic_blackout: *lock_safe(&self.panic_blackout),
-            rules: lock_safe(&self.rules).clone(),
-        };
-        self.overlay.update(cfg);
     }
 }
 
@@ -91,15 +98,8 @@ impl Default for AppState {
         let initial_rules = default_rules();
         let default_sc_str = default_freeze_shortcut();
         let default_sc = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyF);
-        let overlay = OverlayController::new(OverlayConfig {
-            live: true,
-            share_mode: ShareMode::SafeScreen,
-            panic_blackout: false,
-            rules: initial_rules.clone(),
-        });
         Self {
             live: Mutex::new(true),
-            share_mode: Mutex::new(ShareMode::SafeScreen),
             panic_blackout: Mutex::new(false),
             freeze_enabled: Mutex::new(false),
             freeze_recording: Mutex::new(false),
@@ -110,14 +110,14 @@ impl Default for AppState {
             always_on_top: Mutex::new(true),
             rules: Mutex::new(initial_rules),
             safe_screen: SafeScreenHandle::new(),
-            overlay,
             clean_bg: Arc::new(Mutex::new(CleanBackground::default())),
-            ocr_cache: Arc::new(Mutex::new(OcrCache::default())),
+            taskbar_cache: Arc::new(Mutex::new(TaskbarButtonCache::default())),
             cached_audience_frame: Arc::new(Mutex::new(None)),
             cached_local_frame: Arc::new(Mutex::new(None)),
             frozen_state: Arc::new(Mutex::new(None)),
             fps_tracker: Arc::new(Mutex::new(FpsTracker::default())),
             last_latency_ms: Arc::new(Mutex::new(0.0)),
+            quitting: AtomicBool::new(false),
         }
     }
 }
@@ -311,7 +311,6 @@ pub(crate) fn persist_current_settings(app: &AppHandle, state: &AppState) {
     let settings = PersistedSettings {
         capture_bypass_enabled: *lock_safe(&state.capture_bypass_enabled),
         always_on_top: *lock_safe(&state.always_on_top),
-        share_mode: *lock_safe(&state.share_mode),
         freeze_enabled: *lock_safe(&state.freeze_enabled),
         freeze_shortcut: lock_safe(&state.freeze_shortcut).clone(),
         rules: lock_safe(&state.rules).clone(),
@@ -319,34 +318,50 @@ pub(crate) fn persist_current_settings(app: &AppHandle, state: &AppState) {
     let _ = save_settings_to_path(&path, &settings);
 }
 
+/// Returns `true` whenever the OpenScreen control window (and its taskbar icon) should be
+/// invisible on the audience / recording screen: either when `Hide OpenScreen` is manually ON,
+/// OR automatically whenever `live` is ON and any Blur / Cover / Hide rule is enabled.
+pub(crate) fn should_hide_openscreen_from_audience(
+    manual_bypass: bool,
+    live: bool,
+    rules: &[ProtectionRule],
+) -> bool {
+    manual_bypass || (live && rules.iter().any(|r| r.enabled))
+}
+
+pub(crate) fn sync_main_capture_bypass(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let manual = *lock_safe(&state.capture_bypass_enabled);
+    let live = *lock_safe(&state.live);
+    let rules = lock_safe(&state.rules).clone();
+    let effective = should_hide_openscreen_from_audience(manual, live, &rules);
+    apply_bypass_to_main(app, effective)
+}
+
 pub(crate) fn apply_bypass_to_main(app: &AppHandle, enabled: bool) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_content_protected(enabled);
-
         #[cfg(windows)]
         {
+            // Call pure `WDA_EXCLUDEFROMCAPTURE` (0x11) directly on Windows — avoid Tauri's
+            // `set_content_protected` which uses `WDA_MONITOR` (0x01, black box in capture).
             let hwnd = window.hwnd().map_err(|e| e.to_string())?;
             win32_apps::set_window_capture_bypass(hwnd.0 as isize, enabled)
                 .map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = window.set_content_protected(enabled);
         }
     }
     Ok(())
 }
 
-pub(crate) fn merged_detected_apps(state: &AppState) -> Vec<DetectedApp> {
-    let mut apps = win32_apps::enumerate_detected_apps(std::process::id());
-    for hidden in state.overlay.hidden_apps_snapshot() {
-        if !apps.iter().any(|a| a.hwnd == hidden.hwnd) {
-            apps.push(hidden);
-        }
-    }
-    apps
+pub(crate) fn merged_detected_apps(_state: &AppState) -> Vec<DetectedApp> {
+    win32_apps::enumerate_detected_apps(std::process::id())
 }
 
 pub(crate) fn build_snapshot(state: &AppState) -> EngineSnapshot {
     let detected = merged_detected_apps(state);
     let live = *lock_safe(&state.live);
-    let share_mode = *lock_safe(&state.share_mode);
     let panic_blackout = *lock_safe(&state.panic_blackout);
     let freeze_enabled = *lock_safe(&state.freeze_enabled);
     let screen_frozen = *lock_safe(&state.screen_frozen);
@@ -354,7 +369,7 @@ pub(crate) fn build_snapshot(state: &AppState) -> EngineSnapshot {
     let capture_bypass_enabled = *lock_safe(&state.capture_bypass_enabled);
     let always_on_top = *lock_safe(&state.always_on_top);
     let rules = lock_safe(&state.rules).clone();
-    let ocr_latency_ms = *lock_safe(&state.last_latency_ms);
+    let latency_ms = *lock_safe(&state.last_latency_ms);
     let safe_screen_open = state.safe_screen.is_open();
     let safe_screen_minimized = state.safe_screen.is_minimized();
     let safe_screen_renderer = state.safe_screen.renderer_name();
@@ -363,7 +378,7 @@ pub(crate) fn build_snapshot(state: &AppState) -> EngineSnapshot {
         if tracked > 0.5 {
             tracked
         } else {
-            10.0
+            16.0
         }
     } else {
         0.0
@@ -371,7 +386,6 @@ pub(crate) fn build_snapshot(state: &AppState) -> EngineSnapshot {
 
     EngineSnapshot {
         live,
-        share_mode,
         panic_blackout,
         freeze_enabled,
         screen_frozen,
@@ -382,26 +396,10 @@ pub(crate) fn build_snapshot(state: &AppState) -> EngineSnapshot {
         safe_screen_minimized,
         safe_screen_renderer,
         fps,
-        ocr_latency_ms,
+        latency_ms,
         rules,
         detected_apps: detected,
     }
-}
-
-pub(crate) fn set_share_mode_inner(
-    app: &AppHandle,
-    state: &AppState,
-    mode: ShareMode,
-) -> ShareMode {
-    *lock_safe(&state.share_mode) = mode;
-    if mode == ShareMode::EntireScreen && state.safe_screen.is_open() {
-        let _ = state.safe_screen.close(app);
-    }
-    state.sync_overlay();
-    state.invalidate_frame_caches();
-    persist_current_settings(app, state);
-    let _ = app.emit("openscreen://state-changed", ());
-    mode
 }
 
 /// Renders one fresh audience frame (or live-clock-patched frozen frame) directly for the
@@ -433,26 +431,34 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Vec<u8
     }
 
     let rules = lock_safe(&state.rules).clone();
+    let hide_openscreen_taskbar = should_hide_openscreen_from_audience(
+        *lock_safe(&state.capture_bypass_enabled),
+        live,
+        &rules,
+    );
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
     let detected = win32_apps::enumerate_detected_apps(std::process::id());
     let taskbar_rect = win32_apps::get_taskbar_rect();
     let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
+    let any_taskbar_hide = hide_openscreen_taskbar || rules.iter().any(|r| r.enabled);
+    let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
 
     let mut bg = lock_safe(&state.clean_bg);
-    let mut ocr = lock_safe(&state.ocr_cache);
     let req = capture::CaptureRequest {
         rules: &rules,
         detected_apps: &detected,
         safe_screen_visible_rects: &safe_screen_visible,
         taskbar_rect,
         taskbar_clock_rect,
+        taskbar_buttons: &taskbar_buttons,
+        hide_openscreen_taskbar,
         live,
         panic_blackout,
         audience_view: true,
         max_width: 1280,
     };
 
-    let (preview, fs) = capture::capture_and_redact_with_frozen_state(&req, &mut bg, &mut ocr)?;
+    let (preview, fs) = capture::capture_and_redact_with_frozen_state(&req, &mut bg)?;
     let bgra = capture::rgba_to_bgra(&fs.rgba);
     let w = fs.width;
     let h = fs.height;
@@ -528,24 +534,32 @@ pub(crate) fn set_screen_freeze_inner(app: &AppHandle, state: &AppState, frozen:
         let rules = lock_safe(&state.rules).clone();
         let live = *lock_safe(&state.live);
         let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
+        let hide_openscreen_taskbar = should_hide_openscreen_from_audience(
+            *lock_safe(&state.capture_bypass_enabled),
+            live,
+            &rules,
+        );
         let taskbar_rect = win32_apps::get_taskbar_rect();
         let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
+        let any_taskbar_hide = hide_openscreen_taskbar || rules.iter().any(|r| r.enabled);
+        let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
         let detected = win32_apps::enumerate_detected_apps(std::process::id());
         let mut bg = lock_safe(&state.clean_bg);
-        let mut ocr = lock_safe(&state.ocr_cache);
         let req = capture::CaptureRequest {
             rules: &rules,
             detected_apps: &detected,
             safe_screen_visible_rects: &safe_screen_visible,
             taskbar_rect,
             taskbar_clock_rect,
+            taskbar_buttons: &taskbar_buttons,
+            hide_openscreen_taskbar,
             live,
             // Always capture non-blackout scene so uncovering Panic Blackout won't reveal a stuck black freeze!
             panic_blackout: false,
             audience_view: true,
             max_width: 1280,
         };
-        let captured = capture::capture_and_redact_with_frozen_state(&req, &mut bg, &mut ocr);
+        let captured = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
 
         if let Some((preview, fs)) = captured {
             let bgra = capture::rgba_to_bgra(&fs.rgba);
@@ -631,18 +645,14 @@ fn list_detected_apps(state: State<'_, AppState>) -> Vec<DetectedApp> {
 }
 
 #[tauri::command]
-fn set_share_mode(app: AppHandle, state: State<'_, AppState>, mode: ShareMode) -> ShareMode {
-    set_share_mode_inner(&app, &state, mode)
-}
-
-#[tauri::command]
 fn set_capture_bypass(
     app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
-    apply_bypass_to_main(&app, enabled)?;
     *lock_safe(&state.capture_bypass_enabled) = enabled;
+    sync_main_capture_bypass(&app, &state)?;
+    state.invalidate_frame_caches();
     persist_current_settings(&app, &state);
     let _ = app.emit("openscreen://bypass-changed", enabled);
     let _ = app.emit("openscreen://state-changed", ());
@@ -737,7 +747,7 @@ fn set_live(app: AppHandle, state: State<'_, AppState>, live: bool) -> bool {
             let _ = app.emit("openscreen://freeze-changed", false);
         }
     }
-    state.sync_overlay();
+    let _ = sync_main_capture_bypass(&app, &state);
     state.invalidate_frame_caches();
     let _ = app.emit("openscreen://state-changed", ());
     live
@@ -746,7 +756,6 @@ fn set_live(app: AppHandle, state: State<'_, AppState>, live: bool) -> bool {
 #[tauri::command]
 fn set_panic_blackout(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> bool {
     *lock_safe(&state.panic_blackout) = enabled;
-    state.sync_overlay();
     state.invalidate_frame_caches();
     let _ = app.emit("openscreen://panic-changed", enabled);
     let _ = app.emit("openscreen://state-changed", ());
@@ -759,16 +768,15 @@ fn toggle_rule(app: AppHandle, state: State<'_, AppState>, id: String) -> Vec<Pr
         let mut rules = lock_safe(&state.rules);
         if let Some(idx) = rules.iter().position(|r| r.id == id) {
             let next_enabled = !rules[idx].enabled;
-            // Remove dynamic custom rules when toggled OFF so they never pile up in settings.json
-            if !next_enabled && !rules[idx].pinned && rules[idx].category != RuleCategory::Ocr {
+            if !next_enabled {
                 rules.remove(idx);
             } else {
-                rules[idx].enabled = next_enabled;
+                rules[idx].enabled = true;
             }
         }
         rules.clone()
     };
-    state.sync_overlay();
+    let _ = sync_main_capture_bypass(&app, &state);
     state.invalidate_frame_caches();
     persist_current_settings(&app, &state);
     let _ = app.emit("openscreen://state-changed", ());
@@ -790,7 +798,7 @@ fn set_rule_mode(
         }
         rules.clone()
     };
-    state.sync_overlay();
+    let _ = sync_main_capture_bypass(&app, &state);
     state.invalidate_frame_caches();
     persist_current_settings(&app, &state);
     let _ = app.emit("openscreen://state-changed", ());
@@ -801,18 +809,21 @@ fn set_rule_mode(
 fn upsert_rule(
     app: AppHandle,
     state: State<'_, AppState>,
-    rule: ProtectionRule,
+    mut rule: ProtectionRule,
 ) -> Vec<ProtectionRule> {
+    rule.normalize();
     let updated = {
         let mut rules = lock_safe(&state.rules);
-        if let Some(existing) = rules.iter_mut().find(|r| r.id == rule.id) {
+        if let Some(existing) = rules.iter_mut().find(|r| {
+            r.id == rule.id || (r.match_process.is_some() && r.match_process == rule.match_process)
+        }) {
             *existing = rule;
         } else {
             rules.push(rule);
         }
         rules.clone()
     };
-    state.sync_overlay();
+    let _ = sync_main_capture_bypass(&app, &state);
     state.invalidate_frame_caches();
     persist_current_settings(&app, &state);
     let _ = app.emit("openscreen://state-changed", ());
@@ -854,10 +865,15 @@ async fn capture_safe_frame(
     }
 
     let rules = lock_safe(&state.rules).clone();
+    let hide_openscreen_taskbar = should_hide_openscreen_from_audience(
+        *lock_safe(&state.capture_bypass_enabled),
+        live,
+        &rules,
+    );
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
 
     let clean_bg_arc = Arc::clone(&state.clean_bg);
-    let ocr_cache_arc = Arc::clone(&state.ocr_cache);
+    let taskbar_cache_arc = Arc::clone(&state.taskbar_cache);
     let frozen_state_arc = Arc::clone(&state.frozen_state);
     let fps_arc = Arc::clone(&state.fps_tracker);
     let latency_arc = Arc::clone(&state.last_latency_ms);
@@ -866,21 +882,24 @@ async fn capture_safe_frame(
         let detected = win32_apps::enumerate_detected_apps(std::process::id());
         let taskbar_rect = win32_apps::get_taskbar_rect();
         let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
+        let any_taskbar_hide = hide_openscreen_taskbar || rules.iter().any(|r| r.enabled);
+        let taskbar_buttons = lock_safe(&taskbar_cache_arc).get_or_refresh(any_taskbar_hide);
         let mut bg = lock_safe(&clean_bg_arc);
-        let mut ocr = lock_safe(&ocr_cache_arc);
         let req = capture::CaptureRequest {
             rules: &rules,
             detected_apps: &detected,
             safe_screen_visible_rects: &safe_screen_visible,
             taskbar_rect,
             taskbar_clock_rect,
+            taskbar_buttons: &taskbar_buttons,
+            hide_openscreen_taskbar,
             live,
             panic_blackout,
             audience_view,
             max_width: target_w,
         };
 
-        let out = capture::capture_and_redact_with_frozen_state(&req, &mut bg, &mut ocr);
+        let out = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
 
         if let Some((f, fs)) = out {
             *lock_safe(&latency_arc) = f.latency_ms;
@@ -969,7 +988,6 @@ pub fn run() {
                             *panic = !*panic;
                             *panic
                         };
-                        state.sync_overlay();
                         state.invalidate_frame_caches();
                         let _ = app.emit("openscreen://panic-changed", next);
                         let _ = app.emit("openscreen://state-changed", ());
@@ -979,7 +997,7 @@ pub fn run() {
                             *bypass = !*bypass;
                             *bypass
                         };
-                        let _ = apply_bypass_to_main(app, next);
+                        let _ = sync_main_capture_bypass(app, &state);
                         persist_current_settings(app, &state);
                         let _ = app.emit("openscreen://bypass-changed", next);
                         let _ = app.emit("openscreen://state-changed", ());
@@ -987,9 +1005,6 @@ pub fn run() {
                         && *lock_safe(&state.freeze_enabled)
                         && !*lock_safe(&state.freeze_recording)
                     {
-                        // Pressing the Freeze custom keybind ONLY toggles active screen freeze
-                        // (FROZEN <-> ARMED/LIVE) on a worker thread so UI never stalls.
-                        // The master Freeze Toggle stays ON!
                         let next = !*lock_safe(&state.screen_frozen);
                         let app_handle = app.clone();
                         std::thread::spawn(move || {
@@ -1006,21 +1021,19 @@ pub fn run() {
                 .map(|p| load_settings_from_path(&p))
                 .unwrap_or_default();
 
-            // Clean up any stale disabled custom rules from older settings files
             let cleaned_rules: Vec<ProtectionRule> = persisted
                 .rules
                 .into_iter()
-                .filter(|r| r.pinned || r.category == RuleCategory::Ocr || r.enabled)
+                .filter(|r| {
+                    r.enabled
+                        && r.category != RuleCategory::Ocr
+                        && r.category != RuleCategory::System
+                })
                 .collect();
 
             *lock_safe(&state.capture_bypass_enabled) = persisted.capture_bypass_enabled;
             *lock_safe(&state.always_on_top) = persisted.always_on_top;
-            *lock_safe(&state.share_mode) = persisted.share_mode;
             *lock_safe(&state.rules) = cleaned_rules;
-            state.sync_overlay();
-
-            // Start the native Win32 Direct Desktop Shield thread (active ONLY in EntireScreen mode)
-            desktop_overlay::start_overlay_thread(Arc::clone(&state.overlay));
 
             let (freeze_sc, canonical_freeze) = parse_shortcut_string(&persisted.freeze_shortcut)
                 .unwrap_or_else(|_| {
@@ -1032,7 +1045,11 @@ pub fn run() {
             *lock_safe(&state.freeze_shortcut) = canonical_freeze;
             *lock_safe(&state.freeze_shortcut_parsed) = freeze_sc;
 
-            let _ = apply_bypass_to_main(app.handle(), persisted.capture_bypass_enabled);
+            let _ = sync_main_capture_bypass(app.handle(), &state);
+
+            // Auto-open the unminimizable `OpenScreen Safe Screen` silently behind user windows
+            // so Discord / OBS / all screen recorders can capture it right away!
+            let _ = state.safe_screen.open_background(app.handle().clone());
 
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.set_always_on_top(persisted.always_on_top);
@@ -1040,24 +1057,122 @@ pub fn run() {
                 if let Ok(Some(monitor)) = main_win.primary_monitor() {
                     let m_pos = monitor.position();
                     let m_size = monitor.size();
-                    let win_w = main_win.outer_size().map(|s| s.width as i32).unwrap_or(460);
-                    let x = (m_pos.x + m_size.width as i32 - win_w - 28).max(m_pos.x + 16);
-                    let y = m_pos.y + 36;
+                    let size = main_win.outer_size().ok();
+                    let win_w = size.map(|s| s.width as i32).unwrap_or(940);
+                    let win_h = size.map(|s| s.height as i32).unwrap_or(560);
+                    let x = (m_pos.x + (m_size.width as i32 - win_w) / 2).max(m_pos.x + 16);
+                    let y = (m_pos.y + (m_size.height as i32 - win_h) / 2).max(m_pos.y + 16);
                     let _ = main_win.set_position(PhysicalPosition::new(x, y));
                 }
 
                 let handle = app.handle().clone();
                 let safe_screen_ctrl = Arc::clone(&state.safe_screen);
-                let overlay_ctrl = Arc::clone(&state.overlay);
-                main_win.on_window_event(move |event| {
-                    if matches!(event, WindowEvent::Destroyed) {
-                        overlay_ctrl.request_shutdown();
+                let main_win_clone = main_win.clone();
+                main_win.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        let st = handle.state::<AppState>();
+                        if !st.quitting.load(Ordering::SeqCst) {
+                            // Hide to System Tray + Pass-Through Screen 1 so Discord stream never drops!
+                            api.prevent_close();
+                            enter_pass_through_mode(&st);
+                            let _ = sync_main_capture_bypass(&handle, &st);
+                            let _ = main_win_clone.hide();
+                            let _ = handle.emit("openscreen://panic-changed", false);
+                            let _ = handle.emit("openscreen://freeze-changed", false);
+                            let _ = handle.emit("openscreen://state-changed", ());
+                        } else {
+                            let _ = safe_screen_ctrl.close(&handle);
+                            std::thread::sleep(Duration::from_millis(80));
+                            handle.exit(0);
+                        }
+                    }
+                    WindowEvent::Destroyed => {
                         let _ = safe_screen_ctrl.close(&handle);
-                        std::thread::sleep(Duration::from_millis(90));
+                        std::thread::sleep(Duration::from_millis(80));
                         handle.exit(0);
                     }
+                    _ => {}
                 });
             }
+
+            // Build Windows System Tray icon so user can reopen anytime or Quit completely
+            let open_item = MenuItem::with_id(app, "open", "Open OpenScreen", true, None::<&str>)?;
+            let toggle_item = MenuItem::with_id(
+                app,
+                "toggle_live",
+                "Toggle Protection (Live / Pass-Through)",
+                true,
+                None::<&str>,
+            )?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit OpenScreen", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&open_item, &toggle_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("OpenScreen — Click to open, right-click to Quit")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                    "open" => {
+                        let st = app_handle.state::<AppState>();
+                        resume_from_tray(&st);
+                        if !st.safe_screen.is_open() {
+                            let _ = st.safe_screen.open_background(app_handle.clone());
+                        }
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = sync_main_capture_bypass(app_handle, &st);
+                        let _ = app_handle.emit("openscreen://state-changed", ());
+                    }
+                    "toggle_live" => {
+                        let st = app_handle.state::<AppState>();
+                        let next_live = !*lock_safe(&st.live);
+                        if next_live {
+                            resume_from_tray(&st);
+                        } else {
+                            enter_pass_through_mode(&st);
+                        }
+                        let _ = sync_main_capture_bypass(app_handle, &st);
+                        let _ = app_handle.emit("openscreen://state-changed", ());
+                    }
+                    "quit" => {
+                        let st = app_handle.state::<AppState>();
+                        st.quitting.store(true, Ordering::SeqCst);
+                        let _ = st.safe_screen.close(app_handle);
+                        std::thread::sleep(Duration::from_millis(80));
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app_handle = tray.app_handle();
+                        let st = app_handle.state::<AppState>();
+                        resume_from_tray(&st);
+                        if !st.safe_screen.is_open() {
+                            let _ = st.safe_screen.open_background(app_handle.clone());
+                        }
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = sync_main_capture_bypass(app_handle, &st);
+                        let _ = app_handle.emit("openscreen://state-changed", ());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _tray = tray_builder.build(app)?;
 
             let panic_shortcut =
                 Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyP);
@@ -1066,7 +1181,6 @@ pub fn run() {
             let _ = app.global_shortcut().register(panic_shortcut);
             let _ = app.global_shortcut().register(bypass_shortcut);
 
-            // Honestly report armed state: only mark `freeze_enabled = true` if OS registration succeeds
             let armed = if persisted.freeze_enabled {
                 app.global_shortcut().register(freeze_sc).is_ok()
             } else {
@@ -1081,7 +1195,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             list_detected_apps,
-            set_share_mode,
             set_capture_bypass,
             set_freeze_enabled,
             set_freeze_recording,
@@ -1127,5 +1240,67 @@ mod tests {
         // Plain letter without modifier must be rejected
         assert!(parse_shortcut_string("F").is_err());
         assert!(parse_shortcut_string("").is_err());
+    }
+
+    #[test]
+    fn test_enter_pass_through_clears_redaction_blackout_and_freeze() {
+        let state = AppState::default();
+        *lock_safe(&state.live) = true;
+        *lock_safe(&state.panic_blackout) = true;
+        *lock_safe(&state.screen_frozen) = true;
+
+        enter_pass_through_mode(&state);
+
+        assert!(!*lock_safe(&state.live));
+        assert!(!*lock_safe(&state.panic_blackout));
+        assert!(!*lock_safe(&state.screen_frozen));
+
+        resume_from_tray(&state);
+        assert!(*lock_safe(&state.live));
+    }
+
+    #[test]
+    fn test_should_hide_openscreen_auto_activates_on_any_blur_cover_hide_rule() {
+        let mut rule = ProtectionRule {
+            id: "app-discord".into(),
+            name: "Discord".into(),
+            short_name: "Discord".into(),
+            source_label: "Discord.exe".into(),
+            match_process: Some("discord".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: RuleCategory::App,
+            icon_key: "discord".into(),
+            enabled: true,
+            mode: RedactionMode::Blur,
+            pinned: false,
+        };
+
+        // Manual off, no rules -> not hidden
+        assert!(!should_hide_openscreen_from_audience(false, true, &[]));
+
+        // Manual off, live + Blur/Cover/Hide rule -> auto hidden!
+        for mode in [
+            RedactionMode::Blur,
+            RedactionMode::Cover,
+            RedactionMode::Hide,
+        ] {
+            rule.mode = mode;
+            assert!(should_hide_openscreen_from_audience(
+                false,
+                true,
+                &[rule.clone()]
+            ));
+        }
+
+        // Paused (Pass-Through) with manual off -> not auto hidden
+        assert!(!should_hide_openscreen_from_audience(
+            false,
+            false,
+            &[rule.clone()]
+        ));
+
+        // Manual ON -> always hidden even when paused or no rules
+        assert!(should_hide_openscreen_from_audience(true, false, &[]));
     }
 }

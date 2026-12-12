@@ -1,9 +1,9 @@
 use crate::mcp_server::handle_jsonrpc_with;
-use crate::models::{ProtectionRule, RedactionMode, RuleCategory, ShareMode};
+use crate::models::{ProtectionRule, RedactionMode, RuleCategory};
 use crate::{
-    apply_bypass_to_main, build_snapshot, close_safe_screen_inner, merged_detected_apps,
-    open_safe_screen_inner, persist_current_settings, set_freeze_enabled_inner,
-    set_screen_freeze_inner, set_share_mode_inner, update_freeze_shortcut_inner, AppState,
+    build_snapshot, close_safe_screen_inner, merged_detected_apps, open_safe_screen_inner,
+    persist_current_settings, set_freeze_enabled_inner, set_screen_freeze_inner,
+    sync_main_capture_bypass, update_freeze_shortcut_inner, AppState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,9 +23,6 @@ pub enum BridgeCommand {
     SetLive {
         live: bool,
     },
-    SetShareMode {
-        mode: ShareMode,
-    },
     SetPanicBlackout {
         enabled: bool,
     },
@@ -43,10 +40,6 @@ pub enum BridgeCommand {
     },
     SetSafeScreen {
         open: bool,
-    },
-    SetOcr {
-        api_keys: Option<bool>,
-        balances: Option<bool>,
     },
     SetAppRule {
         target: String,
@@ -227,17 +220,6 @@ fn dispatch_mcp_tool_in_process(
         "openscreen_set_live" => BridgeCommand::SetLive {
             live: args.get("live").and_then(Value::as_bool).unwrap_or(true),
         },
-        "openscreen_set_share_mode" => {
-            let m = match args
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("safe_screen")
-            {
-                "entire_screen" => ShareMode::EntireScreen,
-                _ => ShareMode::SafeScreen,
-            };
-            BridgeCommand::SetShareMode { mode: m }
-        }
         "openscreen_set_panic_blackout" => BridgeCommand::SetPanicBlackout {
             enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         },
@@ -259,10 +241,6 @@ fn dispatch_mcp_tool_in_process(
         },
         "openscreen_set_safe_screen" => BridgeCommand::SetSafeScreen {
             open: args.get("open").and_then(Value::as_bool).unwrap_or(true),
-        },
-        "openscreen_set_ocr" => BridgeCommand::SetOcr {
-            api_keys: args.get("api_keys").and_then(Value::as_bool),
-            balances: args.get("balances").and_then(Value::as_bool),
         },
         "openscreen_set_app_rule" => {
             let mode_str = args.get("mode").and_then(Value::as_str).unwrap_or("blur");
@@ -304,11 +282,17 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
     match cmd {
         BridgeCommand::Status => ok_json(build_snapshot(&state)),
         BridgeCommand::FocusMain => {
+            crate::resume_from_tray(&state);
+            if !state.safe_screen.is_open() {
+                let _ = state.safe_screen.open_background(app.clone());
+            }
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
                 let _ = win.set_focus();
             }
+            let _ = sync_main_capture_bypass(app, &state);
+            let _ = app.emit("openscreen://state-changed", ());
             ok_json(json!({ "focused": true }))
         }
         BridgeCommand::ListDetectedApps => {
@@ -317,13 +301,9 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
         }
         BridgeCommand::SetLive { live } => {
             *state.live.lock().unwrap_or_else(|e| e.into_inner()) = live;
-            state.sync_overlay();
+            let _ = sync_main_capture_bypass(app, &state);
             state.invalidate_frame_caches();
             let _ = app.emit("openscreen://state-changed", ());
-            ok_json(build_snapshot(&state))
-        }
-        BridgeCommand::SetShareMode { mode } => {
-            let _ = set_share_mode_inner(app, &state, mode);
             ok_json(build_snapshot(&state))
         }
         BridgeCommand::SetPanicBlackout { enabled } => {
@@ -331,22 +311,27 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                 .panic_blackout
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = enabled;
-            state.sync_overlay();
             state.invalidate_frame_caches();
             let _ = app.emit("openscreen://panic-changed", enabled);
             let _ = app.emit("openscreen://state-changed", ());
             ok_json(build_snapshot(&state))
         }
-        BridgeCommand::SetCaptureBypass { enabled } => match apply_bypass_to_main(app, enabled) {
-            Ok(()) => {
-                *state.capture_bypass_enabled.lock().unwrap() = enabled;
-                persist_current_settings(app, &state);
-                let _ = app.emit("openscreen://bypass-changed", enabled);
-                let _ = app.emit("openscreen://state-changed", ());
-                ok_json(build_snapshot(&state))
+        BridgeCommand::SetCaptureBypass { enabled } => {
+            *state
+                .capture_bypass_enabled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = enabled;
+            match sync_main_capture_bypass(app, &state) {
+                Ok(()) => {
+                    state.invalidate_frame_caches();
+                    persist_current_settings(app, &state);
+                    let _ = app.emit("openscreen://bypass-changed", enabled);
+                    let _ = app.emit("openscreen://state-changed", ());
+                    ok_json(build_snapshot(&state))
+                }
+                Err(e) => err_json(e),
             }
-            Err(e) => err_json(e),
-        },
+        }
         BridgeCommand::SetFreezeEnabled { enabled } => {
             match set_freeze_enabled_inner(app, &state, enabled) {
                 Ok(_) => ok_json(build_snapshot(&state)),
@@ -376,24 +361,6 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                 }
                 Err(e) => err_json(e),
             }
-        }
-        BridgeCommand::SetOcr { api_keys, balances } => {
-            {
-                let mut rules = state.rules.lock().unwrap();
-                if let Some(enabled) = api_keys {
-                    if let Some(r) = rules.iter_mut().find(|r| r.id == "apikeys") {
-                        r.enabled = enabled;
-                    }
-                }
-                if let Some(enabled) = balances {
-                    if let Some(r) = rules.iter_mut().find(|r| r.id == "balances") {
-                        r.enabled = enabled;
-                    }
-                }
-            }
-            persist_current_settings(app, &state);
-            let _ = app.emit("openscreen://state-changed", ());
-            ok_json(build_snapshot(&state))
         }
         BridgeCommand::SetAppRule {
             target,
@@ -461,7 +428,7 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                 }
             }
 
-            state.sync_overlay();
+            let _ = sync_main_capture_bypass(app, &state);
             state.invalidate_frame_caches();
             persist_current_settings(app, &state);
             let _ = app.emit("openscreen://state-changed", ());

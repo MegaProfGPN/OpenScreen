@@ -1,4 +1,4 @@
-use crate::models::{DetectedApp, WindowRect};
+use crate::models::{DetectedApp, ProtectionRule, WindowRect};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -153,7 +153,10 @@ pub fn get_windows_above_hwnd(target_hwnd_raw: isize, exclude_pid: u32) -> Vec<W
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GW_HWNDPREV,
+        GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_HWNDPREV,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT,
     };
 
     let mut rects = Vec::new();
@@ -176,6 +179,22 @@ pub fn get_windows_above_hwnd(target_hwnd_raw: isize, exclude_pid: u32) -> Vec<W
 
             if !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() {
                 continue;
+            }
+
+            // Never let click-through transparent overlays or toolwindows occlude real apps
+            let ex_style = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+            if (ex_style & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0)) != 0 {
+                continue;
+            }
+            if (ex_style & WS_EX_LAYERED.0) != 0 {
+                let mut alpha: u8 = 255;
+                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                if GetLayeredWindowAttributes(cur, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                    && (flags.0 & LWA_ALPHA.0) != 0
+                    && alpha < 240
+                {
+                    continue;
+                }
             }
 
             let mut pid: u32 = 0;
@@ -412,8 +431,10 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible,
+        EnumWindows, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT,
     };
 
     struct Collector {
@@ -426,6 +447,23 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
 
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
+        }
+
+        // Skip click-through transparent overlays & invisible layered windows so they never
+        // falsely occlude real apps (e.g. Discord/WhatsApp) during Safe Screen Z-order checks.
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+            return BOOL(1);
+        }
+        if (ex_style & WS_EX_LAYERED.0) != 0 {
+            let mut alpha: u8 = 255;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+                && alpha < 240
+            {
+                return BOOL(1);
+            }
         }
 
         // Skip cloaked UWP/background windows
@@ -483,6 +521,15 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
                 }
             }
             let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
+        }
+
+        // Skip generic toolwindows (tray popups, overlays, helper bars) unless they are Windows Shell toasts
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0
+            && !process_name
+                .to_ascii_lowercase()
+                .contains("shellexperiencehost")
+        {
+            return BOOL(1);
         }
 
         // Prefer DWM extended frame bounds for crisp drop-shadow-free redaction boxes
@@ -548,6 +595,232 @@ pub fn enumerate_detected_apps(_exclude_pid: u32) -> Vec<DetectedApp> {
     Vec::new()
 }
 
+#[derive(Debug, Clone)]
+pub struct TaskbarAppButton {
+    pub name: String,
+    pub automation_id: String,
+    pub rect: WindowRect,
+    /// `true` for actual app icons (eligible for `Hide`), `false` for structural centered-taskbar
+    /// buttons (`Start`, `Search`, `Task View`) that travel with the cluster during re-centering.
+    pub is_app: bool,
+}
+
+/// Returns `true` when `button` on the Windows taskbar belongs to an app actively protected
+/// under ANY mode (`Blur`, `Cover`, or `Hide`). Structural buttons (`Start`, `Search`, `Task View`)
+/// and disabled rules never match.
+pub fn taskbar_button_matches_rule(button: &TaskbarAppButton, rule: &ProtectionRule) -> bool {
+    if !button.is_app || !rule.enabled {
+        return false;
+    }
+
+    let name_lower = button.name.to_ascii_lowercase();
+    let id_lower = button.automation_id.to_ascii_lowercase();
+    if name_lower.is_empty() && id_lower.is_empty() {
+        return false;
+    }
+
+    let mut keywords: Vec<String> = Vec::new();
+    if let Some(ref p) = rule.match_process {
+        let stem = p
+            .trim()
+            .to_ascii_lowercase()
+            .trim_end_matches(".exe")
+            .trim_end_matches(".root")
+            .to_string();
+        if stem.len() >= 2 {
+            match stem.as_str() {
+                "code" => keywords.push("visual studio code".into()),
+                "msedge" => keywords.push("microsoft edge".into()),
+                "chrome" => keywords.push("google chrome".into()),
+                "explorer" => keywords.push("file explorer".into()),
+                "firefox" => keywords.push("mozilla firefox".into()),
+                _ => {}
+            }
+            keywords.push(stem);
+        }
+    }
+    if let Some(ref t) = rule.match_title_contains {
+        let kw = t.trim().to_ascii_lowercase();
+        if kw.len() >= 2 {
+            keywords.push(kw);
+        }
+    }
+    let display_kw = rule.name.trim().to_ascii_lowercase();
+    if display_kw.len() >= 2 {
+        keywords.push(display_kw);
+    }
+
+    keywords
+        .iter()
+        .any(|kw| name_lower.contains(kw.as_str()) || id_lower.contains(kw.as_str()))
+}
+
+/// Returns `true` when `button` on the taskbar belongs to OpenScreen itself
+/// (used when `Hide OpenScreen` is ON so OpenScreen leaves no trace on the audience taskbar).
+pub fn is_openscreen_taskbar_button(button: &TaskbarAppButton) -> bool {
+    if !button.is_app {
+        return false;
+    }
+    let name_lower = button.name.to_ascii_lowercase();
+    let id_lower = button.automation_id.to_ascii_lowercase();
+    name_lower.contains("openscreen") || id_lower.contains("openscreen")
+}
+
+/// Queries the Windows 10/11 taskbar (`Shell_TrayWnd`) via UI Automation (`IUIAutomation`) to
+/// obtain the exact physical screen bounding rectangle of each running/pinned app icon button.
+/// Used to erase ONLY the taskbar button(s) of apps set to `Hide` on the audience Safe Screen,
+/// leaving all other taskbar buttons, Start, Search, Tray, and Clock untouched.
+#[cfg(windows)]
+pub fn enumerate_taskbar_app_buttons() -> Vec<TaskbarAppButton> {
+    use windows::core::{w, VARIANT};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
+        UIA_ControlTypePropertyId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+    let Some(tb_rect) = get_taskbar_rect() else {
+        return Vec::new();
+    };
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+        let Ok(uia) =
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return Vec::new();
+        };
+        let Ok(tray_hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+            return Vec::new();
+        };
+        if tray_hwnd.is_invalid() {
+            return Vec::new();
+        }
+        let Ok(tray_elem) = uia.ElementFromHandle(tray_hwnd) else {
+            return Vec::new();
+        };
+        let Ok(cond) = uia.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_ButtonControlTypeId.0),
+        ) else {
+            return Vec::new();
+        };
+        let Ok(elements) = tray_elem.FindAll(TreeScope_Descendants, &cond) else {
+            return Vec::new();
+        };
+        let count = elements.Length().unwrap_or(0);
+        let mut buttons = Vec::new();
+
+        for i in 0..count {
+            let Ok(elem) = elements.GetElement(i) else {
+                continue;
+            };
+            let Ok(rc) = elem.CurrentBoundingRectangle() else {
+                continue;
+            };
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            if w <= 12 || h <= 12 || w > 340 {
+                continue;
+            }
+            // Must sit inside the taskbar strip
+            let cx = rc.left + w / 2;
+            let cy = rc.top + h / 2;
+            if cx < tb_rect.x
+                || cx > tb_rect.x + tb_rect.width
+                || cy < tb_rect.y
+                || cy > tb_rect.y + tb_rect.height
+            {
+                continue;
+            }
+
+            let name = elem
+                .CurrentName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let auto_id = elem
+                .CurrentAutomationId()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let class_name = elem
+                .CurrentClassName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+
+            let auto_lower = auto_id.to_ascii_lowercase();
+            let name_lower = name.trim().to_ascii_lowercase();
+
+            // Skip far-left Widgets and far-right system tray / clock controls
+            if name_lower.is_empty()
+                || name_lower.contains("widgets")
+                || name_lower.contains("weather")
+                || name_lower.contains("show hidden icons")
+                || name_lower.contains("notification")
+                || name_lower.contains("show desktop")
+                || name_lower.contains("system clock")
+                || name_lower.contains("input indicator")
+                || auto_lower.contains("widgets")
+                || auto_lower.contains("systemtray")
+            {
+                continue;
+            }
+
+            let is_structural_cluster_btn = matches!(
+                name_lower.as_str(),
+                "start" | "search" | "type here to search" | "task view" | "copilot"
+            ) || auto_lower == "startbutton"
+                || auto_lower == "searchbutton"
+                || auto_lower == "taskviewbutton";
+
+            let is_win11_app_btn =
+                auto_lower.starts_with("appid:") || class_name.contains("TaskListButton");
+
+            let is_app = !is_structural_cluster_btn && (is_win11_app_btn || !name_lower.is_empty());
+
+            buttons.push(TaskbarAppButton {
+                name,
+                automation_id: auto_id,
+                rect: WindowRect {
+                    x: rc.left,
+                    y: rc.top,
+                    width: w,
+                    height: h,
+                },
+                is_app,
+            });
+        }
+
+        // Sort left-to-right and deduplicate nested/overlapping UIA child buttons
+        buttons.sort_by_key(|b| (b.rect.x, -b.rect.width));
+        let mut deduped: Vec<TaskbarAppButton> = Vec::with_capacity(buttons.len());
+        for btn in buttons {
+            if let Some(prev) = deduped.last_mut() {
+                let overlap = (prev.rect.x + prev.rect.width).min(btn.rect.x + btn.rect.width)
+                    - prev.rect.x.max(btn.rect.x);
+                let min_w = prev.rect.width.min(btn.rect.width).max(1);
+                if overlap * 2 > min_w {
+                    if btn.is_app && !prev.is_app {
+                        *prev = btn;
+                    }
+                    continue;
+                }
+            }
+            deduped.push(btn);
+        }
+
+        deduped
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_taskbar_app_buttons() -> Vec<TaskbarAppButton> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,5 +857,96 @@ mod tests {
     fn test_display_affinity_value_toggle() {
         assert_eq!(display_affinity_value(true), 0x0000_0011);
         assert_eq!(display_affinity_value(false), 0x0000_0000);
+    }
+
+    #[test]
+    fn test_taskbar_button_matches_hide_rules_only_targets_hidden_app() {
+        use crate::models::{ProtectionRule, RedactionMode, RuleCategory};
+
+        let discord_hide = ProtectionRule {
+            id: "app-discord".into(),
+            name: "Discord".into(),
+            short_name: "Discord".into(),
+            source_label: "Discord.exe".into(),
+            match_process: Some("discord".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: RuleCategory::App,
+            icon_key: "discord".into(),
+            enabled: true,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+        let chrome_blur = ProtectionRule {
+            id: "app-chrome".into(),
+            name: "Chrome".into(),
+            short_name: "Chrome".into(),
+            source_label: "chrome.exe".into(),
+            match_process: Some("chrome".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: RuleCategory::App,
+            icon_key: "chrome".into(),
+            enabled: true,
+            mode: RedactionMode::Blur,
+            pinned: false,
+        };
+
+        let dc_btn = TaskbarAppButton {
+            name: "Discord - 1 running window".into(),
+            automation_id: "Appid: com.squirrel.Discord.Discord".into(),
+            rect: WindowRect {
+                x: 800,
+                y: 1152,
+                width: 44,
+                height: 48,
+            },
+            is_app: true,
+        };
+        let chrome_btn = TaskbarAppButton {
+            name: "Google Chrome - 2 running windows".into(),
+            automation_id: "Appid: Chrome".into(),
+            rect: WindowRect {
+                x: 848,
+                y: 1152,
+                width: 44,
+                height: 48,
+            },
+            is_app: true,
+        };
+        let explorer_btn = TaskbarAppButton {
+            name: "File Explorer - 1 running window".into(),
+            automation_id: "Appid: Microsoft.Windows.Explorer".into(),
+            rect: WindowRect {
+                x: 752,
+                y: 1152,
+                width: 44,
+                height: 48,
+            },
+            is_app: true,
+        };
+        let start_btn = TaskbarAppButton {
+            name: "Start".into(),
+            automation_id: "StartButton".into(),
+            rect: WindowRect {
+                x: 500,
+                y: 1152,
+                width: 44,
+                height: 48,
+            },
+            is_app: false,
+        };
+
+        // Active Discord Hide rule matches Discord button only
+        assert!(taskbar_button_matches_rule(&dc_btn, &discord_hide));
+        assert!(!taskbar_button_matches_rule(&chrome_btn, &discord_hide));
+        assert!(!taskbar_button_matches_rule(&explorer_btn, &discord_hide));
+        assert!(!taskbar_button_matches_rule(&start_btn, &discord_hide));
+
+        // Active Blur/Cover rules ALSO hide their app's taskbar icon on the audience screen
+        assert!(taskbar_button_matches_rule(&chrome_btn, &chrome_blur));
+        let mut disabled_chrome = chrome_blur;
+        disabled_chrome.enabled = false;
+        assert!(!taskbar_button_matches_rule(&chrome_btn, &disabled_chrome));
     }
 }

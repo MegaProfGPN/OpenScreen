@@ -98,24 +98,6 @@ pub fn tool_definitions() -> Value {
                 }
             },
             {
-                "name": "openscreen_set_ocr",
-                "description": "Toggle local offline OCR secret detection for API keys/tokens (sk-..., ghp_..., AIza..., JWT) and/or currency balances (Rp, $).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "api_keys": {
-                            "type": "boolean",
-                            "description": "Enable or disable automatic blurring of API keys and tokens."
-                        },
-                        "balances": {
-                            "type": "boolean",
-                            "description": "Enable or disable automatic blurring of currency balances."
-                        }
-                    },
-                    "additionalProperties": false
-                }
-            },
-            {
                 "name": "openscreen_set_capture_bypass",
                 "description": "Enable or disable WDA_EXCLUDEFROMCAPTURE on the OpenScreen flyout so only the local user sees OpenScreen during recording or screen sharing.",
                 "inputSchema": {
@@ -202,22 +184,6 @@ pub fn tool_definitions() -> Value {
                         }
                     },
                     "required": ["open"],
-                    "additionalProperties": false
-                }
-            },
-            {
-                "name": "openscreen_set_share_mode",
-                "description": "Switch OpenScreen between 'safe_screen' (for sharing Applications -> OpenScreen Safe Screen; user screen stays clear) and 'entire_screen' (for sharing Screens -> Screen 1 directly in Discord/Zoom/OBS).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "mode": {
-                            "type": "string",
-                            "enum": ["safe_screen", "entire_screen"],
-                            "description": "Share mode: 'safe_screen' or 'entire_screen'."
-                        }
-                    },
-                    "required": ["mode"],
                     "additionalProperties": false
                 }
             },
@@ -452,11 +418,6 @@ fn execute_stdio_tool(name: &str, args: &Value) -> Result<Value, String> {
             "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             "match_type": args.get("match_type").and_then(Value::as_str)
         })),
-        "openscreen_set_ocr" => call_local_gui_bridge(json!({
-            "action": "set_ocr",
-            "api_keys": args.get("api_keys").and_then(Value::as_bool),
-            "balances": args.get("balances").and_then(Value::as_bool)
-        })),
         "openscreen_set_capture_bypass" => call_local_gui_bridge(json!({
             "action": "set_capture_bypass",
             "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true)
@@ -480,10 +441,6 @@ fn execute_stdio_tool(name: &str, args: &Value) -> Result<Value, String> {
         "openscreen_set_safe_screen" => call_local_gui_bridge(json!({
             "action": "set_safe_screen",
             "open": args.get("open").and_then(Value::as_bool).unwrap_or(true)
-        })),
-        "openscreen_set_share_mode" => call_local_gui_bridge(json!({
-            "action": "set_share_mode",
-            "mode": args.get("mode").and_then(Value::as_str).unwrap_or("safe_screen")
         })),
         "openscreen_set_live" => call_local_gui_bridge(json!({
             "action": "set_live",
@@ -533,10 +490,10 @@ mod tests {
     }
 
     #[test]
-    fn test_tools_list_exposes_all_thirteen_tools() {
+    fn test_tools_list_exposes_all_eleven_tools() {
         let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
         let resp = handle_jsonrpc_with(req, |_, _| Ok(json!({}))).expect("tools/list response");
-        assert_eq!(resp.result.unwrap()["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(resp.result.unwrap()["tools"].as_array().unwrap().len(), 11);
     }
 
     #[test]

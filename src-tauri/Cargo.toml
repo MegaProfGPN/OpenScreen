@@ -17,7 +17,7 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -36,11 +36,10 @@ windows = { version = "0.58", features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
   "Win32_Storage_Xps",
+  "Win32_System_Com",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_Accessibility",
   "Win32_UI_WindowsAndMessaging",
-  "Graphics_Imaging",
-  "Media_Ocr",
-  "Storage_Streams",
-  "Foundation_Collections",
 ] }

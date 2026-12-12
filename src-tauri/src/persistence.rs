@@ -1,4 +1,4 @@
-use crate::models::{default_rules, ProtectionRule, ShareMode};
+use crate::models::{default_rules, ProtectionRule, RuleCategory};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -18,11 +18,10 @@ pub struct PersistedSettings {
     #[serde(default = "default_true")]
     pub always_on_top: bool,
     #[serde(default)]
-    pub share_mode: ShareMode,
-    #[serde(default)]
     pub freeze_enabled: bool,
     #[serde(default = "default_freeze_shortcut")]
     pub freeze_shortcut: String,
+    #[serde(default)]
     pub rules: Vec<ProtectionRule>,
 }
 
@@ -31,7 +30,6 @@ impl Default for PersistedSettings {
         Self {
             capture_bypass_enabled: true,
             always_on_top: true,
-            share_mode: ShareMode::SafeScreen,
             freeze_enabled: false,
             freeze_shortcut: default_freeze_shortcut(),
             rules: default_rules(),
@@ -47,21 +45,22 @@ pub fn load_settings_from_path(path: &Path) -> PersistedSettings {
         return PersistedSettings::default();
     };
 
-    // Upgrade built-in rule matching metadata (e.g. WhatsApp/Discord Web & Store UWP OR matching)
-    // while preserving the user's chosen `enabled` and `mode` preferences.
-    let defaults = default_rules();
-    for def in &defaults {
-        if let Some(existing) = parsed.rules.iter_mut().find(|r| r.id == def.id) {
-            if matches!(def.id.as_str(), "whatsapp" | "discord" | "toasts") {
-                existing.match_process = def.match_process.clone();
-                existing.match_title_contains = def.match_title_contains.clone();
-                existing.match_any = def.match_any;
-                existing.source_label = def.source_label.clone();
-            }
+    // Strip obsolete OCR and system-toast rules, normalize `.root` UWP rules, and deduplicate
+    parsed
+        .rules
+        .retain(|r| r.category != RuleCategory::Ocr && r.category != RuleCategory::System);
+    let mut deduped: Vec<ProtectionRule> = Vec::with_capacity(parsed.rules.len());
+    for mut rule in parsed.rules {
+        rule.normalize();
+        if let Some(existing) = deduped.iter_mut().find(|r| {
+            r.id == rule.id || (r.match_process.is_some() && r.match_process == rule.match_process)
+        }) {
+            *existing = rule;
         } else {
-            parsed.rules.push(def.clone());
+            deduped.push(rule);
         }
     }
+    parsed.rules = deduped;
     parsed
 }
 
@@ -91,15 +90,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("openscreen_test_{}", std::process::id()));
         let file_path = dir.join("settings.json");
 
-        let mut custom = PersistedSettings {
+        let custom = PersistedSettings {
             capture_bypass_enabled: false,
             always_on_top: false,
-            share_mode: ShareMode::EntireScreen,
             freeze_enabled: true,
             freeze_shortcut: "Alt+F9".into(),
-            rules: default_rules(),
+            rules: vec![ProtectionRule {
+                id: "app-discord".into(),
+                name: "Discord".into(),
+                short_name: "Discord".into(),
+                source_label: "App".into(),
+                match_process: Some("discord".into()),
+                match_title_contains: None,
+                match_any: false,
+                category: RuleCategory::App,
+                icon_key: "discord".into(),
+                enabled: true,
+                mode: RedactionMode::Cover,
+                pinned: false,
+            }],
         };
-        custom.rules[0].mode = RedactionMode::Cover;
 
         save_settings_to_path(&file_path, &custom).expect("save should succeed");
         let loaded = load_settings_from_path(&file_path);
@@ -108,9 +118,123 @@ mod tests {
 
         assert!(!loaded.capture_bypass_enabled);
         assert!(!loaded.always_on_top);
-        assert_eq!(loaded.share_mode, ShareMode::EntireScreen);
         assert!(loaded.freeze_enabled);
         assert_eq!(loaded.freeze_shortcut, "Alt+F9");
+        assert_eq!(loaded.rules.len(), 1);
         assert_eq!(loaded.rules[0].mode, RedactionMode::Cover);
+    }
+
+    #[test]
+    fn test_load_strips_legacy_ocr_system_and_ignores_share_mode() {
+        let dir = std::env::temp_dir().join(format!("openscreen_legacy_{}", std::process::id()));
+        let file_path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &file_path,
+            r#"{
+                "captureBypassEnabled": true,
+                "alwaysOnTop": true,
+                "shareMode": "entire_screen",
+                "freezeEnabled": false,
+                "freezeShortcut": "Ctrl+Z",
+                "rules": [
+                    {
+                        "id": "discord",
+                        "name": "Discord",
+                        "shortName": "Discord",
+                        "sourceLabel": "App",
+                        "matchProcess": "discord",
+                        "matchTitleContains": null,
+                        "matchAny": false,
+                        "category": "app",
+                        "iconKey": "discord",
+                        "enabled": true,
+                        "mode": "blur",
+                        "pinned": false
+                    },
+                    {
+                        "id": "toasts",
+                        "name": "Notifications",
+                        "shortName": "Toasts",
+                        "sourceLabel": "Windows Shell",
+                        "matchProcess": "shellexperiencehost",
+                        "matchTitleContains": null,
+                        "matchAny": false,
+                        "category": "system",
+                        "iconKey": "bellOff",
+                        "enabled": true,
+                        "mode": "hide",
+                        "pinned": true
+                    },
+                    {
+                        "id": "apikeys",
+                        "name": "API keys",
+                        "shortName": "API keys",
+                        "sourceLabel": "OCR",
+                        "matchProcess": null,
+                        "matchTitleContains": null,
+                        "matchAny": false,
+                        "category": "ocr",
+                        "iconKey": "key",
+                        "enabled": true,
+                        "mode": "blur",
+                        "pinned": false
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load_settings_from_path(&file_path);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded.rules.len(), 1);
+        assert_eq!(loaded.rules[0].id, "discord");
+        assert_eq!(loaded.freeze_shortcut, "Ctrl+Z");
+    }
+
+    #[test]
+    fn test_load_upgrades_legacy_whatsapp_root_rule() {
+        let dir = std::env::temp_dir().join(format!("openscreen_wa_root_{}", std::process::id()));
+        let file_path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &file_path,
+            r#"{
+                "captureBypassEnabled": false,
+                "alwaysOnTop": true,
+                "freezeEnabled": false,
+                "freezeShortcut": "Ctrl+Z",
+                "rules": [
+                    {
+                        "id": "app-whatsapp-root",
+                        "name": "WhatsApp",
+                        "shortName": "WhatsApp",
+                        "sourceLabel": "WhatsApp.Root.exe",
+                        "matchProcess": "whatsapp.root",
+                        "matchTitleContains": null,
+                        "matchAny": false,
+                        "category": "app",
+                        "iconKey": "whatsapp",
+                        "enabled": true,
+                        "mode": "hide",
+                        "pinned": false
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load_settings_from_path(&file_path);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded.rules.len(), 1);
+        assert_eq!(loaded.rules[0].id, "app-whatsapp");
+        assert_eq!(loaded.rules[0].match_process.as_deref(), Some("whatsapp"));
+        assert_eq!(
+            loaded.rules[0].match_title_contains.as_deref(),
+            Some("whatsapp")
+        );
+        assert!(loaded.rules[0].match_any);
     }
 }

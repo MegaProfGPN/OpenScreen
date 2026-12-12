@@ -6,7 +6,6 @@ import type {
   PreviewFrame,
   ProtectionRule,
   RedactionMode,
-  ShareMode,
 } from "@/types/openscreen";
 
 declare global {
@@ -18,91 +17,6 @@ declare global {
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
 }
-
-const DEFAULT_RULES: ProtectionRule[] = [
-  {
-    id: "whatsapp",
-    name: "WhatsApp",
-    shortName: "WhatsApp",
-    sourceLabel: "App & Web",
-    matchProcess: "whatsapp",
-    matchTitleContains: "whatsapp",
-    matchAny: true,
-    category: "app",
-    iconKey: "whatsapp",
-    enabled: true,
-    mode: "blur",
-    pinned: true,
-  },
-  {
-    id: "youtube",
-    name: "YouTube",
-    shortName: "YouTube",
-    sourceLabel: "Browser tab",
-    matchProcess: null,
-    matchTitleContains: "youtube",
-    matchAny: false,
-    category: "tab",
-    iconKey: "youtube",
-    enabled: true,
-    mode: "cover",
-    pinned: true,
-  },
-  {
-    id: "discord",
-    name: "Discord",
-    shortName: "Discord",
-    sourceLabel: "App & Web",
-    matchProcess: "discord",
-    matchTitleContains: "discord",
-    matchAny: true,
-    category: "app",
-    iconKey: "discord",
-    enabled: true,
-    mode: "hide",
-    pinned: true,
-  },
-  {
-    id: "toasts",
-    name: "Notifications",
-    shortName: "Toasts",
-    sourceLabel: "Windows Shell",
-    matchProcess: "shellexperiencehost",
-    matchTitleContains: "notification",
-    matchAny: true,
-    category: "system",
-    iconKey: "bellOff",
-    enabled: true,
-    mode: "cover",
-    pinned: true,
-  },
-  {
-    id: "apikeys",
-    name: "API keys & tokens",
-    shortName: "API keys",
-    sourceLabel: "Local OCR · Regex",
-    matchProcess: null,
-    matchTitleContains: null,
-    category: "ocr",
-    iconKey: "key",
-    enabled: true,
-    mode: "blur",
-    pinned: false,
-  },
-  {
-    id: "balances",
-    name: "Currency balances",
-    shortName: "Balances",
-    sourceLabel: "Local OCR · Regex",
-    matchProcess: null,
-    matchTitleContains: null,
-    category: "ocr",
-    iconKey: "clockShield",
-    enabled: false,
-    mode: "blur",
-    pinned: false,
-  },
-];
 
 const MOCK_DETECTED_APPS: DetectedApp[] = [
   {
@@ -117,16 +31,6 @@ const MOCK_DETECTED_APPS: DetectedApp[] = [
   },
   {
     hwnd: 1002,
-    pid: 9312,
-    processName: "chrome.exe",
-    displayName: "YouTube",
-    windowTitle: "Lofi Hip Hop Radio - YouTube - Google Chrome",
-    rect: { x: 1180, y: 590, width: 680, height: 420 },
-    isMinimized: false,
-    iconKey: "youtube",
-  },
-  {
-    hwnd: 1003,
     pid: 11204,
     processName: "Discord.exe",
     displayName: "Discord",
@@ -136,52 +40,41 @@ const MOCK_DETECTED_APPS: DetectedApp[] = [
     iconKey: "discord",
   },
   {
+    hwnd: 1003,
+    pid: 9312,
+    processName: "chrome.exe",
+    displayName: "Chrome",
+    windowTitle: "Lofi Hip Hop Radio - YouTube - Google Chrome",
+    rect: { x: 1180, y: 590, width: 680, height: 420 },
+    isMinimized: false,
+    iconKey: "chrome",
+  },
+  {
     hwnd: 1004,
     pid: 6240,
     processName: "Code.exe",
     displayName: "VS Code",
-    windowTitle: ".env.local - OpenScreen - Visual Studio Code",
+    windowTitle: "App.tsx - OpenScreen - Visual Studio Code",
     rect: { x: 60, y: 60, width: 1080, height: 920 },
     isMinimized: false,
     iconKey: "code",
-  },
-  {
-    hwnd: 1005,
-    pid: 18440,
-    processName: "Telegram.exe",
-    displayName: "Telegram",
-    windowTitle: "Telegram Desktop (3 unread)",
-    rect: { x: 840, y: 200, width: 460, height: 640 },
-    isMinimized: false,
-    iconKey: "appWindow",
-  },
-  {
-    hwnd: 1006,
-    pid: 7420,
-    processName: "Spotify.exe",
-    displayName: "Spotify",
-    windowTitle: "Spotify Free",
-    rect: { x: 220, y: 180, width: 920, height: 620 },
-    isMinimized: true,
-    iconKey: "appWindow",
   },
 ];
 
 const mockState: EngineSnapshot = {
   live: true,
-  shareMode: "safe_screen",
   panicBlackout: false,
   freezeEnabled: false,
   screenFrozen: false,
   freezeShortcut: "Ctrl+Shift+F",
   captureBypassEnabled: true,
   alwaysOnTop: true,
-  safeScreenOpen: false,
+  safeScreenOpen: true,
   safeScreenMinimized: false,
-  safeScreenRenderer: "stopped",
-  fps: 12,
-  ocrLatencyMs: 4.2,
-  rules: DEFAULT_RULES.map((r) => ({ ...r })),
+  safeScreenRenderer: "d3d11-flip-hw",
+  fps: 16,
+  latencyMs: 14.2,
+  rules: [],
   detectedApps: MOCK_DETECTED_APPS.map((a) => ({ ...a })),
 };
 
@@ -202,17 +95,6 @@ export const openscreenBridge = {
       return invoke<DetectedApp[]>("list_detected_apps");
     }
     return mockState.detectedApps.map((a) => ({ ...a }));
-  },
-
-  async setShareMode(mode: ShareMode): Promise<ShareMode> {
-    if (isTauriRuntime()) {
-      return invoke<ShareMode>("set_share_mode", { mode });
-    }
-    mockState.shareMode = mode;
-    if (mode === "entire_screen") {
-      mockState.safeScreenOpen = false;
-    }
-    return mode;
   },
 
   async setCaptureBypass(enabled: boolean): Promise<boolean> {
@@ -273,7 +155,7 @@ export const openscreenBridge = {
       return invoke<boolean>("set_live", { live });
     }
     mockState.live = live;
-    mockState.fps = live ? 12 : 0;
+    mockState.fps = live ? 16 : 0;
     return live;
   },
 
@@ -289,9 +171,7 @@ export const openscreenBridge = {
     if (isTauriRuntime()) {
       return invoke<ProtectionRule[]>("toggle_rule", { id });
     }
-    mockState.rules = mockState.rules.map((r) =>
-      r.id === id ? { ...r, enabled: !r.enabled } : r
-    );
+    mockState.rules = mockState.rules.filter((r) => r.id !== id);
     return mockState.rules.map((r) => ({ ...r }));
   },
 
@@ -336,11 +216,6 @@ export const openscreenBridge = {
       return invoke<boolean>("open_safe_screen");
     }
     mockState.safeScreenOpen = true;
-    window.open(
-      `${window.location.origin}${window.location.pathname}?window=safe-screen`,
-      "openscreen-safe-screen",
-      "width=1024,height=640"
-    );
     return true;
   },
 
@@ -354,95 +229,77 @@ export const openscreenBridge = {
 
   async onPanicChanged(cb: (enabled: boolean) => void): Promise<() => void> {
     if (isTauriRuntime()) {
-      const unlisten = await listen<boolean>(
-        "openscreen://panic-changed",
-        (event) => cb(event.payload)
-      );
-      return unlisten;
+      return listen<boolean>("openscreen://panic-changed", (e) => cb(e.payload));
     }
     return () => {};
   },
 
   async onBypassChanged(cb: (enabled: boolean) => void): Promise<() => void> {
     if (isTauriRuntime()) {
-      const unlisten = await listen<boolean>(
-        "openscreen://bypass-changed",
-        (event) => cb(event.payload)
-      );
-      return unlisten;
+      return listen<boolean>("openscreen://bypass-changed", (e) => cb(e.payload));
     }
     return () => {};
   },
 
   async onFreezeChanged(cb: (frozen: boolean) => void): Promise<() => void> {
     if (isTauriRuntime()) {
-      const unlisten = await listen<boolean>(
-        "openscreen://freeze-changed",
-        (event) => cb(event.payload)
-      );
-      return unlisten;
+      return listen<boolean>("openscreen://freeze-changed", (e) => cb(e.payload));
     }
     return () => {};
   },
 
-  async getMcpConfigJson(): Promise<string> {
-    if (isTauriRuntime()) {
-      return invoke<string>("get_mcp_config_json");
-    }
-    return JSON.stringify(
-      {
-        mcpServers: {
-          openscreen: {
-            command: "C:/Program Files/OpenScreen/openscreen.exe",
-            args: ["--mcp"],
-          },
-        },
-      },
-      null,
-      2
-    );
-  },
-
   async onStateChanged(cb: () => void): Promise<() => void> {
     if (isTauriRuntime()) {
-      const unlisten = await listen("openscreen://state-changed", () => cb());
-      return unlisten;
+      return listen("openscreen://state-changed", () => cb());
     }
     return () => {};
   },
 };
 
-export function isBrowserProcess(processName: string): boolean {
-  const lower = processName.toLowerCase();
-  return (
-    lower.includes("chrome") ||
-    lower.includes("msedge") ||
-    lower.includes("brave") ||
-    lower.includes("firefox") ||
-    lower.includes("opera") ||
-    lower.includes("vivaldi") ||
-    lower.includes("arc")
+export function buildRuleForDetectedApp(
+  app: DetectedApp,
+  mode: RedactionMode
+): ProtectionRule {
+  const procLower = app.processName.toLowerCase();
+  const isUwpHost = procLower === "applicationframehost.exe";
+  const isRootProc = procLower.endsWith(".root.exe");
+  const stem = procLower.replace(/\.root\.exe$/i, "").replace(/\.exe$/i, "");
+  const isMultiProcessApp =
+    isUwpHost ||
+    isRootProc ||
+    app.iconKey === "whatsapp" ||
+    app.iconKey === "discord";
+  const slug = (isUwpHost ? app.displayName.toLowerCase() : stem).replace(
+    /[^a-z0-9]+/g,
+    "-"
   );
+  const titleKw = app.displayName.trim().toLowerCase();
+
+  return {
+    id: `app-${slug}`,
+    name: app.displayName,
+    shortName: app.displayName,
+    sourceLabel: app.processName,
+    matchProcess: isUwpHost ? (titleKw || null) : stem,
+    matchTitleContains: isMultiProcessApp ? titleKw || stem : null,
+    matchAny: isMultiProcessApp,
+    category: "app",
+    iconKey: app.iconKey,
+    enabled: true,
+    mode,
+    pinned: false,
+  };
 }
 
-export function cleanBrowserTabTitle(windowTitle: string): string {
-  return windowTitle
-    .replace(
-      /\s*[-—]\s*(Google Chrome|Microsoft\u200B?\s*Edge|Brave|Mozilla Firefox|Opera|Vivaldi|Arc).*$/i,
-      ""
-    )
-    .trim();
-}
-
-export function findMatchingRuleForApp(
+export function findAllMatchingRulesForApp(
   app: DetectedApp,
   rules: ProtectionRule[]
-): ProtectionRule | undefined {
+): ProtectionRule[] {
   const procLower = app.processName.toLowerCase();
   const titleLower = app.windowTitle.toLowerCase();
 
   const candidates = rules.filter((r) => {
-    if (r.category === "ocr") return false;
+    if (r.category === "ocr" || r.category === "system") return false;
     const pMatch = r.matchProcess
       ? procLower.includes(r.matchProcess.toLowerCase())
       : null;
@@ -457,7 +314,6 @@ export function findMatchingRuleForApp(
     return false;
   });
 
-  // Prefer enabled rules and specific (process+title or title) rules over broad process-only rules
   candidates.sort((a, b) => {
     const score = (r: ProtectionRule) =>
       (r.enabled ? 10 : 0) +
@@ -465,16 +321,18 @@ export function findMatchingRuleForApp(
     return score(b) - score(a);
   });
 
-  return candidates[0];
+  return candidates;
+}
+
+export function findMatchingRuleForApp(
+  app: DetectedApp,
+  rules: ProtectionRule[]
+): ProtectionRule | undefined {
+  return findAllMatchingRulesForApp(app, rules)[0];
 }
 
 const MODIFIER_ONLY_KEYS = new Set(["Control", "Shift", "Alt", "Meta", "OS"]);
 
-/**
- * Converts a live browser/WebView `KeyboardEvent` into a canonical shortcut string
- * accepted by `set_freeze_shortcut` (e.g. `"Ctrl+Shift+F"`, `"Alt+F9"`, `"F8"`, `"Numpad0"`).
- * Returns `null` if only a modifier key was pressed.
- */
 export function keyboardEventToShortcut(e: KeyboardEvent): string | null {
   if (MODIFIER_ONLY_KEYS.has(e.key)) {
     return null;

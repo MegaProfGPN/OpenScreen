@@ -104,7 +104,21 @@ impl SafeScreenHandle {
     pub fn open(self: &Arc<Self>, app: AppHandle) -> Result<bool, String> {
         #[cfg(windows)]
         {
-            win32_impl::open_or_focus(Arc::clone(self), app)
+            win32_impl::open_or_focus(Arc::clone(self), app, false)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = app;
+            Err("Native Safe Screen is only supported on Windows".into())
+        }
+    }
+
+    /// Opens `OpenScreen Safe Screen` silently behind all other windows (`SW_SHOWNOACTIVATE` +
+    /// `HWND_BOTTOM`) without stealing focus so Discord & screen recorders can capture it immediately.
+    pub fn open_background(self: &Arc<Self>, app: AppHandle) -> Result<bool, String> {
+        #[cfg(windows)]
+        {
+            win32_impl::open_or_focus(Arc::clone(self), app, true)
         }
         #[cfg(not(windows))]
         {
@@ -152,7 +166,8 @@ mod win32_impl {
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_WRITE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -171,30 +186,79 @@ mod win32_impl {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetMessageW, GetWindowLongPtrW, IsIconic, IsWindow, LoadCursorW,
-        PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-        ShowWindowAsync, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA,
-        IDC_ARROW, MSG, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY,
-        WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW,
-        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic,
+        IsWindow, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, CS_HREDRAW,
+        CS_VREDRAW, GWLP_USERDATA, HWND_BOTTOM, HWND_TOP, IDC_ARROW, MSG, SC_MINIMIZE,
+        SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
+        SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
+        WM_DESTROY, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_SIZE, WM_SYSCOMMAND,
+        WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
     };
 
     const WM_APP_FRAME: u32 = WM_APP + 101;
+    const WM_APP_RESTORE_ON_SCREEN: u32 = WM_APP + 102;
     static CLASS_ONCE: Once = Once::new();
 
+    /// Computes an off-screen `(x, y)` coordinate guaranteed to sit past the right edge of the
+    /// entire virtual desktop (multi-monitor safe) so "minimized" Safe Screen disappears from the
+    /// user's Desktop while staying non-iconic (`IsIconic == false`) for uninterrupted Discord/OBS capture.
+    pub(super) fn parked_window_origin(virtual_x: i32, virtual_w: i32) -> (i32, i32) {
+        (
+            virtual_x
+                .saturating_add(virtual_w.max(1920))
+                .saturating_add(80),
+            0,
+        )
+    }
+
+    unsafe fn current_parked_origin() -> (i32, i32) {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        parked_window_origin(vx, vw)
+    }
+
     /// Direct3D 11 GPU Flip-Model SwapChain presenter bound to the Safe Screen HWND.
-    /// Presents raw `BGRA` pixels directly onto the DWM-composited GPU backbuffer so Discord,
-    /// OBS, Zoom, and Google Meet WGC receive every frame smoothly even when 100% occluded.
+    /// Uploads CPU `BGRA` pixels into a `D3D11_USAGE_STAGING` texture (respecting `RowPitch`),
+    /// transfers them via `CopyResource` onto the `DXGI_SWAP_EFFECT_FLIP_DISCARD` backbuffer,
+    /// and calls `Present(0, 0)` — 100% spec-compliant across Intel, NVIDIA, and AMD drivers
+    /// and immune to GDI occlusion clipping when buried behind Discord or Chrome.
     struct D3D11Presenter {
-        _device: ID3D11Device,
+        device: ID3D11Device,
         context: ID3D11DeviceContext,
         swap_chain: IDXGISwapChain1,
+        staging: Option<ID3D11Texture2D>,
         buf_w: u32,
         buf_h: u32,
         backend_label: &'static str,
     }
 
     impl D3D11Presenter {
+        unsafe fn create_staging_texture(
+            device: &ID3D11Device,
+            w: u32,
+            h: u32,
+        ) -> Option<ID3D11Texture2D> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+            tex
+        }
+
         unsafe fn new(hwnd: HWND, init_w: u32, init_h: u32) -> Option<Self> {
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
@@ -265,11 +329,13 @@ mod win32_impl {
                 .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
                 .ok()?;
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            let staging = Self::create_staging_texture(&device, buf_w, buf_h);
 
             Some(Self {
-                _device: device,
+                device,
                 context,
                 swap_chain,
+                staging,
                 buf_w,
                 buf_h,
                 backend_label: label,
@@ -283,9 +349,8 @@ mod win32_impl {
                 return false;
             }
 
-            // Keep SwapChain backbuffer dimensions matched 1:1 with the incoming frame so
-            // UpdateSubresource uploads directly onto the GPU backbuffer with zero shader overhead.
             if fw != self.buf_w || fh != self.buf_h {
+                self.staging = None;
                 self.context.ClearState();
                 self.context.Flush();
                 if self
@@ -303,21 +368,39 @@ mod win32_impl {
                 }
                 self.buf_w = fw;
                 self.buf_h = fh;
+                self.staging = Self::create_staging_texture(&self.device, fw, fh);
             }
 
+            let Some(ref staging) = self.staging else {
+                return false;
+            };
             let Ok(back_buffer) = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) else {
                 return false;
             };
 
-            self.context.UpdateSubresource(
-                &back_buffer,
-                0,
-                None,
-                frame.bgra.as_ptr().cast(),
-                fw * 4,
-                0,
-            );
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            if self
+                .context
+                .Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                .is_err()
+                || mapped.pData.is_null()
+            {
+                return false;
+            }
 
+            let src_stride = (fw * 4) as usize;
+            let dst_stride = mapped.RowPitch as usize;
+            let dst_base = mapped.pData.cast::<u8>();
+            for y in 0..(fh as usize) {
+                std::ptr::copy_nonoverlapping(
+                    frame.bgra.as_ptr().add(y * src_stride),
+                    dst_base.add(y * dst_stride),
+                    src_stride,
+                );
+            }
+            self.context.Unmap(staging, 0);
+
+            self.context.CopyResource(&back_buffer, staging);
             self.swap_chain.Present(0, DXGI_PRESENT(0)).is_ok()
         }
     }
@@ -327,6 +410,8 @@ mod win32_impl {
         app: AppHandle,
         gen: u64,
         presenter: Option<D3D11Presenter>,
+        parked: bool,
+        saved_pos: (i32, i32),
     }
 
     pub fn notify_frame_ready(hwnd_raw: isize) {
@@ -343,7 +428,11 @@ mod win32_impl {
         }
     }
 
-    pub fn open_or_focus(handle: Arc<SafeScreenHandle>, app: AppHandle) -> Result<bool, String> {
+    pub fn open_or_focus(
+        handle: Arc<SafeScreenHandle>,
+        app: AppHandle,
+        background: bool,
+    ) -> Result<bool, String> {
         let _guard = handle.open_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         if handle.is_open() {
@@ -353,12 +442,34 @@ mod win32_impl {
                     let hwnd = HWND(existing as *mut core::ffi::c_void);
                     if IsWindow(hwnd).as_bool() {
                         if IsIconic(hwnd).as_bool() {
-                            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                            let _ = ShowWindowAsync(
+                                hwnd,
+                                if background {
+                                    SW_SHOWNOACTIVATE
+                                } else {
+                                    SW_RESTORE
+                                },
+                            );
                             handle.minimized.store(false, Ordering::SeqCst);
-                        } else {
+                        } else if !background {
                             let _ = ShowWindowAsync(hwnd, SW_SHOW);
                         }
-                        let _ = SetForegroundWindow(hwnd);
+                        if background {
+                            let (px, py) = current_parked_origin();
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_BOTTOM,
+                                px,
+                                py,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        } else {
+                            let _ =
+                                PostMessageW(hwnd, WM_APP_RESTORE_ON_SCREEN, WPARAM(0), LPARAM(0));
+                            let _ = SetForegroundWindow(hwnd);
+                        }
                         return Ok(true);
                     }
                 }
@@ -374,7 +485,7 @@ mod win32_impl {
         let gui_handle = Arc::clone(&handle);
         let gui_app = app.clone();
         std::thread::spawn(move || {
-            run_window_thread(gui_handle, gui_app, gen);
+            run_window_thread(gui_handle, gui_app, gen, background);
         });
 
         let prod_handle = Arc::clone(&handle);
@@ -437,7 +548,12 @@ mod win32_impl {
         }
     }
 
-    fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64) {
+    fn run_window_thread(
+        handle: Arc<SafeScreenHandle>,
+        app: AppHandle,
+        gen: u64,
+        background: bool,
+    ) {
         unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
             let class_name = w!("OpenScreenSafeScreenWin32");
@@ -454,7 +570,10 @@ mod win32_impl {
                 let _ = RegisterClassW(&wc);
             });
 
-            // Match the primary monitor's exact aspect ratio (e.g. 1280x800 on 16:10, 1280x720 on 16:9)
+            // Keep standard `WS_OVERLAPPEDWINDOW` (including clickable Minimize button).
+            // Clicking Minimize (`SC_MINIMIZE`) parks the window smoothly off-screen instead of
+            // truly iconifying it so Discord / OBS / Bandicam capture stays live at full FPS!
+            let style = WS_OVERLAPPEDWINDOW;
             let (client_w, client_h) = initial_client_size();
             let mut adj = RECT {
                 left: 0,
@@ -462,17 +581,22 @@ mod win32_impl {
                 right: client_w,
                 bottom: client_h,
             };
-            let _ = AdjustWindowRectEx(&mut adj, WS_OVERLAPPEDWINDOW, false, WS_EX_APPWINDOW);
+            let _ = AdjustWindowRectEx(&mut adj, style, false, WS_EX_APPWINDOW);
             let outer_w = adj.right - adj.left;
             let outer_h = adj.bottom - adj.top;
+            let (init_x, init_y) = if background {
+                current_parked_origin()
+            } else {
+                (80, 60)
+            };
 
             let hwnd = match CreateWindowExW(
                 WS_EX_APPWINDOW,
                 class_name,
                 w!("OpenScreen Safe Screen"),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                style,
+                init_x,
+                init_y,
                 outer_w,
                 outer_h,
                 None,
@@ -490,6 +614,22 @@ mod win32_impl {
                     return;
                 }
             };
+
+            if background {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    init_x,
+                    init_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
 
             // Explicitly ensure Safe Screen IS capturable by Discord, Zoom, Google Meet, and OBS
             let _ = win32_apps::set_window_capture_bypass(hwnd.0 as isize, false);
@@ -510,6 +650,8 @@ mod win32_impl {
                 app: app.clone(),
                 gen,
                 presenter,
+                parked: background,
+                saved_pos: (80, 60),
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
 
@@ -651,6 +793,52 @@ mod win32_impl {
 
         match msg {
             WM_ERASEBKGND => LRESULT(1),
+            WM_SYSCOMMAND => {
+                // Smart Live-Minimize: when user clicks Minimize (`—`), hide the window cleanly
+                // off-screen (disappears from Desktop!) without truly iconifying it so Discord /
+                // OBS / Bandicam capture NEVER freezes!
+                if (wparam.0 & 0xFFF0) == SC_MINIMIZE as usize {
+                    if !ctx_ptr.is_null() {
+                        let ctx = &mut *ctx_ptr;
+                        if !ctx.parked {
+                            let mut rc = RECT::default();
+                            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                                ctx.saved_pos = (rc.left.max(0), rc.top.max(0));
+                            }
+                            ctx.parked = true;
+                        }
+                    }
+                    let (px, py) = current_parked_origin();
+                    let _ =
+                        SetWindowPos(hwnd, HWND_BOTTOM, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_ACTIVATE => {
+                // Clicking the Safe Screen taskbar icon or Alt+Tab brings a parked window back on-screen
+                let active_kind = (wparam.0 & 0xFFFF) as u32;
+                if active_kind != WA_INACTIVE && !ctx_ptr.is_null() {
+                    let ctx = &mut *ctx_ptr;
+                    if ctx.parked {
+                        ctx.parked = false;
+                        let (sx, sy) = ctx.saved_pos;
+                        let _ = SetWindowPos(hwnd, HWND_TOP, sx, sy, 0, 0, SWP_NOSIZE);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_APP_RESTORE_ON_SCREEN => {
+                if !ctx_ptr.is_null() {
+                    let ctx = &mut *ctx_ptr;
+                    if ctx.parked {
+                        ctx.parked = false;
+                        let (sx, sy) = ctx.saved_pos;
+                        let _ = SetWindowPos(hwnd, HWND_TOP, sx, sy, 0, 0, SWP_NOSIZE);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_SIZE => {
                 if !ctx_ptr.is_null() {
                     let ctx = &mut *ctx_ptr;
@@ -770,5 +958,141 @@ mod win32_impl {
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_MAP_WRITE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    #[test]
+    fn test_d3d11_staging_copy_to_gpu_texture_preserves_pixels() {
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            let levels = [D3D_FEATURE_LEVEL_11_0];
+
+            let created = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .or_else(|_| {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            });
+            assert!(created.is_ok(), "D3D11 device creation must succeed");
+            let device = device.unwrap();
+            let context = context.unwrap();
+
+            let (w, h) = (32u32, 32u32);
+            let make_desc = |usage, bind, cpu| D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: usage,
+                BindFlags: bind,
+                CPUAccessFlags: cpu,
+                MiscFlags: 0,
+            };
+
+            let mut upload: Option<ID3D11Texture2D> = None;
+            let mut gpu_target: Option<ID3D11Texture2D> = None;
+            let mut readback: Option<ID3D11Texture2D> = None;
+
+            device
+                .CreateTexture2D(
+                    &make_desc(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_WRITE.0 as u32),
+                    None,
+                    Some(&mut upload),
+                )
+                .unwrap();
+            device
+                .CreateTexture2D(
+                    &make_desc(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0),
+                    None,
+                    Some(&mut gpu_target),
+                )
+                .unwrap();
+            device
+                .CreateTexture2D(
+                    &make_desc(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32),
+                    None,
+                    Some(&mut readback),
+                )
+                .unwrap();
+
+            let upload = upload.unwrap();
+            let gpu_target = gpu_target.unwrap();
+            let readback = readback.unwrap();
+
+            // Write recognizable BGRA pixel [10, 200, 50, 255] via Map + RowPitch
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&upload, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                .unwrap();
+            for y in 0..(h as usize) {
+                let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                for x in 0..(w as usize) {
+                    let px = std::slice::from_raw_parts_mut(row.add(x * 4), 4);
+                    px.copy_from_slice(&[10, 200, 50, 255]);
+                }
+            }
+            context.Unmap(&upload, 0);
+
+            context.CopyResource(&gpu_target, &upload);
+            context.CopyResource(&readback, &gpu_target);
+
+            let mut read_mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&readback, 0, D3D11_MAP_READ, 0, Some(&mut read_mapped))
+                .unwrap();
+            let check = std::slice::from_raw_parts(read_mapped.pData.cast::<u8>(), 4);
+            assert_eq!(check, &[10, 200, 50, 255]);
+            context.Unmap(&readback, 0);
+        }
+    }
+
+    #[test]
+    fn test_parked_window_origin_is_outside_virtual_desktop() {
+        let (x1, y1) = super::win32_impl::parked_window_origin(0, 1920);
+        assert!(x1 >= 2000);
+        assert_eq!(y1, 0);
+
+        // Multi-monitor spanning left (-1920..1920 => width 3840)
+        let (x2, y2) = super::win32_impl::parked_window_origin(-1920, 3840);
+        assert!(x2 >= 2000);
+        assert_eq!(y2, 0);
     }
 }

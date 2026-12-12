@@ -8,14 +8,6 @@ pub enum RedactionMode {
     Hide,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShareMode {
-    #[default]
-    SafeScreen,
-    EntireScreen,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleCategory {
@@ -74,6 +66,51 @@ pub struct ProtectionRule {
 }
 
 impl ProtectionRule {
+    /// Normalizes multi-process / Microsoft Store `.root` executables (e.g. `WhatsApp.Root.exe`)
+    /// so a single rule matches `.Root.exe`, `.exe`, `ApplicationFrameHost.exe` UWP frames, and web tabs.
+    pub fn normalize(&mut self) {
+        let mut was_root_proc = false;
+        if let Some(ref mut proc_kw) = self.match_process {
+            let lower = proc_kw.trim().to_ascii_lowercase();
+            let stripped_exe = lower.strip_suffix(".exe").unwrap_or(&lower);
+            let stripped = if let Some(base) = stripped_exe.strip_suffix(".root") {
+                was_root_proc = true;
+                base
+            } else {
+                stripped_exe
+            };
+            *proc_kw = stripped.to_string();
+        }
+
+        let is_store_multi = was_root_proc
+            || matches!(
+                self.match_process.as_deref(),
+                Some("whatsapp" | "discord" | "telegram")
+            )
+            || matches!(self.icon_key.as_str(), "whatsapp" | "discord");
+
+        if is_store_multi {
+            if self
+                .match_title_contains
+                .as_ref()
+                .is_none_or(|t| t.trim().is_empty())
+            {
+                let kw = self
+                    .match_process
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.name.trim().to_ascii_lowercase());
+                if !kw.is_empty() {
+                    self.match_title_contains = Some(kw);
+                }
+            }
+            self.match_any = true;
+            if self.id.ends_with("-root") {
+                self.id = self.id.trim_end_matches("-root").to_string();
+            }
+        }
+    }
+
     /// Checks whether this protection rule applies to a detected desktop window.
     pub fn matches_app(&self, app: &DetectedApp) -> bool {
         if !self.enabled || self.category == RuleCategory::Ocr {
@@ -117,7 +154,6 @@ impl ProtectionRule {
 #[serde(rename_all = "camelCase")]
 pub struct EngineSnapshot {
     pub live: bool,
-    pub share_mode: ShareMode,
     pub panic_blackout: bool,
     pub freeze_enabled: bool,
     pub screen_frozen: bool,
@@ -128,7 +164,7 @@ pub struct EngineSnapshot {
     pub safe_screen_minimized: bool,
     pub safe_screen_renderer: String,
     pub fps: f32,
-    pub ocr_latency_ms: f32,
+    pub latency_ms: f32,
     pub rules: Vec<ProtectionRule>,
     pub detected_apps: Vec<DetectedApp>,
 }
@@ -140,97 +176,13 @@ pub struct PreviewFrame {
     pub width: u32,
     pub height: u32,
     pub masked_regions: usize,
-    pub ocr_hits: usize,
     pub latency_ms: f32,
 }
 
+/// No hardcoded app presets: OpenScreen automatically lists every open desktop app live,
+/// and saves user-toggled protection rules into `settings.json`.
 pub fn default_rules() -> Vec<ProtectionRule> {
-    vec![
-        ProtectionRule {
-            id: "whatsapp".into(),
-            name: "WhatsApp".into(),
-            short_name: "WhatsApp".into(),
-            source_label: "App & Web".into(),
-            match_process: Some("whatsapp".into()),
-            match_title_contains: Some("whatsapp".into()),
-            match_any: true,
-            category: RuleCategory::App,
-            icon_key: "whatsapp".into(),
-            enabled: true,
-            mode: RedactionMode::Blur,
-            pinned: true,
-        },
-        ProtectionRule {
-            id: "youtube".into(),
-            name: "YouTube".into(),
-            short_name: "YouTube".into(),
-            source_label: "Browser tab".into(),
-            match_process: None,
-            match_title_contains: Some("youtube".into()),
-            match_any: false,
-            category: RuleCategory::Tab,
-            icon_key: "youtube".into(),
-            enabled: true,
-            mode: RedactionMode::Cover,
-            pinned: true,
-        },
-        ProtectionRule {
-            id: "discord".into(),
-            name: "Discord".into(),
-            short_name: "Discord".into(),
-            source_label: "App & Web".into(),
-            match_process: Some("discord".into()),
-            match_title_contains: Some("discord".into()),
-            match_any: true,
-            category: RuleCategory::App,
-            icon_key: "discord".into(),
-            enabled: true,
-            mode: RedactionMode::Hide,
-            pinned: true,
-        },
-        ProtectionRule {
-            id: "toasts".into(),
-            name: "Notifications".into(),
-            short_name: "Toasts".into(),
-            source_label: "Windows Shell".into(),
-            match_process: Some("shellexperiencehost".into()),
-            match_title_contains: Some("notification".into()),
-            match_any: true,
-            category: RuleCategory::System,
-            icon_key: "bellOff".into(),
-            enabled: true,
-            mode: RedactionMode::Cover,
-            pinned: true,
-        },
-        ProtectionRule {
-            id: "apikeys".into(),
-            name: "API keys & tokens".into(),
-            short_name: "API keys".into(),
-            source_label: "Local OCR · Regex".into(),
-            match_process: None,
-            match_title_contains: None,
-            match_any: false,
-            category: RuleCategory::Ocr,
-            icon_key: "key".into(),
-            enabled: true,
-            mode: RedactionMode::Blur,
-            pinned: false,
-        },
-        ProtectionRule {
-            id: "balances".into(),
-            name: "Currency balances".into(),
-            short_name: "Balances".into(),
-            source_label: "Local OCR · Regex".into(),
-            match_process: None,
-            match_title_contains: None,
-            match_any: false,
-            category: RuleCategory::Ocr,
-            icon_key: "clockShield".into(),
-            enabled: false,
-            mode: RedactionMode::Blur,
-            pinned: false,
-        },
-    ]
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -257,10 +209,48 @@ mod tests {
 
     #[test]
     fn test_matches_app_process_and_title() {
-        let rules = default_rules();
-        let wa_rule = &rules[0];
-        let yt_rule = &rules[1];
-        let dc_rule = &rules[2];
+        let wa_rule = ProtectionRule {
+            id: "app-whatsapp".into(),
+            name: "WhatsApp".into(),
+            short_name: "WhatsApp".into(),
+            source_label: "App".into(),
+            match_process: Some("whatsapp".into()),
+            match_title_contains: Some("whatsapp".into()),
+            match_any: true,
+            category: RuleCategory::App,
+            icon_key: "whatsapp".into(),
+            enabled: true,
+            mode: RedactionMode::Blur,
+            pinned: false,
+        };
+        let yt_rule = ProtectionRule {
+            id: "tab-youtube".into(),
+            name: "YouTube".into(),
+            short_name: "YouTube".into(),
+            source_label: "Browser tab".into(),
+            match_process: None,
+            match_title_contains: Some("youtube".into()),
+            match_any: false,
+            category: RuleCategory::Tab,
+            icon_key: "youtube".into(),
+            enabled: true,
+            mode: RedactionMode::Cover,
+            pinned: false,
+        };
+        let dc_rule = ProtectionRule {
+            id: "app-discord".into(),
+            name: "Discord".into(),
+            short_name: "Discord".into(),
+            source_label: "App".into(),
+            match_process: Some("discord".into()),
+            match_title_contains: Some("discord".into()),
+            match_any: true,
+            category: RuleCategory::App,
+            icon_key: "discord".into(),
+            enabled: true,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
 
         let wa_app = sample_app("WhatsApp.exe", "WhatsApp", false);
         let wa_uwp = sample_app("ApplicationFrameHost.exe", "WhatsApp", false);
@@ -288,5 +278,38 @@ mod tests {
         assert_eq!(json, "\"hide\"");
         let parsed: RedactionMode = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, RedactionMode::Hide);
+    }
+
+    #[test]
+    fn test_normalize_whatsapp_root_matches_all_whatsapp_variants() {
+        let mut rule = ProtectionRule {
+            id: "app-whatsapp-root".into(),
+            name: "WhatsApp".into(),
+            short_name: "WhatsApp".into(),
+            source_label: "WhatsApp.Root.exe".into(),
+            match_process: Some("whatsapp.root".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: RuleCategory::App,
+            icon_key: "whatsapp".into(),
+            enabled: true,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+        rule.normalize();
+
+        assert_eq!(rule.match_process.as_deref(), Some("whatsapp"));
+        assert_eq!(rule.match_title_contains.as_deref(), Some("whatsapp"));
+        assert!(rule.match_any);
+
+        assert!(rule.matches_app(&sample_app("WhatsApp.Root.exe", "WhatsApp", false)));
+        assert!(rule.matches_app(&sample_app("WhatsApp.exe", "WhatsApp", false)));
+        assert!(rule.matches_app(&sample_app("ApplicationFrameHost.exe", "WhatsApp", false)));
+        assert!(rule.matches_app(&sample_app(
+            "chrome.exe",
+            "(3) WhatsApp - Google Chrome",
+            false
+        )));
+        assert!(!rule.matches_app(&sample_app("Discord.exe", "Discord", false)));
     }
 }
