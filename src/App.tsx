@@ -41,11 +41,11 @@ const MODES: { value: RedactionMode; label: string }[] = [
   { value: "hide", label: "Hide" },
 ];
 
-const COVER_STYLE_ORDER: CoverStyle[] = ["frosted", "solid", "paused"];
+const COVER_STYLE_ORDER: CoverStyle[] = ["solid", "paused", "frosted"];
 const COVER_STYLE_LABEL: Record<CoverStyle, string> = {
-  frosted: "Frosted",
-  solid: "Solid",
+  solid: "Black",
   paused: "Paused",
+  frosted: "Frosted",
 };
 
 function shortcutKeysList(shortcut: string): string[] {

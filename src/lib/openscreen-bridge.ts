@@ -72,7 +72,7 @@ const mockState: EngineSnapshot = {
   captureBypassEnabled: true,
   alwaysOnTop: true,
   strategy: "blacklist",
-  coverStyle: "frosted",
+  coverStyle: "solid",
   hideNotifications: true,
   safeScreenOpen: true,
   safeScreenMinimized: false,

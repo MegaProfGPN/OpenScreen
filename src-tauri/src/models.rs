@@ -18,14 +18,14 @@ pub enum ProtectionStrategy {
     Allowlist,
 }
 
-/// Visual style rendered over windows in `Cover` mode.
+/// Visual style rendered over windows in `Cover` mode (`Solid` pure black by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CoverStyle {
-    Solid,
     #[default]
-    Frosted,
+    Solid,
     Paused,
+    Frosted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

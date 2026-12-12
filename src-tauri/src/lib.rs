@@ -133,7 +133,7 @@ impl Default for AppState {
             capture_bypass_enabled: Mutex::new(true),
             always_on_top: Mutex::new(true),
             strategy: Mutex::new(ProtectionStrategy::Blacklist),
-            cover_style: Mutex::new(CoverStyle::Frosted),
+            cover_style: Mutex::new(CoverStyle::Solid),
             hide_notifications: Mutex::new(true),
             rules: Mutex::new(initial_rules),
             safe_screen: SafeScreenHandle::new(),

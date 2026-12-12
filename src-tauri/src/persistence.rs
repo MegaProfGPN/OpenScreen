@@ -39,7 +39,7 @@ impl Default for PersistedSettings {
             freeze_enabled: false,
             freeze_shortcut: default_freeze_shortcut(),
             strategy: ProtectionStrategy::Blacklist,
-            cover_style: CoverStyle::Frosted,
+            cover_style: CoverStyle::Solid,
             hide_notifications: true,
             rules: default_rules(),
         }
