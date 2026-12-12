@@ -120,54 +120,63 @@ export function App() {
     };
   }, []);
 
-  // Poll open desktop applications every 2s so newly opened/closed apps appear automatically
+  // Poll open desktop applications & live FPS every 1s
   useEffect(() => {
     const id = window.setInterval(() => {
       openscreenBridge
         .getSnapshot()
         .then((next) => setSnapshot(next))
         .catch(() => {});
-    }, 2000);
+    }, 1000);
     return () => window.clearInterval(id);
   }, []);
 
-  // Poll live studio monitor frames while the window is visible (pauses when hidden to tray)
+  // Self-paced ~30 FPS live studio monitor loop while visible (zero IPC pileup, pauses when hidden)
   useEffect(() => {
     if (!isTauriRuntime()) {
       return;
     }
 
     let cancelled = false;
-    let inFlight = false;
+    let timerId: number | undefined;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => void tick(), delayMs);
+    };
 
     const tick = async () => {
-      if (cancelled || inFlight || document.visibilityState !== "visible") return;
-      inFlight = true;
+      if (cancelled) return;
+      if (document.visibilityState !== "visible") {
+        scheduleNext(300);
+        return;
+      }
+      const started = performance.now();
       try {
-        const frame = await openscreenBridge.captureSafeFrame(audienceView, 1280);
+        const frame = await openscreenBridge.captureSafeFrame(audienceView, 560);
         if (!cancelled && frame) {
           setLiveFrame(frame);
         }
       } catch {
         // Ignore transient capture errors
-      } finally {
-        inFlight = false;
       }
+      const targetMs = snapshot?.screenFrozen && audienceView ? 950 : 33;
+      const elapsed = performance.now() - started;
+      scheduleNext(Math.max(4, targetMs - elapsed));
     };
 
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
+        if (timerId !== undefined) window.clearTimeout(timerId);
         void tick();
       }
     };
 
     void tick();
-    const intervalMs = snapshot?.screenFrozen && audienceView ? 950 : 180;
-    const id = window.setInterval(() => void tick(), intervalMs);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      if (timerId !== undefined) window.clearTimeout(timerId);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [audienceView, snapshot?.screenFrozen]);
@@ -405,7 +414,7 @@ export function App() {
         : !snapshot.live
           ? "Pass-through · Sharing plain Screen 1"
           : snapshot.safeScreenOpen
-            ? "Taskbar icons of protected apps are removed automatically"
+            ? "Taskbar icons hidden for Hide mode · Kept visible for Blur & Cover"
             : "Safe Screen closed · Reopen mirror to stream";
 
   const autoHideEngaged =

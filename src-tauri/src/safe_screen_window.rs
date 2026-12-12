@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
 pub struct NativeFrameBuffer {
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<Vec<u8>>,
     pub width: i32,
     pub height: i32,
 }
@@ -84,6 +84,10 @@ impl SafeScreenHandle {
     }
 
     pub fn push_frame(&self, bgra: Vec<u8>, width: u32, height: u32) {
+        self.push_frame_shared(Arc::new(bgra), width, height);
+    }
+
+    pub fn push_frame_shared(&self, bgra: Arc<Vec<u8>>, width: u32, height: u32) {
         if !self.is_open() {
             return;
         }
@@ -513,11 +517,11 @@ mod win32_impl {
                 let started = std::time::Instant::now();
                 if let Some((bgra, w, h)) = crate::render_native_safe_screen_frame(&prod_app) {
                     if prod_handle.generation.load(Ordering::SeqCst) == gen {
-                        prod_handle.push_frame(bgra, w, h);
+                        prod_handle.push_frame_shared(bgra, w, h);
                     }
                 }
                 let elapsed = started.elapsed();
-                let target = Duration::from_millis(62); // ~16 FPS smooth mirror
+                let target = Duration::from_millis(16); // Up to 60 FPS butter-smooth mirror
                 if elapsed < target {
                     std::thread::sleep(target - elapsed);
                 }

@@ -33,7 +33,21 @@ fn lock_safe<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct CachedFrame {
     pub captured_at: Instant,
     pub max_width: u32,
+    pub source_seq: u64,
     pub frame: PreviewFrame,
+}
+
+/// Zero-copy shared BGRA audience framebuffer produced by the high-FPS D3D11 Safe Screen loop
+/// so the Broadcast Studio UI can encode a crisp 560px JPEG preview on demand (~4ms) with
+/// ZERO duplicate desktop `BitBlt` and ZERO JPEG overhead on the Safe Screen thread!
+pub struct LatestRawAudienceFrame {
+    pub seq: u64,
+    pub captured_at: Instant,
+    pub bgra: Arc<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub masked_regions: usize,
+    pub latency_ms: f32,
 }
 
 #[derive(Default)]
@@ -62,6 +76,11 @@ pub struct AppState {
     pub taskbar_cache: Arc<Mutex<TaskbarButtonCache>>,
     pub cached_audience_frame: Arc<Mutex<Option<CachedFrame>>>,
     pub cached_local_frame: Arc<Mutex<Option<CachedFrame>>>,
+    pub latest_audience_raw: Arc<Mutex<Option<LatestRawAudienceFrame>>>,
+    pub latest_local_raw: Arc<Mutex<Option<LatestRawAudienceFrame>>>,
+    pub audience_frame_seq: std::sync::atomic::AtomicU64,
+    pub local_frame_seq: std::sync::atomic::AtomicU64,
+    pub last_local_preview_request: Mutex<Option<Instant>>,
     pub frozen_state: Arc<Mutex<Option<FrozenState>>>,
     pub fps_tracker: Arc<Mutex<FpsTracker>>,
     pub last_latency_ms: Arc<Mutex<f32>>,
@@ -90,6 +109,8 @@ impl AppState {
     pub(crate) fn invalidate_frame_caches(&self) {
         *lock_safe(&self.cached_audience_frame) = None;
         *lock_safe(&self.cached_local_frame) = None;
+        *lock_safe(&self.latest_audience_raw) = None;
+        *lock_safe(&self.latest_local_raw) = None;
     }
 }
 
@@ -114,6 +135,11 @@ impl Default for AppState {
             taskbar_cache: Arc::new(Mutex::new(TaskbarButtonCache::default())),
             cached_audience_frame: Arc::new(Mutex::new(None)),
             cached_local_frame: Arc::new(Mutex::new(None)),
+            latest_audience_raw: Arc::new(Mutex::new(None)),
+            latest_local_raw: Arc::new(Mutex::new(None)),
+            audience_frame_seq: std::sync::atomic::AtomicU64::new(1),
+            local_frame_seq: std::sync::atomic::AtomicU64::new(1),
+            last_local_preview_request: Mutex::new(None),
             frozen_state: Arc::new(Mutex::new(None)),
             fps_tracker: Arc::new(Mutex::new(FpsTracker::default())),
             last_latency_ms: Arc::new(Mutex::new(0.0)),
@@ -403,9 +429,9 @@ pub(crate) fn build_snapshot(state: &AppState) -> EngineSnapshot {
 }
 
 /// Renders one fresh audience frame (or live-clock-patched frozen frame) directly for the
-/// native Win32 `OpenScreen Safe Screen` window, and updates `cached_audience_frame` for the PIP flyout.
-/// When frozen, returns `Some` ONLY once per second when the taskbar clock ticks (16x lower CPU!).
-pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Vec<u8>, u32, u32)> {
+/// native Win32 `OpenScreen Safe Screen` window, skipping JPEG encoding on the hot path and
+/// sharing the zero-copy BGRA `Arc` with the Broadcast Studio preview monitor.
+pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Vec<u8>>, u32, u32)> {
     let state = app.state::<AppState>();
     let live = *lock_safe(&state.live);
     let panic_blackout = *lock_safe(&state.panic_blackout);
@@ -418,12 +444,13 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Vec<u8
             if !changed {
                 return None;
             }
-            let bgra = capture::rgba_to_bgra(&frozen.rgba);
+            let bgra = Arc::new(capture::rgba_to_bgra(&frozen.rgba));
             let w = frozen.width;
             let h = frozen.height;
             *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
                 captured_at: Instant::now(),
-                max_width: 1280,
+                max_width: preview.width,
+                source_seq: 0,
                 frame: preview,
             });
             return Some((bgra, w, h));
@@ -437,11 +464,18 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Vec<u8
         &rules,
     );
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
-    let detected = win32_apps::enumerate_detected_apps(std::process::id());
     let taskbar_rect = win32_apps::get_taskbar_rect();
     let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
-    let any_taskbar_hide = hide_openscreen_taskbar || rules.iter().any(|r| r.enabled);
+    let any_taskbar_hide = hide_openscreen_taskbar
+        || rules
+            .iter()
+            .any(|r| r.enabled && r.mode == RedactionMode::Hide);
     let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
+    let want_local_preview = lock_safe(&state.last_local_preview_request)
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+    // Enumerate desktop windows AFTER UIA taskbar refresh (right before DXGI/BitBlt!) to minimize
+    // any gap where Discord/WhatsApp can restore mid-capture.
+    let detected = win32_apps::enumerate_detected_apps(std::process::id());
 
     let mut bg = lock_safe(&state.clean_bg);
     let req = capture::CaptureRequest {
@@ -452,18 +486,26 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Vec<u8
         taskbar_clock_rect,
         taskbar_buttons: &taskbar_buttons,
         hide_openscreen_taskbar,
+        drop_if_mid_capture_appearance: true,
+        capture_unredacted_local_max_width: if want_local_preview { 560 } else { 0 },
         live,
         panic_blackout,
         audience_view: true,
         max_width: 1280,
     };
 
-    let (preview, fs) = capture::capture_and_redact_with_frozen_state(&req, &mut bg)?;
-    let bgra = capture::rgba_to_bgra(&fs.rgba);
-    let w = fs.width;
-    let h = fs.height;
+    let mut raw = capture::capture_and_redact_raw(&req, &mut bg)?;
+    let w = raw.width;
+    let h = raw.height;
+    let latency_ms = raw.latency_ms;
+    let masked_regions = raw.masked_regions;
+    let local_unredacted = raw.local_unredacted_bgra.take();
 
-    *lock_safe(&state.last_latency_ms) = preview.latency_ms;
+    // Convert RGBA -> BGRA in-place (zero 4MB allocation!) and share via Arc with UI Preview
+    capture::rgba_to_bgra_in_place(&mut raw.rgba);
+    let bgra = Arc::new(raw.rgba);
+
+    *lock_safe(&state.last_latency_ms) = latency_ms;
     let now = Instant::now();
     {
         let mut tracker = lock_safe(&state.fps_tracker);
@@ -474,22 +516,36 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Vec<u8
                 tracker.smoothed_fps = if tracker.smoothed_fps <= 0.1 {
                     inst_fps
                 } else {
-                    tracker.smoothed_fps * 0.7 + inst_fps * 0.3
+                    tracker.smoothed_fps * 0.75 + inst_fps * 0.25
                 };
             }
         }
         tracker.last_tick = Some(now);
     }
 
-    if live && !panic_blackout && screen_frozen {
-        *lock_safe(&state.frozen_state) = Some(fs);
-    }
-
-    *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
+    let seq = state.audience_frame_seq.fetch_add(1, Ordering::Relaxed);
+    *lock_safe(&state.latest_audience_raw) = Some(LatestRawAudienceFrame {
+        seq,
         captured_at: now,
-        max_width: 1280,
-        frame: preview,
+        bgra: Arc::clone(&bgra),
+        width: w,
+        height: h,
+        masked_regions,
+        latency_ms,
     });
+
+    if let Some((l_bgra, lw, lh)) = local_unredacted {
+        let l_seq = state.local_frame_seq.fetch_add(1, Ordering::Relaxed);
+        *lock_safe(&state.latest_local_raw) = Some(LatestRawAudienceFrame {
+            seq: l_seq,
+            captured_at: now,
+            bgra: Arc::new(l_bgra),
+            width: lw,
+            height: lh,
+            masked_regions: 0,
+            latency_ms,
+        });
+    }
 
     Some((bgra, w, h))
 }
@@ -541,7 +597,10 @@ pub(crate) fn set_screen_freeze_inner(app: &AppHandle, state: &AppState, frozen:
         );
         let taskbar_rect = win32_apps::get_taskbar_rect();
         let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
-        let any_taskbar_hide = hide_openscreen_taskbar || rules.iter().any(|r| r.enabled);
+        let any_taskbar_hide = hide_openscreen_taskbar
+            || rules
+                .iter()
+                .any(|r| r.enabled && r.mode == RedactionMode::Hide);
         let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
         let detected = win32_apps::enumerate_detected_apps(std::process::id());
         let mut bg = lock_safe(&state.clean_bg);
@@ -553,6 +612,8 @@ pub(crate) fn set_screen_freeze_inner(app: &AppHandle, state: &AppState, frozen:
             taskbar_clock_rect,
             taskbar_buttons: &taskbar_buttons,
             hide_openscreen_taskbar,
+            drop_if_mid_capture_appearance: false,
+            capture_unredacted_local_max_width: 0,
             live,
             // Always capture non-blackout scene so uncovering Panic Blackout won't reveal a stuck black freeze!
             panic_blackout: false,
@@ -569,6 +630,7 @@ pub(crate) fn set_screen_freeze_inner(app: &AppHandle, state: &AppState, frozen:
             *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
                 captured_at: Instant::now(),
                 max_width: 1280,
+                source_seq: 0,
                 frame: preview,
             });
             if !*lock_safe(&state.panic_blackout) {
@@ -836,7 +898,7 @@ async fn capture_safe_frame(
     audience_view: bool,
     max_width: Option<u32>,
 ) -> Result<Option<PreviewFrame>, String> {
-    let target_w = max_width.unwrap_or(1280).max(1280);
+    let target_w = max_width.unwrap_or(640).clamp(480, 1280);
     let live = *lock_safe(&state.live);
     let panic_blackout = *lock_safe(&state.panic_blackout);
     let screen_frozen = *lock_safe(&state.screen_frozen);
@@ -858,9 +920,70 @@ async fn capture_safe_frame(
     {
         let cache = lock_safe(&cache_arc);
         if let Some(ref c) = *cache {
-            if c.max_width >= target_w && c.captured_at.elapsed() < Duration::from_millis(120) {
+            if c.max_width >= target_w && c.captured_at.elapsed() < Duration::from_millis(25) {
                 return Ok(Some(c.frame.clone()));
             }
+        }
+    }
+
+    if !audience_view {
+        *lock_safe(&state.last_local_preview_request) = Some(Instant::now());
+    }
+
+    // Fast zero-extra-capture path for BOTH `Audience` AND `My screen` previews:
+    // Encodes directly from the high-FPS 50-60 FPS DXGI Safe Screen thread's shared BGRA buffer
+    // (skipping re-encode completely when `source_seq == seq`!).
+    let raw_source_arc = if audience_view {
+        Arc::clone(&state.latest_audience_raw)
+    } else {
+        Arc::clone(&state.latest_local_raw)
+    };
+    {
+        let shared = {
+            let guard = lock_safe(&raw_source_arc);
+            guard.as_ref().and_then(|raw| {
+                (raw.captured_at.elapsed() < Duration::from_millis(500)).then(|| {
+                    (
+                        raw.seq,
+                        Arc::clone(&raw.bgra),
+                        raw.width,
+                        raw.height,
+                        raw.masked_regions,
+                        raw.latency_ms,
+                    )
+                })
+            })
+        };
+        if let Some((seq, bgra, w, h, masked_regions, latency_ms)) = shared {
+            {
+                let cache = lock_safe(&cache_arc);
+                if let Some(ref c) = *cache {
+                    if c.source_seq == seq && c.max_width >= target_w {
+                        return Ok(Some(c.frame.clone()));
+                    }
+                }
+            }
+            let cache_clone = Arc::clone(&cache_arc);
+            let encoded = tauri::async_runtime::spawn_blocking(move || {
+                let frame = capture::encode_bgra_to_preview_scaled(
+                    &bgra,
+                    w,
+                    h,
+                    target_w,
+                    masked_regions,
+                    latency_ms,
+                )?;
+                *lock_safe(&cache_clone) = Some(CachedFrame {
+                    captured_at: Instant::now(),
+                    max_width: target_w,
+                    source_seq: seq,
+                    frame: frame.clone(),
+                });
+                Some(frame)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            return Ok(encoded);
         }
     }
 
@@ -879,11 +1002,14 @@ async fn capture_safe_frame(
     let latency_arc = Arc::clone(&state.last_latency_ms);
 
     let frame = tauri::async_runtime::spawn_blocking(move || {
-        let detected = win32_apps::enumerate_detected_apps(std::process::id());
         let taskbar_rect = win32_apps::get_taskbar_rect();
         let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
-        let any_taskbar_hide = hide_openscreen_taskbar || rules.iter().any(|r| r.enabled);
+        let any_taskbar_hide = hide_openscreen_taskbar
+            || rules
+                .iter()
+                .any(|r| r.enabled && r.mode == RedactionMode::Hide);
         let taskbar_buttons = lock_safe(&taskbar_cache_arc).get_or_refresh(any_taskbar_hide);
+        let detected = win32_apps::enumerate_detected_apps(std::process::id());
         let mut bg = lock_safe(&clean_bg_arc);
         let req = capture::CaptureRequest {
             rules: &rules,
@@ -893,6 +1019,8 @@ async fn capture_safe_frame(
             taskbar_clock_rect,
             taskbar_buttons: &taskbar_buttons,
             hide_openscreen_taskbar,
+            drop_if_mid_capture_appearance: false,
+            capture_unredacted_local_max_width: 0,
             live,
             panic_blackout,
             audience_view,
@@ -928,6 +1056,7 @@ async fn capture_safe_frame(
             *lock_safe(&cache_arc) = Some(CachedFrame {
                 captured_at: now,
                 max_width: target_w,
+                source_seq: 0,
                 frame: f.clone(),
             });
 

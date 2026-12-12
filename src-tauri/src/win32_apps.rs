@@ -1,4 +1,4 @@
-use crate::models::{DetectedApp, ProtectionRule, WindowRect};
+use crate::models::{DetectedApp, ProtectionRule, RedactionMode, WindowRect};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -369,9 +369,170 @@ pub fn get_taskbar_clock_rect() -> Option<WindowRect> {
     None
 }
 
-/// Loads the user's actual Windows desktop wallpaper image scaled to `(target_w, target_h)` RGBA
-/// so `Hide` mode immediately reveals the real desktop background even when a hidden app was
-/// already open before OpenScreen launched.
+/// Finds the desktop host window (`Progman` or `WorkerW`) that owns `SHELLDLL_DefView`
+/// (the real Windows desktop surface containing both wallpaper and all desktop icons).
+#[cfg(windows)]
+fn find_desktop_icon_host() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowExW, FindWindowW};
+
+    unsafe {
+        if let Ok(progman) = FindWindowW(w!("Progman"), None) {
+            if !progman.is_invalid()
+                && FindWindowExW(progman, None, w!("SHELLDLL_DefView"), None)
+                    .is_ok_and(|h| !h.is_invalid())
+            {
+                return Some(progman);
+            }
+        }
+
+        struct Search {
+            found: HWND,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let state = &mut *(lparam.0 as *mut Search);
+            if FindWindowExW(hwnd, None, w!("SHELLDLL_DefView"), None)
+                .is_ok_and(|h| !h.is_invalid())
+            {
+                state.found = hwnd;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+
+        let mut search = Search {
+            found: HWND::default(),
+        };
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut search as *mut Search) as isize),
+        );
+        (!search.found.is_invalid()).then_some(search.found)
+    }
+}
+
+/// Captures the real Windows desktop layer (`Progman` / `WorkerW` + `SHELLDLL_DefView`) via
+/// `PrintWindow(..., PW_RENDERFULLCONTENT)` so `Hide` mode immediately reveals BOTH the user's
+/// wallpaper AND all real desktop icons even when a fullscreen app was already covering the screen!
+#[cfg(windows)]
+fn capture_real_desktop_with_icons_rgba(target_w: u32, target_h: u32) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+        GetDeviceCaps, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DESKTOPHORZRES, DESKTOPVERTRES, DIB_RGB_COLORS,
+        HALFTONE, SRCCOPY,
+    };
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let host = find_desktop_icon_host()?;
+
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(host, &mut wr).is_err() {
+            return None;
+        }
+        let raw_w = wr.right - wr.left;
+        let raw_h = wr.bottom - wr.top;
+        if raw_w <= 0 || raw_h <= 0 {
+            return None;
+        }
+
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+
+        let phys_w = GetDeviceCaps(screen_dc, DESKTOPHORZRES).max(0);
+        let phys_h = GetDeviceCaps(screen_dc, DESKTOPVERTRES).max(0);
+        let src_x = (-wr.left).clamp(0, raw_w - 1);
+        let src_y = (-wr.top).clamp(0, raw_h - 1);
+        let crop_w = if phys_w > 0 {
+            phys_w.min(raw_w - src_x)
+        } else {
+            raw_w - src_x
+        }
+        .max(1);
+        let crop_h = if phys_h > 0 {
+            phys_h.min(raw_h - src_y)
+        } else {
+            raw_h - src_y
+        }
+        .max(1);
+
+        let src_dc = CreateCompatibleDC(screen_dc);
+        let src_bmp = CreateCompatibleBitmap(screen_dc, raw_w, raw_h);
+        let old_src = SelectObject(src_dc, src_bmp);
+
+        let ok = PrintWindow(host, src_dc, PRINT_WINDOW_FLAGS(2)).as_bool()
+            || PrintWindow(host, src_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+
+        let mut result = None;
+        if ok {
+            let tw = target_w as i32;
+            let th = target_h as i32;
+            let scaled_dc = CreateCompatibleDC(screen_dc);
+            let scaled_bmp = CreateCompatibleBitmap(screen_dc, tw, th);
+            let old_scaled = SelectObject(scaled_dc, scaled_bmp);
+
+            let _ = SetStretchBltMode(scaled_dc, HALFTONE);
+            let _ = SetBrushOrgEx(scaled_dc, 0, 0, None);
+            let blt = StretchBlt(
+                scaled_dc, 0, 0, tw, th, src_dc, src_x, src_y, crop_w, crop_h, SRCCOPY,
+            )
+            .as_bool();
+
+            if blt {
+                let mut bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: tw,
+                        biHeight: -th,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut buf = vec![0u8; (tw * th * 4) as usize];
+                let lines = GetDIBits(
+                    scaled_dc,
+                    scaled_bmp,
+                    0,
+                    target_h,
+                    Some(buf.as_mut_ptr().cast()),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                let has_content = lines > 0 && buf.iter().step_by(64).any(|&b| b > 4);
+                if has_content {
+                    for px in buf.as_chunks_mut::<4>().0 {
+                        px.swap(0, 2);
+                        px[3] = 255;
+                    }
+                    result = Some(buf);
+                }
+            }
+
+            SelectObject(scaled_dc, old_scaled);
+            let _ = DeleteObject(scaled_bmp);
+            let _ = DeleteDC(scaled_dc);
+        }
+
+        SelectObject(src_dc, old_src);
+        let _ = DeleteObject(src_bmp);
+        let _ = DeleteDC(src_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        result
+    }
+}
+
+/// Loads the user's real Windows desktop (wallpaper + all desktop icons via `PrintWindow` on
+/// `Progman`/`WorkerW`, falling back to `SPI_GETDESKWALLPAPER`) scaled to `(target_w, target_h)`
+/// RGBA so `Hide` mode hides ONLY opened user applications and NEVER empties desktop icons!
 #[cfg(windows)]
 pub fn load_desktop_wallpaper_rgba(target_w: u32, target_h: u32) -> Option<Vec<u8>> {
     use std::ffi::OsString;
@@ -382,6 +543,10 @@ pub fn load_desktop_wallpaper_rgba(target_w: u32, target_h: u32) -> Option<Vec<u
 
     if target_w == 0 || target_h == 0 {
         return None;
+    }
+
+    if let Some(desktop_with_icons) = capture_real_desktop_with_icons_rgba(target_w, target_h) {
+        return Some(desktop_with_icons);
     }
 
     let mut buf = vec![0u16; 520];
@@ -417,6 +582,39 @@ pub fn load_desktop_wallpaper_rgba(_target_w: u32, _target_h: u32) -> Option<Vec
 
 /// Enumerates visible top-level windows currently running on this Windows device,
 /// excluding cloaked UWP shell hosts and OpenScreen's own process (`exclude_pid`).
+/// Returns `true` when a visible, opaque top-level window with an empty title (e.g. Electron
+/// apps like Discord/WhatsApp during the first ~100-400ms of startup before the window title
+/// loads) should still be tracked for privacy redaction rather than skipped.
+pub fn should_include_untitled_startup_window(
+    process_name: &str,
+    is_minimized: bool,
+    is_toolwindow: bool,
+    rect: WindowRect,
+) -> bool {
+    if is_minimized || is_toolwindow || rect.width < 200 || rect.height < 150 {
+        return false;
+    }
+    let lower = process_name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "unknown.exe" {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "explorer.exe"
+            | "dwm.exe"
+            | "shellexperiencehost.exe"
+            | "searchhost.exe"
+            | "startmenuexperiencehost.exe"
+            | "textinputhost.exe"
+            | "applicationframehost.exe"
+            | "ctfmon.exe"
+            | "nvcontainer.exe"
+            | "systemsettings.exe"
+            | "lockapp.exe"
+            | "widgets.exe"
+    )
+}
+
 #[cfg(windows)]
 pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
     use std::ffi::OsString;
@@ -478,25 +676,25 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             return BOOL(1);
         }
 
-        let title_len = GetWindowTextLengthW(hwnd);
-        if title_len <= 0 {
-            return BOOL(1);
-        }
-
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 || pid == collector.exclude_pid {
             return BOOL(1);
         }
 
-        let mut title_buf = vec![0u16; (title_len + 1) as usize];
-        let written = GetWindowTextW(hwnd, &mut title_buf);
-        let window_title = OsString::from_wide(&title_buf[..written as usize])
-            .to_string_lossy()
-            .trim()
-            .to_string();
+        let title_len = GetWindowTextLengthW(hwnd);
+        let mut window_title = if title_len > 0 {
+            let mut title_buf = vec![0u16; (title_len + 1) as usize];
+            let written = GetWindowTextW(hwnd, &mut title_buf);
+            OsString::from_wide(&title_buf[..written as usize])
+                .to_string_lossy()
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
 
-        if window_title.is_empty() || window_title == "Program Manager" {
+        if window_title == "Program Manager" {
             return BOOL(1);
         }
 
@@ -523,11 +721,16 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
         }
 
-        // Skip generic toolwindows (tray popups, overlays, helper bars) unless they are Windows Shell toasts
-        if (ex_style & WS_EX_TOOLWINDOW.0) != 0
-            && !process_name
-                .to_ascii_lowercase()
-                .contains("shellexperiencehost")
+        let is_toolwindow = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+        let proc_lower = process_name.to_ascii_lowercase();
+        let title_lower = window_title.to_ascii_lowercase();
+
+        // Skip generic toolwindows (tray popups, overlays, helper bars) unless they are Windows
+        // Shell toasts or startup splash/updater windows for chat apps (e.g. Discord Updater).
+        if is_toolwindow
+            && !proc_lower.contains("shellexperiencehost")
+            && !title_lower.contains("discord")
+            && !title_lower.contains("whatsapp")
         {
             return BOOL(1);
         }
@@ -558,7 +761,21 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             return BOOL(1);
         }
 
+        if window_title.is_empty()
+            && !should_include_untitled_startup_window(
+                &process_name,
+                is_minimized,
+                is_toolwindow,
+                win_rect,
+            )
+        {
+            return BOOL(1);
+        }
+
         let (display_name, icon_key) = classify_process(&process_name, &window_title);
+        if window_title.is_empty() {
+            window_title = display_name.clone();
+        }
 
         collector.apps.push(DetectedApp {
             hwnd: hwnd.0 as isize,
@@ -605,11 +822,12 @@ pub struct TaskbarAppButton {
     pub is_app: bool,
 }
 
-/// Returns `true` when `button` on the Windows taskbar belongs to an app actively protected
-/// under ANY mode (`Blur`, `Cover`, or `Hide`). Structural buttons (`Start`, `Search`, `Task View`)
+/// Returns `true` ONLY when `button` on the Windows taskbar belongs to an app actively protected
+/// under **`Hide`** mode. Apps in `Blur` or `Cover` mode keep their taskbar icon visible so only
+/// `Hide` removes the app icon from the taskbar. Structural buttons (`Start`, `Search`, `Task View`)
 /// and disabled rules never match.
 pub fn taskbar_button_matches_rule(button: &TaskbarAppButton, rule: &ProtectionRule) -> bool {
-    if !button.is_app || !rule.enabled {
+    if !button.is_app || !rule.enabled || rule.mode != RedactionMode::Hide {
         return false;
     }
 
@@ -943,10 +1161,75 @@ mod tests {
         assert!(!taskbar_button_matches_rule(&explorer_btn, &discord_hide));
         assert!(!taskbar_button_matches_rule(&start_btn, &discord_hide));
 
-        // Active Blur/Cover rules ALSO hide their app's taskbar icon on the audience screen
-        assert!(taskbar_button_matches_rule(&chrome_btn, &chrome_blur));
-        let mut disabled_chrome = chrome_blur;
-        disabled_chrome.enabled = false;
-        assert!(!taskbar_button_matches_rule(&chrome_btn, &disabled_chrome));
+        // Blur and Cover rules MUST keep the app's taskbar icon visible — ONLY Hide removes it!
+        assert!(!taskbar_button_matches_rule(&chrome_btn, &chrome_blur));
+        let mut chrome_cover = chrome_blur.clone();
+        chrome_cover.mode = RedactionMode::Cover;
+        assert!(!taskbar_button_matches_rule(&chrome_btn, &chrome_cover));
+        let mut chrome_hide = chrome_blur;
+        chrome_hide.mode = RedactionMode::Hide;
+        assert!(taskbar_button_matches_rule(&chrome_btn, &chrome_hide));
+    }
+
+    #[test]
+    fn test_should_include_untitled_startup_window_catches_discord_skips_shell() {
+        let big = WindowRect {
+            x: 100,
+            y: 80,
+            width: 1280,
+            height: 720,
+        };
+        let tiny = WindowRect {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 80,
+        };
+
+        // Electron cold-start Discord / WhatsApp window before title loads -> MUST catch!
+        assert!(should_include_untitled_startup_window(
+            "Discord.exe",
+            false,
+            false,
+            big
+        ));
+        assert!(should_include_untitled_startup_window(
+            "WhatsApp.Root.exe",
+            false,
+            false,
+            big
+        ));
+
+        // Shell/system hosts, minimized, toolwindows, or tiny helper windows -> MUST skip!
+        assert!(!should_include_untitled_startup_window(
+            "explorer.exe",
+            false,
+            false,
+            big
+        ));
+        assert!(!should_include_untitled_startup_window(
+            "ShellExperienceHost.exe",
+            false,
+            false,
+            big
+        ));
+        assert!(!should_include_untitled_startup_window(
+            "Discord.exe",
+            true,
+            false,
+            big
+        ));
+        assert!(!should_include_untitled_startup_window(
+            "Discord.exe",
+            false,
+            true,
+            big
+        ));
+        assert!(!should_include_untitled_startup_window(
+            "Discord.exe",
+            false,
+            false,
+            tiny
+        ));
     }
 }
