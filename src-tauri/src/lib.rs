@@ -83,6 +83,7 @@ pub struct AppState {
     pub latest_local_raw: Arc<Mutex<Option<LatestRawAudienceFrame>>>,
     pub audience_frame_seq: std::sync::atomic::AtomicU64,
     pub local_frame_seq: std::sync::atomic::AtomicU64,
+    pub scene_gen: std::sync::atomic::AtomicU64,
     pub last_local_preview_request: Mutex<Option<Instant>>,
     pub frozen_state: Arc<Mutex<Option<FrozenState>>>,
     pub fps_tracker: Arc<Mutex<FpsTracker>>,
@@ -110,6 +111,7 @@ pub(crate) fn resume_from_tray(state: &AppState) {
 
 impl AppState {
     pub(crate) fn invalidate_frame_caches(&self) {
+        self.scene_gen.fetch_add(1, Ordering::AcqRel);
         *lock_safe(&self.cached_audience_frame) = None;
         *lock_safe(&self.cached_local_frame) = None;
         *lock_safe(&self.latest_audience_raw) = None;
@@ -137,7 +139,7 @@ impl Default for AppState {
             hide_notifications: Mutex::new(true),
             rules: Mutex::new(initial_rules),
             safe_screen: SafeScreenHandle::new(),
-            clean_bg: Arc::new(Mutex::new(CleanBackground::default())),
+            clean_bg: Arc::new(Mutex::new(CleanBackground::new_bgra())),
             taskbar_cache: Arc::new(Mutex::new(TaskbarButtonCache::default())),
             cached_audience_frame: Arc::new(Mutex::new(None)),
             cached_local_frame: Arc::new(Mutex::new(None)),
@@ -145,6 +147,7 @@ impl Default for AppState {
             latest_local_raw: Arc::new(Mutex::new(None)),
             audience_frame_seq: std::sync::atomic::AtomicU64::new(1),
             local_frame_seq: std::sync::atomic::AtomicU64::new(1),
+            scene_gen: std::sync::atomic::AtomicU64::new(1),
             last_local_preview_request: Mutex::new(None),
             frozen_state: Arc::new(Mutex::new(None)),
             fps_tracker: Arc::new(Mutex::new(FpsTracker::default())),
@@ -486,7 +489,7 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
             if !changed {
                 return None;
             }
-            let bgra = Arc::new(capture::rgba_to_bgra(&frozen.rgba));
+            let bgra = Arc::new(frozen.bgra.clone());
             let w = frozen.width;
             let h = frozen.height;
             *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
@@ -499,6 +502,21 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         }
     }
 
+    let started = Instant::now();
+    let scene_gen = state.scene_gen.load(Ordering::Acquire);
+    // Event-driven DXGI capture + GPU VideoProcessor downscale FIRST:
+    // If desktop pixels, cursor, and scene state did not change, skips all window enumeration,
+    // redaction, and D3D11 presentation for near-0% idle CPU & zero 144Hz desktop jitter!
+    let raw_desktop = capture::capture_primary_desktop_bgra(1280, None, scene_gen, true)?;
+
+    let detected = if let Some((_, ref post)) = raw_desktop.paired_apps {
+        post.clone()
+    } else {
+        win32_apps::enumerate_detected_apps(std::process::id())
+    };
+    // Auto-enable any newly opened multitasking app BEFORE redacting (Frame-0 zero-leak safety!)
+    let rules = auto_protect_detected_apps(app, &state, &detected);
+
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
     let taskbar_rect = win32_apps::get_taskbar_rect();
     let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
@@ -507,10 +525,6 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
     let hide_notifications = *lock_safe(&state.hide_notifications);
     let want_local_preview = lock_safe(&state.last_local_preview_request)
         .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
-    // Enumerate desktop windows and immediately auto-enable any newly opened multitasking app
-    // BEFORE redacting so its protection & toggle activate on Frame 0!
-    let detected = win32_apps::enumerate_detected_apps(std::process::id());
-    let rules = auto_protect_detected_apps(app, &state, &detected);
     let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
         || should_hide_openscreen_from_audience(
             *lock_safe(&state.capture_bypass_enabled),
@@ -544,16 +558,15 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         max_width: 1280,
     };
 
-    let mut raw = capture::capture_and_redact_raw(&req, &mut bg)?;
+    let mut raw = capture::redact_raw_bgra_frame(raw_desktop, &req, &mut bg, started)?;
     let w = raw.width;
     let h = raw.height;
     let latency_ms = raw.latency_ms;
     let masked_regions = raw.masked_regions;
     let local_unredacted = raw.local_unredacted_bgra.take();
 
-    // Convert RGBA -> BGRA in-place (zero 4MB allocation!) and share via Arc with UI Preview
-    capture::rgba_to_bgra_in_place(&mut raw.rgba);
-    let bgra = Arc::new(raw.rgba);
+    // Native BGRA end-to-end: zero channel swizzle & zero extra 3.7MB copy!
+    let bgra = Arc::new(raw.bgra);
 
     *lock_safe(&state.last_latency_ms) = latency_ms;
     let now = Instant::now();
@@ -561,8 +574,8 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         let mut tracker = lock_safe(&state.fps_tracker);
         if let Some(prev) = tracker.last_tick {
             let dt = now.duration_since(prev).as_secs_f32();
-            if dt > 0.005 && dt < 2.0 {
-                let inst_fps = 1.0 / dt;
+            if dt > 0.002 && dt < 0.25 {
+                let inst_fps = (1.0 / dt).min(144.0);
                 tracker.smoothed_fps = if tracker.smoothed_fps <= 0.1 {
                     inst_fps
                 } else {
@@ -681,7 +694,7 @@ pub(crate) fn set_screen_freeze_inner(app: &AppHandle, state: &AppState, frozen:
         let captured = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
 
         if let Some((preview, fs)) = captured {
-            let bgra = capture::rgba_to_bgra(&fs.rgba);
+            let bgra = fs.bgra.clone();
             let w = fs.width;
             let h = fs.height;
             *lock_safe(&state.frozen_state) = Some(fs);
@@ -855,6 +868,28 @@ fn minimize_main_window(app: AppHandle) -> Result<(), String> {
         win.minimize().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[tauri::command]
+fn toggle_maximize_main_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let currently_max = win.is_maximized().unwrap_or(false);
+        if currently_max {
+            win.unmaximize().map_err(|e| e.to_string())?;
+            return Ok(false);
+        } else {
+            win.maximize().map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn is_main_window_maximized(app: AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|win| win.is_maximized().ok())
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -1520,6 +1555,8 @@ pub fn run() {
             set_freeze_shortcut,
             set_always_on_top,
             minimize_main_window,
+            toggle_maximize_main_window,
+            is_main_window_maximized,
             set_live,
             set_panic_blackout,
             set_strategy,

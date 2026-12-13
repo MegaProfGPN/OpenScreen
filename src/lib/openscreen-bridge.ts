@@ -155,6 +155,20 @@ export const openscreenBridge = {
     }
   },
 
+  async toggleMaximizeMainWindow(): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("toggle_maximize_main_window");
+    }
+    return false;
+  },
+
+  async isMainWindowMaximized(): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("is_main_window_maximized");
+    }
+    return false;
+  },
+
   async setLive(live: boolean): Promise<boolean> {
     if (isTauriRuntime()) {
       return invoke<boolean>("set_live", { live });

@@ -338,32 +338,47 @@ pub fn get_windows_above_hwnd(_target_hwnd_raw: isize, _exclude_pid: u32) -> Vec
 
 /// Returns the Windows primary taskbar (`Shell_TrayWnd`) rectangle in physical screen coordinates
 /// so the audience Safe Screen view can cleanly exclude it when any `Hide` rule is active.
+/// Cached for 500ms to avoid redundant Win32 shell queries at 120 FPS.
 #[cfg(windows)]
 pub fn get_taskbar_rect() -> Option<WindowRect> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use windows::core::w;
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, IsWindowVisible};
 
-    unsafe {
-        let hwnd = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
-        if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
-            return None;
-        }
-        let mut rect = RECT::default();
-        GetWindowRect(hwnd, &mut rect).ok()?;
-        let w = rect.right - rect.left;
-        let h = rect.bottom - rect.top;
-        if w > 0 && h > 0 {
-            Some(WindowRect {
-                x: rect.left,
-                y: rect.top,
-                width: w,
-                height: h,
-            })
-        } else {
-            None
+    static CACHE: OnceLock<Mutex<(Option<Instant>, Option<WindowRect>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((None, None)));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ts) = guard.0 {
+            if ts.elapsed() < Duration::from_millis(500) {
+                return guard.1;
+            }
         }
     }
+
+    let fresh = unsafe {
+        FindWindowW(w!("Shell_TrayWnd"), None)
+            .ok()
+            .filter(|h| !h.is_invalid() && IsWindowVisible(*h).as_bool())
+            .and_then(|hwnd| {
+                let mut rect = RECT::default();
+                GetWindowRect(hwnd, &mut rect).ok()?;
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                (w > 0 && h > 0).then_some(WindowRect {
+                    x: rect.left,
+                    y: rect.top,
+                    width: w,
+                    height: h,
+                })
+            })
+    };
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = (Some(Instant::now()), fresh);
+    fresh
 }
 
 #[cfg(not(windows))]
@@ -374,84 +389,104 @@ pub fn get_taskbar_rect() -> Option<WindowRect> {
 /// Returns the Windows taskbar clock rectangle (`TrayClockWClass` / rightmost `TrayNotifyWnd`
 /// on Windows 10 & 11) in physical screen coordinates so Freeze Screen can keep ONLY the system
 /// clock updating in real time while the rest of the screen and cursor stay frozen.
+/// Cached for 500ms to avoid redundant Win32 shell queries at 120 FPS.
 #[cfg(windows)]
 pub fn get_taskbar_clock_rect() -> Option<WindowRect> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use windows::core::w;
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible,
     };
 
-    unsafe {
-        let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
-        if tray.is_invalid() || !IsWindowVisible(tray).as_bool() {
-            return None;
+    static CACHE: OnceLock<Mutex<(Option<Instant>, Option<WindowRect>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((None, None)));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ts) = guard.0 {
+            if ts.elapsed() < Duration::from_millis(500) {
+                return guard.1;
+            }
         }
-        let mut tray_r = RECT::default();
-        GetWindowRect(tray, &mut tray_r).ok()?;
-        let tray_w = tray_r.right - tray_r.left;
-        let tray_h = tray_r.bottom - tray_r.top;
-        if tray_w <= 0 || tray_h <= 0 {
-            return None;
-        }
+    }
 
-        if let Ok(notify) = FindWindowExW(tray, None, w!("TrayNotifyWnd"), None) {
-            if !notify.is_invalid() {
-                if let Ok(clock) = FindWindowExW(notify, None, w!("TrayClockWClass"), None) {
-                    if !clock.is_invalid() {
-                        let mut cr = RECT::default();
-                        if GetWindowRect(clock, &mut cr).is_ok() {
-                            let cw = cr.right - cr.left;
-                            let ch = cr.bottom - cr.top;
-                            if cw >= 32 && ch >= 16 {
-                                return Some(WindowRect {
-                                    x: cr.left,
-                                    y: cr.top,
-                                    width: cw,
-                                    height: ch,
-                                });
+    let fresh = unsafe {
+        (|| {
+            let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+            if tray.is_invalid() || !IsWindowVisible(tray).as_bool() {
+                return None;
+            }
+            let mut tray_r = RECT::default();
+            GetWindowRect(tray, &mut tray_r).ok()?;
+            let tray_w = tray_r.right - tray_r.left;
+            let tray_h = tray_r.bottom - tray_r.top;
+            if tray_w <= 0 || tray_h <= 0 {
+                return None;
+            }
+
+            if let Ok(notify) = FindWindowExW(tray, None, w!("TrayNotifyWnd"), None) {
+                if !notify.is_invalid() {
+                    if let Ok(clock) = FindWindowExW(notify, None, w!("TrayClockWClass"), None) {
+                        if !clock.is_invalid() {
+                            let mut cr = RECT::default();
+                            if GetWindowRect(clock, &mut cr).is_ok() {
+                                let cw = cr.right - cr.left;
+                                let ch = cr.bottom - cr.top;
+                                if cw >= 32 && ch >= 16 {
+                                    return Some(WindowRect {
+                                        x: cr.left,
+                                        y: cr.top,
+                                        width: cw,
+                                        height: ch,
+                                    });
+                                }
                             }
                         }
                     }
-                }
 
-                // Windows 11 XAML taskbar fallback: rightmost clock + date + notification bell slice
-                let mut nr = RECT::default();
-                if GetWindowRect(notify, &mut nr).is_ok() {
-                    let nw = nr.right - nr.left;
-                    let nh = nr.bottom - nr.top;
-                    if nw >= 40 && nh >= 16 {
-                        let slice_w = nw.min(180);
-                        return Some(WindowRect {
-                            x: nr.right - slice_w,
-                            y: nr.top,
-                            width: slice_w,
-                            height: nh,
-                        });
+                    // Windows 11 XAML taskbar fallback: rightmost clock + date + notification bell slice
+                    let mut nr = RECT::default();
+                    if GetWindowRect(notify, &mut nr).is_ok() {
+                        let nw = nr.right - nr.left;
+                        let nh = nr.bottom - nr.top;
+                        if nw >= 40 && nh >= 16 {
+                            let slice_w = nw.min(180);
+                            return Some(WindowRect {
+                                x: nr.right - slice_w,
+                                y: nr.top,
+                                width: slice_w,
+                                height: nh,
+                            });
+                        }
                     }
                 }
             }
-        }
 
-        // Universal fallback: rightmost 180px of horizontal taskbar
-        if tray_w > tray_h {
-            let slice_w = tray_w.min(180);
-            Some(WindowRect {
-                x: tray_r.right - slice_w,
-                y: tray_r.top,
-                width: slice_w,
-                height: tray_h,
-            })
-        } else {
-            let slice_h = tray_h.min(96);
-            Some(WindowRect {
-                x: tray_r.left,
-                y: tray_r.bottom - slice_h,
-                width: tray_w,
-                height: slice_h,
-            })
-        }
-    }
+            // Universal fallback: rightmost 180px of horizontal taskbar
+            if tray_w > tray_h {
+                let slice_w = tray_w.min(180);
+                Some(WindowRect {
+                    x: tray_r.right - slice_w,
+                    y: tray_r.top,
+                    width: slice_w,
+                    height: tray_h,
+                })
+            } else {
+                let slice_h = tray_h.min(96);
+                Some(WindowRect {
+                    x: tray_r.left,
+                    y: tray_r.bottom - slice_h,
+                    width: tray_w,
+                    height: slice_h,
+                })
+            }
+        })()
+    };
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = (Some(Instant::now()), fresh);
+    fresh
 }
 
 #[cfg(not(windows))]
@@ -670,6 +705,17 @@ pub fn load_desktop_wallpaper_rgba(_target_w: u32, _target_h: u32) -> Option<Vec
     None
 }
 
+/// Loads the user's real Windows desktop (wallpaper + desktop icons) in native BGRA order
+/// for the zero-swizzle 120 FPS D3D11/DXGI pipeline.
+pub fn load_desktop_wallpaper_bgra(target_w: u32, target_h: u32) -> Option<Vec<u8>> {
+    let mut buf = load_desktop_wallpaper_rgba(target_w, target_h)?;
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+    Some(buf)
+}
+
 /// Enumerates visible top-level windows currently running on this Windows device,
 /// excluding cloaked UWP shell hosts and OpenScreen's own process (`exclude_pid`).
 /// Returns `true` when a visible, opaque top-level window with an empty title (e.g. Electron
@@ -729,17 +775,31 @@ pub fn is_windows_notification_toast(app: &DetectedApp) -> bool {
 
 #[cfg(windows)]
 fn resolve_process_exe_name(pid: u32) -> Option<String> {
+    use std::collections::HashMap;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use windows::core::PWSTR;
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    unsafe {
+    static PID_CACHE: OnceLock<Mutex<HashMap<u32, (String, Instant)>>> = OnceLock::new();
+    let cache = PID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((name, ts)) = guard.get(&pid) {
+            if ts.elapsed() < Duration::from_secs(15) {
+                return Some(name.clone());
+            }
+        }
+    }
+
+    let resolved = unsafe {
         let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut path_buf = vec![0u16; 1024];
+        let mut path_buf = [0u16; 512];
         let mut size = path_buf.len() as u32;
         let resolved = if QueryFullProcessImageNameW(
             proc_handle,
@@ -760,7 +820,17 @@ fn resolve_process_exe_name(pid: u32) -> Option<String> {
         };
         let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
         resolved
+    };
+
+    if let Some(ref name) = resolved {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 256 {
+            let now = Instant::now();
+            guard.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(15));
+        }
+        guard.insert(pid, (name.clone(), Instant::now()));
     }
+    resolved
 }
 
 /// For Microsoft Store / UWP windows hosted inside `ApplicationFrameHost.exe`, inspects child

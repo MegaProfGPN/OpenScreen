@@ -1,4 +1,10 @@
 use crate::models::{CoverStyle, RedactionMode, WindowRect};
+use std::time::{Duration, Instant};
+
+thread_local! {
+    static BLUR_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
 
 fn clamp_rect(rect: WindowRect, width: u32, height: u32) -> Option<(usize, usize, usize, usize)> {
     let x0 = rect.x.max(0) as usize;
@@ -20,9 +26,43 @@ pub struct CleanBackground {
     pub known: Vec<bool>,
     pub width: u32,
     pub height: u32,
+    pub is_bgra: bool,
+    pub all_known: bool,
+    pub last_update: Option<Instant>,
 }
 
 impl CleanBackground {
+    pub fn new_bgra() -> Self {
+        Self {
+            is_bgra: true,
+            ..Self::default()
+        }
+    }
+
+    /// Throttled variant for the 120 FPS capture loop: initializes immediately on first frame
+    /// or resolution change, then refreshes uncovered pixels at 4 Hz (every 250ms) instead of
+    /// copying 3.7 MB on every single 8.3ms frame.
+    pub fn update_outside_rects_throttled(
+        &mut self,
+        frame_pixels: &[u8],
+        width: u32,
+        height: u32,
+        excluded: &[WindowRect],
+    ) {
+        let same_size = self.width == width
+            && self.height == height
+            && self.rgba.len() == frame_pixels.len();
+        if same_size
+            && self.all_known
+            && self
+                .last_update
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.update_outside_rects(frame_pixels, width, height, excluded);
+    }
+
     pub fn update_outside_rects(
         &mut self,
         frame_rgba: &[u8],
@@ -39,7 +79,11 @@ impl CleanBackground {
             self.width = width;
             self.height = height;
             let wallpaper = if width >= 320 && height >= 200 {
-                crate::win32_apps::load_desktop_wallpaper_rgba(width, height)
+                if self.is_bgra {
+                    crate::win32_apps::load_desktop_wallpaper_bgra(width, height)
+                } else {
+                    crate::win32_apps::load_desktop_wallpaper_rgba(width, height)
+                }
             } else {
                 None
             };
@@ -47,13 +91,16 @@ impl CleanBackground {
                 if wallpaper.len() == frame_rgba.len() {
                     self.rgba = wallpaper;
                     self.known = vec![true; pixel_count];
+                    self.all_known = true;
                 } else {
                     self.rgba = vec![0u8; frame_rgba.len()];
                     self.known = vec![false; pixel_count];
+                    self.all_known = false;
                 }
             } else {
                 self.rgba = vec![0u8; frame_rgba.len()];
                 self.known = vec![false; pixel_count];
+                self.all_known = false;
             }
         }
 
@@ -64,7 +111,11 @@ impl CleanBackground {
 
         if clamped.is_empty() {
             self.rgba.copy_from_slice(frame_rgba);
-            self.known.fill(true);
+            if !self.all_known {
+                self.known.fill(true);
+                self.all_known = true;
+            }
+            self.last_update = Some(Instant::now());
             return;
         }
 
@@ -93,11 +144,14 @@ impl CleanBackground {
                 let px_end = y * stride + next_excluded_x;
                 self.rgba[px_start * 4..px_end * 4]
                     .copy_from_slice(&frame_rgba[px_start * 4..px_end * 4]);
-                self.known[px_start..px_end].fill(true);
+                if !self.all_known {
+                    self.known[px_start..px_end].fill(true);
+                }
 
                 x = next_excluded_x;
             }
         }
+        self.last_update = Some(Instant::now());
     }
 
     pub fn restore_rect(&self, rgba: &mut [u8], width: u32, height: u32, rect: WindowRect) {
@@ -115,6 +169,16 @@ impl CleanBackground {
         }
 
         let stride = width as usize;
+        // Fast SIMD scanline memcpy when every pixel is backed by wallpaper/desktop snapshot
+        if self.all_known {
+            for y in y0..y1 {
+                let row_start = (y * stride + x0) * 4;
+                let row_end = (y * stride + x1) * 4;
+                rgba[row_start..row_end].copy_from_slice(&self.rgba[row_start..row_end]);
+            }
+            return;
+        }
+
         for y in y0..y1 {
             let is_border_y = y < y0 + 2 || y + 2 >= y1;
             for x in x0..x1 {
@@ -226,10 +290,7 @@ pub fn compute_visible_rects(target: WindowRect, occluders: &[WindowRect]) -> Ve
 /// Applies an instant full-frame pure black screen (`#000000`).
 pub fn apply_blackout(rgba: &mut [u8]) {
     for px in rgba.as_chunks_mut::<4>().0 {
-        px[0] = 0;
-        px[1] = 0;
-        px[2] = 0;
-        px[3] = 255;
+        *px = [0, 0, 0, 255];
     }
 }
 
@@ -241,14 +302,23 @@ pub fn apply_cover(rgba: &mut [u8], width: u32, height: u32, rect: WindowRect) {
     let stride = width as usize;
 
     for y in y0..y1 {
-        for x in x0..x1 {
-            let idx = (y * stride + x) * 4;
-            rgba[idx] = 0;
-            rgba[idx + 1] = 0;
-            rgba[idx + 2] = 0;
-            rgba[idx + 3] = 255;
+        let row_start = (y * stride + x0) * 4;
+        let row_end = (y * stride + x1) * 4;
+        for px in rgba[row_start..row_end].as_chunks_mut::<4>().0 {
+            *px = [0, 0, 0, 255];
         }
     }
+}
+
+/// Native-BGRA variant of `apply_cover_with_style` for the zero-swizzle 120 FPS pipeline.
+pub fn apply_cover_with_style_bgra(
+    bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    rect: WindowRect,
+    style: CoverStyle,
+) {
+    apply_cover_with_style_inner(bgra, width, height, rect, style, true);
 }
 
 /// Applies the selected `CoverStyle` (`Solid`, `Frosted`, or `Paused`) over a protected rectangle.
@@ -259,30 +329,49 @@ pub fn apply_cover_with_style(
     rect: WindowRect,
     style: CoverStyle,
 ) {
+    apply_cover_with_style_inner(rgba, width, height, rect, style, false);
+}
+
+fn apply_cover_with_style_inner(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    rect: WindowRect,
+    style: CoverStyle,
+    is_bgra: bool,
+) {
+    let color = |r: u8, g: u8, b: u8| -> [u8; 4] {
+        if is_bgra {
+            [b, g, r, 255]
+        } else {
+            [r, g, b, 255]
+        }
+    };
     match style {
-        CoverStyle::Solid => apply_cover(rgba, width, height, rect),
+        CoverStyle::Solid => apply_cover(buf, width, height, rect),
         CoverStyle::Frosted => {
             let Some((x0, y0, x1, y1)) = clamp_rect(rect, width, height) else {
                 return;
             };
             // Heavy fast pyramid blur + dark frosted graphite tint + 1px quiet hairline border
-            apply_blur(rgba, width, height, rect, 28);
+            apply_blur(buf, width, height, rect, 28);
+            let border = color(44, 48, 56);
+            let tint = color(16, 18, 22);
             let stride = width as usize;
             for y in y0..y1 {
                 let border_y = y == y0 || y + 1 == y1;
                 for x in x0..x1 {
                     let idx = (y * stride + x) * 4;
                     if border_y || x == x0 || x + 1 == x1 {
-                        rgba[idx] = 44;
-                        rgba[idx + 1] = 48;
-                        rgba[idx + 2] = 56;
-                        rgba[idx + 3] = 255;
+                        buf[idx..idx + 4].copy_from_slice(&border);
                     } else {
                         // Blend 64% dark frosted surface (#101216) over deeply blurred image
-                        rgba[idx] = ((rgba[idx] as u32 * 92 + 16 * 164) >> 8) as u8;
-                        rgba[idx + 1] = ((rgba[idx + 1] as u32 * 92 + 18 * 164) >> 8) as u8;
-                        rgba[idx + 2] = ((rgba[idx + 2] as u32 * 92 + 22 * 164) >> 8) as u8;
-                        rgba[idx + 3] = 255;
+                        buf[idx] = ((buf[idx] as u32 * 92 + tint[0] as u32 * 164) >> 8) as u8;
+                        buf[idx + 1] =
+                            ((buf[idx + 1] as u32 * 92 + tint[1] as u32 * 164) >> 8) as u8;
+                        buf[idx + 2] =
+                            ((buf[idx + 2] as u32 * 92 + tint[2] as u32 * 164) >> 8) as u8;
+                        buf[idx + 3] = 255;
                     }
                 }
             }
@@ -291,6 +380,10 @@ pub fn apply_cover_with_style(
             let Some((x0, y0, x1, y1)) = clamp_rect(rect, width, height) else {
                 return;
             };
+            let border = color(38, 42, 50);
+            let bar_col = color(212, 216, 224);
+            let ring_col = color(74, 80, 92);
+            let bg_col = color(17, 19, 23);
             let stride = width as usize;
             let rw = x1 - x0;
             let rh = y1 - y0;
@@ -309,10 +402,7 @@ pub fn apply_cover_with_style(
                 for x in x0..x1 {
                     let idx = (y * stride + x) * 4;
                     if border_y || x == x0 || x + 1 == x1 {
-                        rgba[idx] = 38;
-                        rgba[idx + 1] = 42;
-                        rgba[idx + 2] = 50;
-                        rgba[idx + 3] = 255;
+                        buf[idx..idx + 4].copy_from_slice(&border);
                         continue;
                     }
 
@@ -326,20 +416,11 @@ pub fn apply_cover_with_style(
                             || (dx >= bar_gap && dx <= bar_gap + bar_w));
 
                     if in_bars {
-                        rgba[idx] = 212;
-                        rgba[idx + 1] = 216;
-                        rgba[idx + 2] = 224;
-                        rgba[idx + 3] = 255;
+                        buf[idx..idx + 4].copy_from_slice(&bar_col);
                     } else if in_ring {
-                        rgba[idx] = 74;
-                        rgba[idx + 1] = 80;
-                        rgba[idx + 2] = 92;
-                        rgba[idx + 3] = 255;
+                        buf[idx..idx + 4].copy_from_slice(&ring_col);
                     } else {
-                        rgba[idx] = 17;
-                        rgba[idx + 1] = 19;
-                        rgba[idx + 2] = 23;
-                        rgba[idx + 3] = 255;
+                        buf[idx..idx + 4].copy_from_slice(&bg_col);
                     }
                 }
             }
@@ -371,153 +452,168 @@ pub fn apply_blur(rgba: &mut [u8], width: u32, height: u32, rect: WindowRect, ra
     if rw >= 48 && rh >= 48 && radius >= 6 {
         let sw = (rw / 4).max(2);
         let sh = (rh / 4).max(2);
-        let mut small = vec![0u8; sw * sh * 4];
-        let mut tmp = vec![0u8; sw * sh * 4];
-
-        // 4-tap box downsample from full rect into `sw x sh`
-        for sy in 0..sh {
-            let fy0 = y0 + (sy * 4).min(rh - 1);
-            let fy1 = y0 + (sy * 4 + 2).min(rh - 1);
-            for sx in 0..sw {
-                let fx0 = x0 + (sx * 4).min(rw - 1);
-                let fx1 = x0 + (sx * 4 + 2).min(rw - 1);
-                let i00 = (fy0 * stride + fx0) * 4;
-                let i10 = (fy0 * stride + fx1) * 4;
-                let i01 = (fy1 * stride + fx0) * 4;
-                let i11 = (fy1 * stride + fx1) * 4;
-                let dst = (sy * sw + sx) * 4;
-                small[dst] =
-                    ((rgba[i00] as u32 + rgba[i10] as u32 + rgba[i01] as u32 + rgba[i11] as u32)
-                        >> 2) as u8;
-                small[dst + 1] = ((rgba[i00 + 1] as u32
-                    + rgba[i10 + 1] as u32
-                    + rgba[i01 + 1] as u32
-                    + rgba[i11 + 1] as u32)
-                    >> 2) as u8;
-                small[dst + 2] = ((rgba[i00 + 2] as u32
-                    + rgba[i10 + 2] as u32
-                    + rgba[i01 + 2] as u32
-                    + rgba[i11 + 2] as u32)
-                    >> 2) as u8;
-                small[dst + 3] = 255;
+        let needed = sw * sh * 4;
+        BLUR_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (small, tmp) = &mut *scratch;
+            if small.len() < needed {
+                small.resize(needed, 0);
             }
-        }
+            if tmp.len() < needed {
+                tmp.resize(needed, 0);
+            }
+            let small = &mut small[..needed];
+            let tmp = &mut tmp[..needed];
 
-        let sr = (radius / 4).max(2);
-        let sr_isize = sr as isize;
-        let win = (2 * sr + 1) as u32;
-        let max_sx = (sw - 1) as isize;
-        let max_sy = (sh - 1) as isize;
-
-        for _pass in 0..2 {
-            // Horizontal pass: small -> tmp
+            // 4-tap box downsample from full rect into `sw x sh`
             for sy in 0..sh {
-                let row = sy * sw;
-                let mut sum = [0u32; 3];
-                for dx in -sr_isize..=sr_isize {
-                    let cx = dx.clamp(0, max_sx) as usize;
-                    let idx = (row + cx) * 4;
-                    sum[0] += small[idx] as u32;
-                    sum[1] += small[idx + 1] as u32;
-                    sum[2] += small[idx + 2] as u32;
-                }
+                let fy0 = y0 + (sy * 4).min(rh - 1);
+                let fy1 = y0 + (sy * 4 + 2).min(rh - 1);
                 for sx in 0..sw {
-                    let dst = (row + sx) * 4;
-                    tmp[dst] = (sum[0] / win) as u8;
-                    tmp[dst + 1] = (sum[1] / win) as u8;
-                    tmp[dst + 2] = (sum[2] / win) as u8;
-                    tmp[dst + 3] = 255;
-
-                    let rem = (sx as isize - sr_isize).clamp(0, max_sx) as usize;
-                    let add = (sx as isize + sr_isize + 1).clamp(0, max_sx) as usize;
-                    let r_idx = (row + rem) * 4;
-                    let a_idx = (row + add) * 4;
-                    sum[0] = sum[0] + small[a_idx] as u32 - small[r_idx] as u32;
-                    sum[1] = sum[1] + small[a_idx + 1] as u32 - small[r_idx + 1] as u32;
-                    sum[2] = sum[2] + small[a_idx + 2] as u32 - small[r_idx + 2] as u32;
-                }
-            }
-            // Vertical pass: tmp -> small
-            for sx in 0..sw {
-                let mut sum = [0u32; 3];
-                for dy in -sr_isize..=sr_isize {
-                    let cy = dy.clamp(0, max_sy) as usize;
-                    let idx = (cy * sw + sx) * 4;
-                    sum[0] += tmp[idx] as u32;
-                    sum[1] += tmp[idx + 1] as u32;
-                    sum[2] += tmp[idx + 2] as u32;
-                }
-                for sy in 0..sh {
+                    let fx0 = x0 + (sx * 4).min(rw - 1);
+                    let fx1 = x0 + (sx * 4 + 2).min(rw - 1);
+                    let i00 = (fy0 * stride + fx0) * 4;
+                    let i10 = (fy0 * stride + fx1) * 4;
+                    let i01 = (fy1 * stride + fx0) * 4;
+                    let i11 = (fy1 * stride + fx1) * 4;
                     let dst = (sy * sw + sx) * 4;
-                    small[dst] = (sum[0] / win) as u8;
-                    small[dst + 1] = (sum[1] / win) as u8;
-                    small[dst + 2] = (sum[2] / win) as u8;
+                    small[dst] = ((rgba[i00] as u32
+                        + rgba[i10] as u32
+                        + rgba[i01] as u32
+                        + rgba[i11] as u32)
+                        >> 2) as u8;
+                    small[dst + 1] = ((rgba[i00 + 1] as u32
+                        + rgba[i10 + 1] as u32
+                        + rgba[i01 + 1] as u32
+                        + rgba[i11 + 1] as u32)
+                        >> 2) as u8;
+                    small[dst + 2] = ((rgba[i00 + 2] as u32
+                        + rgba[i10 + 2] as u32
+                        + rgba[i01 + 2] as u32
+                        + rgba[i11 + 2] as u32)
+                        >> 2) as u8;
                     small[dst + 3] = 255;
-
-                    let rem = (sy as isize - sr_isize).clamp(0, max_sy) as usize;
-                    let add = (sy as isize + sr_isize + 1).clamp(0, max_sy) as usize;
-                    let r_idx = (rem * sw + sx) * 4;
-                    let a_idx = (add * sw + sx) * 4;
-                    sum[0] = sum[0] + tmp[a_idx] as u32 - tmp[r_idx] as u32;
-                    sum[1] = sum[1] + tmp[a_idx + 1] as u32 - tmp[r_idx + 1] as u32;
-                    sum[2] = sum[2] + tmp[a_idx + 2] as u32 - tmp[r_idx + 2] as u32;
                 }
             }
-        }
 
-        // Fixed-point bilinear upsample back into full rect (zero float math in inner loop)
-        let x_step = (((sw - 1) << 8) / rw.max(1)).max(1);
-        let y_step = (((sh - 1) << 8) / rh.max(1)).max(1);
-        let sw_last = sw - 1;
-        let sh_last = sh - 1;
+            let sr = (radius / 4).max(2);
+            let sr_isize = sr as isize;
+            let win = (2 * sr + 1) as u32;
+            // Fixed-point reciprocal eliminates 3 integer divisions per pixel
+            let inv_win = ((1u32 << 16) + win / 2) / win;
+            let max_sx = (sw - 1) as isize;
+            let max_sy = (sh - 1) as isize;
 
-        for ry in 0..rh {
-            let fy = ry * y_step;
-            let sy0 = (fy >> 8).min(sh_last);
-            let sy1 = (sy0 + 1).min(sh_last);
-            let wy1 = (fy & 0xFF) as u32;
-            let wy0 = 256 - wy1;
-            let row0 = sy0 * sw;
-            let row1 = sy1 * sw;
-            let dst_row = (y0 + ry) * stride + x0;
+            for _pass in 0..2 {
+                // Horizontal pass: small -> tmp
+                for sy in 0..sh {
+                    let row = sy * sw;
+                    let mut sum = [0u32; 3];
+                    for dx in -sr_isize..=sr_isize {
+                        let cx = dx.clamp(0, max_sx) as usize;
+                        let idx = (row + cx) * 4;
+                        sum[0] += small[idx] as u32;
+                        sum[1] += small[idx + 1] as u32;
+                        sum[2] += small[idx + 2] as u32;
+                    }
+                    for sx in 0..sw {
+                        let dst = (row + sx) * 4;
+                        tmp[dst] = ((sum[0] * inv_win) >> 16).min(255) as u8;
+                        tmp[dst + 1] = ((sum[1] * inv_win) >> 16).min(255) as u8;
+                        tmp[dst + 2] = ((sum[2] * inv_win) >> 16).min(255) as u8;
+                        tmp[dst + 3] = 255;
 
-            let mut fx = 0usize;
-            for rx in 0..rw {
-                let sx0 = (fx >> 8).min(sw_last);
-                let sx1 = (sx0 + 1).min(sw_last);
-                let wx1 = (fx & 0xFF) as u32;
-                let wx0 = 256 - wx1;
-                fx += x_step;
+                        let rem = (sx as isize - sr_isize).clamp(0, max_sx) as usize;
+                        let add = (sx as isize + sr_isize + 1).clamp(0, max_sx) as usize;
+                        let r_idx = (row + rem) * 4;
+                        let a_idx = (row + add) * 4;
+                        sum[0] = sum[0] + small[a_idx] as u32 - small[r_idx] as u32;
+                        sum[1] = sum[1] + small[a_idx + 1] as u32 - small[r_idx + 1] as u32;
+                        sum[2] = sum[2] + small[a_idx + 2] as u32 - small[r_idx + 2] as u32;
+                    }
+                }
+                // Vertical pass: tmp -> small
+                for sx in 0..sw {
+                    let mut sum = [0u32; 3];
+                    for dy in -sr_isize..=sr_isize {
+                        let cy = dy.clamp(0, max_sy) as usize;
+                        let idx = (cy * sw + sx) * 4;
+                        sum[0] += tmp[idx] as u32;
+                        sum[1] += tmp[idx + 1] as u32;
+                        sum[2] += tmp[idx + 2] as u32;
+                    }
+                    for sy in 0..sh {
+                        let dst = (sy * sw + sx) * 4;
+                        small[dst] = ((sum[0] * inv_win) >> 16).min(255) as u8;
+                        small[dst + 1] = ((sum[1] * inv_win) >> 16).min(255) as u8;
+                        small[dst + 2] = ((sum[2] * inv_win) >> 16).min(255) as u8;
+                        small[dst + 3] = 255;
 
-                let w00 = wx0 * wy0;
-                let w10 = wx1 * wy0;
-                let w01 = wx0 * wy1;
-                let w11 = wx1 * wy1;
-
-                let p00 = (row0 + sx0) * 4;
-                let p10 = (row0 + sx1) * 4;
-                let p01 = (row1 + sx0) * 4;
-                let p11 = (row1 + sx1) * 4;
-                let dst = (dst_row + rx) * 4;
-
-                rgba[dst] = ((small[p00] as u32 * w00
-                    + small[p10] as u32 * w10
-                    + small[p01] as u32 * w01
-                    + small[p11] as u32 * w11)
-                    >> 16) as u8;
-                rgba[dst + 1] = ((small[p00 + 1] as u32 * w00
-                    + small[p10 + 1] as u32 * w10
-                    + small[p01 + 1] as u32 * w01
-                    + small[p11 + 1] as u32 * w11)
-                    >> 16) as u8;
-                rgba[dst + 2] = ((small[p00 + 2] as u32 * w00
-                    + small[p10 + 2] as u32 * w10
-                    + small[p01 + 2] as u32 * w01
-                    + small[p11 + 2] as u32 * w11)
-                    >> 16) as u8;
-                rgba[dst + 3] = 255;
+                        let rem = (sy as isize - sr_isize).clamp(0, max_sy) as usize;
+                        let add = (sy as isize + sr_isize + 1).clamp(0, max_sy) as usize;
+                        let r_idx = (rem * sw + sx) * 4;
+                        let a_idx = (add * sw + sx) * 4;
+                        sum[0] = sum[0] + tmp[a_idx] as u32 - tmp[r_idx] as u32;
+                        sum[1] = sum[1] + tmp[a_idx + 1] as u32 - tmp[r_idx + 1] as u32;
+                        sum[2] = sum[2] + tmp[a_idx + 2] as u32 - tmp[r_idx + 2] as u32;
+                    }
+                }
             }
-        }
+
+            // Fixed-point bilinear upsample back into full rect (zero float math in inner loop)
+            let x_step = (((sw - 1) << 8) / rw.max(1)).max(1);
+            let y_step = (((sh - 1) << 8) / rh.max(1)).max(1);
+            let sw_last = sw - 1;
+            let sh_last = sh - 1;
+
+            for ry in 0..rh {
+                let fy = ry * y_step;
+                let sy0 = (fy >> 8).min(sh_last);
+                let sy1 = (sy0 + 1).min(sh_last);
+                let wy1 = (fy & 0xFF) as u32;
+                let wy0 = 256 - wy1;
+                let row0 = sy0 * sw;
+                let row1 = sy1 * sw;
+                let dst_row = (y0 + ry) * stride + x0;
+
+                let mut fx = 0usize;
+                for rx in 0..rw {
+                    let sx0 = (fx >> 8).min(sw_last);
+                    let sx1 = (sx0 + 1).min(sw_last);
+                    let wx1 = (fx & 0xFF) as u32;
+                    let wx0 = 256 - wx1;
+                    fx += x_step;
+
+                    let w00 = wx0 * wy0;
+                    let w10 = wx1 * wy0;
+                    let w01 = wx0 * wy1;
+                    let w11 = wx1 * wy1;
+
+                    let p00 = (row0 + sx0) * 4;
+                    let p10 = (row0 + sx1) * 4;
+                    let p01 = (row1 + sx0) * 4;
+                    let p11 = (row1 + sx1) * 4;
+                    let dst = (dst_row + rx) * 4;
+
+                    rgba[dst] = ((small[p00] as u32 * w00
+                        + small[p10] as u32 * w10
+                        + small[p01] as u32 * w01
+                        + small[p11] as u32 * w11)
+                        >> 16) as u8;
+                    rgba[dst + 1] = ((small[p00 + 1] as u32 * w00
+                        + small[p10 + 1] as u32 * w10
+                        + small[p01 + 1] as u32 * w01
+                        + small[p11 + 1] as u32 * w11)
+                        >> 16) as u8;
+                    rgba[dst + 2] = ((small[p00 + 2] as u32 * w00
+                        + small[p10 + 2] as u32 * w10
+                        + small[p01 + 2] as u32 * w01
+                        + small[p11 + 2] as u32 * w11)
+                        >> 16) as u8;
+                    rgba[dst + 3] = 255;
+                }
+            }
+        });
         return;
     }
 
@@ -746,6 +842,11 @@ mod tests {
         apply_cover_with_style(&mut paused, 120, 90, rect, CoverStyle::Paused);
         let corner_bg = (5 * 120 + 5) * 4;
         assert_eq!(&paused[corner_bg..corner_bg + 3], &[17, 19, 23]);
+
+        // Native BGRA variant must match exact R<->B swapped constants
+        let mut paused_bgra = vec![240u8; 120 * 90 * 4];
+        apply_cover_with_style_bgra(&mut paused_bgra, 120, 90, rect, CoverStyle::Paused);
+        assert_eq!(&paused_bgra[corner_bg..corner_bg + 3], &[23, 19, 17]);
     }
 
     #[test]

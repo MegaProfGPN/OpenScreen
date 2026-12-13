@@ -22,7 +22,7 @@ export function PipMiniMonitor({
 
   if (liveFrame?.dataUrl) {
     return (
-      <div className="relative aspect-[16/9] max-h-full w-full overflow-hidden rounded-[10px] border border-foreground/10 bg-background select-none">
+      <div className="relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden rounded-[10px] border border-foreground/10 bg-background select-none">
         <img
           src={liveFrame.dataUrl}
           alt={audienceView ? "Audience Safe Screen output" : "Local display"}
@@ -55,7 +55,7 @@ export function PipMiniMonitor({
   }
 
   return (
-    <div className="relative flex aspect-[16/9] max-h-full w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-[10px] border border-foreground/10 bg-background px-4 text-center select-none">
+    <div className="relative flex min-h-0 w-full flex-1 flex-col items-center justify-center gap-2 overflow-hidden rounded-[10px] border border-foreground/10 bg-background px-4 text-center select-none">
       {panicBlackout && audienceView ? (
         <>
           <TablerIcon name="eyeOff" size={18} className="text-muted-foreground" />

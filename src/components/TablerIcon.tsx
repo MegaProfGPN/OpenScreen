@@ -20,6 +20,8 @@ import {
   IconEyeOff,
   IconKey,
   IconKeyboard,
+  IconMaximize,
+  IconMinimize,
   IconMinus,
   IconPin,
   IconPinnedOff,
@@ -97,6 +99,10 @@ export function TablerIcon({
       return <IconCheck {...props} />;
     case "minus":
       return <IconMinus {...props} />;
+    case "expand":
+      return <IconMaximize {...props} />;
+    case "restore":
+      return <IconMinimize {...props} />;
     case "pin":
       return <IconPin {...props} />;
     case "pinOff":

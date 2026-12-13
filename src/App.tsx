@@ -93,6 +93,7 @@ export function App() {
   const [refreshingApps, setRefreshingApps] = useState(false);
   const [recordingFreezeKey, setRecordingFreezeKey] = useState(false);
   const [freezeError, setFreezeError] = useState<string | null>(null);
+  const [isMaximized, setIsMaximized] = useState(false);
   const lastModeByAppRef = useRef<Record<string, RedactionMode>>({});
 
   const refreshSnapshot = async () => {
@@ -135,9 +136,32 @@ export function App() {
     };
   }, []);
 
-  // Poll open desktop applications & live FPS every 1s
+  // Track window maximize/restore state (button click, double-click header, Win+Up/Down)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    const syncMax = () => {
+      openscreenBridge
+        .isMainWindowMaximized()
+        .then((v) => {
+          if (active) setIsMaximized(v);
+        })
+        .catch(() => {});
+    };
+    syncMax();
+    const unlistenPromise = getCurrentWindow().onResized(() => {
+      syncMax();
+    });
+    return () => {
+      active = false;
+      unlistenPromise.then((u) => u()).catch(() => {});
+    };
+  }, []);
+
+  // Poll open desktop applications & live FPS every 1s (paused while hidden/minimized)
   useEffect(() => {
     const id = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
       openscreenBridge
         .getSnapshot()
         .then((next) => setSnapshot(next))
@@ -146,7 +170,7 @@ export function App() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Self-paced ~30 FPS live studio monitor loop while visible (zero IPC pileup, pauses when hidden)
+  // Self-paced ~24 FPS studio monitor preview while visible (keeps DWM & 120 FPS Safe Screen stutter-free)
   useEffect(() => {
     if (!isTauriRuntime()) {
       return;
@@ -168,16 +192,17 @@ export function App() {
       }
       const started = performance.now();
       try {
-        const frame = await openscreenBridge.captureSafeFrame(audienceView, 560);
+        const previewWidth = isMaximized ? 960 : 560;
+        const frame = await openscreenBridge.captureSafeFrame(audienceView, previewWidth);
         if (!cancelled && frame) {
           setLiveFrame(frame);
         }
       } catch {
         // Ignore transient capture errors
       }
-      const targetMs = snapshot?.screenFrozen && audienceView ? 950 : 33;
+      const targetMs = snapshot?.screenFrozen && audienceView ? 950 : 40;
       const elapsed = performance.now() - started;
-      scheduleNext(Math.max(4, targetMs - elapsed));
+      scheduleNext(Math.max(8, targetMs - elapsed));
     };
 
     const onVisibility = () => {
@@ -194,7 +219,7 @@ export function App() {
       if (timerId !== undefined) window.clearTimeout(timerId);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [audienceView, snapshot?.screenFrozen]);
+  }, [audienceView, snapshot?.screenFrozen, isMaximized]);
 
   // Live keyboard listener while recording a custom Freeze keybind
   useEffect(() => {
@@ -424,6 +449,11 @@ export function App() {
     await openscreenBridge.minimizeMainWindow();
   };
 
+  const handleToggleMaximize = async () => {
+    const next = await openscreenBridge.toggleMaximizeMainWindow();
+    setIsMaximized(next);
+  };
+
   const handleClose = async () => {
     if (isTauriRuntime()) {
       await getCurrentWindow().close();
@@ -495,6 +525,10 @@ export function App() {
       {/* Studio Header (52px) */}
       <header
         data-tauri-drag-region
+        onDoubleClick={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return;
+          void handleToggleMaximize();
+        }}
         className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border px-5"
       >
         <div
@@ -550,9 +584,20 @@ export function App() {
               type="button"
               onClick={handleMinimize}
               aria-label="Minimize window"
+              title="Minimize window"
               className="flex size-7 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
             >
               <TablerIcon name="minus" size={15} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleToggleMaximize()}
+              aria-label={isMaximized ? "Restore window" : "Expand window"}
+              title={isMaximized ? "Restore window" : "Expand window"}
+              className="flex size-7 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
+            >
+              <TablerIcon name={isMaximized ? "restore" : "expand"} size={15} />
             </button>
 
             <button
@@ -572,7 +617,7 @@ export function App() {
       <main className="grid min-h-0 flex-1 grid-cols-[minmax(0,1.28fr)_minmax(0,1fr)] divide-x divide-border overflow-hidden">
         {/* Left Studio Pane: Large Live Monitor + 3 Spacious Control Cards */}
         <section className="flex min-h-0 flex-col justify-between gap-4 bg-background/55 p-5">
-          <div className="flex min-h-0 flex-col gap-3">
+          <div className="flex min-h-0 flex-1 flex-col gap-3">
             <div className="flex items-center justify-between gap-3">
               <SegmentedControl
                 size="sm"

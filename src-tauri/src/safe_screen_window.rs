@@ -25,6 +25,7 @@ pub struct SafeScreenHandle {
     minimized: AtomicBool,
     parked: AtomicBool,
     using_d3d11: AtomicBool,
+    frame_pending: AtomicBool,
     hwnd: AtomicIsize,
     generation: AtomicU64,
     renderer_name: Mutex<String>,
@@ -39,6 +40,7 @@ impl Default for SafeScreenHandle {
             minimized: AtomicBool::new(false),
             parked: AtomicBool::new(false),
             using_d3d11: AtomicBool::new(false),
+            frame_pending: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
             generation: AtomicU64::new(0),
             renderer_name: Mutex::new("stopped".into()),
@@ -103,7 +105,7 @@ impl SafeScreenHandle {
         #[cfg(windows)]
         {
             let raw = self.hwnd();
-            if raw != 0 {
+            if raw != 0 && !self.frame_pending.swap(true, Ordering::AcqRel) {
                 win32_impl::notify_frame_ready(raw);
             }
         }
@@ -171,10 +173,11 @@ mod win32_impl {
     use tauri::{AppHandle, Emitter};
     use windows::core::{w, Interface};
     use windows::Win32::Foundation::{
-        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+        CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Direct3D::{
-        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+        D3D_FEATURE_LEVEL_11_0,
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -185,9 +188,11 @@ mod win32_impl {
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-        DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-        DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIFactory2,
+        IDXGIFactory5, IDXGISwapChain1, DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER,
+        DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
@@ -196,6 +201,10 @@ mod win32_impl {
         DIB_RGB_COLORS, HALFTONE, HDC, PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::{
+        CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic,
@@ -286,27 +295,115 @@ mod win32_impl {
         zoom_parked_origin(vx, vy, vw, vh)
     }
 
+    /// Sub-millisecond Windows 10/11 high-resolution waitable timer for accurate 120 FPS pacing
+    /// without altering global system timer resolution (`timeBeginPeriod`).
+    struct HighResSleepTimer {
+        handle: Option<HANDLE>,
+    }
+
+    impl HighResSleepTimer {
+        fn new() -> Self {
+            const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    None,
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+                .ok()
+                .filter(|h| !h.is_invalid())
+            };
+            Self { handle }
+        }
+
+        fn sleep(&self, dur: Duration) {
+            if dur.is_zero() {
+                return;
+            }
+            if let Some(h) = self.handle {
+                // Negative relative due time in 100-nanosecond intervals
+                let ticks = -((dur.as_nanos() / 100).max(1) as i64);
+                unsafe {
+                    if SetWaitableTimer(h, &ticks, 0, None, None, false).is_ok() {
+                        let _ = WaitForSingleObject(h, INFINITE);
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(dur);
+        }
+    }
+
+    impl Drop for HighResSleepTimer {
+        fn drop(&mut self) {
+            if let Some(h) = self.handle.take() {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    /// Finds the DXGI adapter driving the primary desktop output at `(0, 0)` (falling back to the
+    /// first attached desktop output) so `D3D11Presenter` runs on the EXACT same GPU as DWM and
+    /// `DxgiDesktopCapturer` — eliminating cross-GPU PCIe copies & 144Hz DWM stalls on hybrid
+    /// Optimus / AMD+NVIDIA laptops!
+    unsafe fn find_primary_desktop_adapter() -> Option<IDXGIAdapter> {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut fallback: Option<IDXGIAdapter> = None;
+        for adapter_idx in 0..8u32 {
+            let Ok(adapter) = factory.EnumAdapters1(adapter_idx) else {
+                break;
+            };
+            for output_idx in 0..8u32 {
+                let Ok(output) = adapter.EnumOutputs(output_idx) else {
+                    break;
+                };
+                let Ok(desc) = output.GetDesc() else {
+                    continue;
+                };
+                if !desc.AttachedToDesktop.as_bool() {
+                    continue;
+                }
+                let coords = desc.DesktopCoordinates;
+                if coords.right <= coords.left || coords.bottom <= coords.top {
+                    continue;
+                }
+                if coords.left == 0 && coords.top == 0 {
+                    return adapter.cast().ok();
+                }
+                if fallback.is_none() {
+                    fallback = adapter.cast().ok();
+                }
+            }
+        }
+        fallback
+    }
+
     /// Direct3D 11 GPU Flip-Model SwapChain presenter bound to the Safe Screen HWND.
-    /// Uploads CPU `BGRA` pixels into a `D3D11_USAGE_STAGING` texture (respecting `RowPitch`),
-    /// transfers them via `CopyResource` onto the `DXGI_SWAP_EFFECT_FLIP_DISCARD` backbuffer,
-    /// and calls `Present(0, 0)` — 100% spec-compliant across Intel, NVIDIA, and AMD drivers
-    /// and immune to GDI occlusion clipping when buried behind Discord or Chrome.
+    /// Runs on the primary desktop adapter (same GPU as DWM & DXGI capture), uses a 3-slot
+    /// ring buffer of staging textures to avoid GPU pipeline stalls, and enables
+    /// `DXGI_PRESENT_ALLOW_TEARING` with 3 backbuffers for silky-smooth 120 FPS delivery
+    /// without stalling 120/144Hz desktop composition!
     struct D3D11Presenter {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         swap_chain: IDXGISwapChain1,
-        staging: Option<ID3D11Texture2D>,
+        staging: [Option<ID3D11Texture2D>; 3],
+        staging_idx: usize,
         buf_w: u32,
         buf_h: u32,
+        allow_tearing: bool,
         backend_label: &'static str,
     }
 
     impl D3D11Presenter {
-        unsafe fn create_staging_texture(
+        unsafe fn create_staging_ring(
             device: &ID3D11Device,
             w: u32,
             h: u32,
-        ) -> Option<ID3D11Texture2D> {
+        ) -> [Option<ID3D11Texture2D>; 3] {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
@@ -322,9 +419,14 @@ mod win32_impl {
                 CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
                 MiscFlags: 0,
             };
-            let mut tex: Option<ID3D11Texture2D> = None;
-            device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
-            tex
+            let mut ring: [Option<ID3D11Texture2D>; 3] = [None, None, None];
+            for slot in &mut ring {
+                let mut tex: Option<ID3D11Texture2D> = None;
+                if device.CreateTexture2D(&desc, None, Some(&mut tex)).is_ok() {
+                    *slot = tex;
+                }
+            }
+            ring
         }
 
         unsafe fn new(hwnd: HWND, init_w: u32, init_h: u32) -> Option<Self> {
@@ -332,7 +434,34 @@ mod win32_impl {
             let mut context: Option<ID3D11DeviceContext> = None;
             let feature_levels = [D3D_FEATURE_LEVEL_11_0];
 
-            let (ok, label) = if D3D11CreateDevice(
+            // Prefer the exact DXGI adapter owning the primary desktop output (avoids cross-GPU
+            // NVIDIA <-> AMD/Intel PCIe DWM stalls on hybrid laptops!).
+            let primary_adapter = find_primary_desktop_adapter();
+            let (ok, label) = if let Some(ref adapter) = primary_adapter {
+                if D3D11CreateDevice(
+                    Some(adapter),
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .is_ok()
+                {
+                    (true, "d3d11-flip-hw-samegpu")
+                } else {
+                    (false, "none")
+                }
+            } else {
+                (false, "none")
+            };
+
+            let (ok, label) = if ok {
+                (true, label)
+            } else if D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 None,
@@ -374,6 +503,27 @@ mod win32_impl {
             let adapter = dxgi_device.GetAdapter().ok()?;
             let factory: IDXGIFactory2 = adapter.GetParent().ok()?;
 
+            let allow_tearing = factory
+                .cast::<IDXGIFactory5>()
+                .ok()
+                .map(|f5| {
+                    let mut supported: u32 = 0;
+                    f5.CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        (&mut supported as *mut u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    )
+                    .is_ok()
+                        && supported != 0
+                })
+                .unwrap_or(false);
+
+            let swap_flags = if allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+            } else {
+                0
+            };
+
             let buf_w = init_w.max(16);
             let buf_h = init_h.max(16);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -386,26 +536,28 @@ mod win32_impl {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: 0,
+                Flags: swap_flags,
             };
 
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
                 .ok()?;
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-            let staging = Self::create_staging_texture(&device, buf_w, buf_h);
+            let staging = Self::create_staging_ring(&device, buf_w, buf_h);
 
             Some(Self {
                 device,
                 context,
                 swap_chain,
                 staging,
+                staging_idx: 0,
                 buf_w,
                 buf_h,
+                allow_tearing,
                 backend_label: label,
             })
         }
@@ -418,28 +570,30 @@ mod win32_impl {
             }
 
             if fw != self.buf_w || fh != self.buf_h {
-                self.staging = None;
+                self.staging = [None, None, None];
                 self.context.ClearState();
                 self.context.Flush();
+                let resize_flags = if self.allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+                } else {
+                    DXGI_SWAP_CHAIN_FLAG(0)
+                };
                 if self
                     .swap_chain
-                    .ResizeBuffers(
-                        2,
-                        fw,
-                        fh,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                        DXGI_SWAP_CHAIN_FLAG(0),
-                    )
+                    .ResizeBuffers(3, fw, fh, DXGI_FORMAT_B8G8R8A8_UNORM, resize_flags)
                     .is_err()
                 {
                     return false;
                 }
                 self.buf_w = fw;
                 self.buf_h = fh;
-                self.staging = Self::create_staging_texture(&self.device, fw, fh);
+                self.staging_idx = 0;
+                self.staging = Self::create_staging_ring(&self.device, fw, fh);
             }
 
-            let Some(ref staging) = self.staging else {
+            let idx = self.staging_idx;
+            self.staging_idx = (idx + 1) % self.staging.len();
+            let Some(ref staging) = self.staging[idx] else {
                 return false;
             };
             let Ok(back_buffer) = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) else {
@@ -459,17 +613,30 @@ mod win32_impl {
             let src_stride = (fw * 4) as usize;
             let dst_stride = mapped.RowPitch as usize;
             let dst_base = mapped.pData.cast::<u8>();
-            for y in 0..(fh as usize) {
+            if dst_stride == src_stride {
                 std::ptr::copy_nonoverlapping(
-                    frame.bgra.as_ptr().add(y * src_stride),
-                    dst_base.add(y * dst_stride),
-                    src_stride,
+                    frame.bgra.as_ptr(),
+                    dst_base,
+                    src_stride * (fh as usize),
                 );
+            } else {
+                for y in 0..(fh as usize) {
+                    std::ptr::copy_nonoverlapping(
+                        frame.bgra.as_ptr().add(y * src_stride),
+                        dst_base.add(y * dst_stride),
+                        src_stride,
+                    );
+                }
             }
             self.context.Unmap(staging, 0);
 
             self.context.CopyResource(&back_buffer, staging);
-            self.swap_chain.Present(0, DXGI_PRESENT(0)).is_ok()
+            let present_flags = if self.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            self.swap_chain.Present(0, present_flags).is_ok()
         }
     }
 
@@ -573,6 +740,7 @@ mod win32_impl {
             let mut last_zoom_check = std::time::Instant::now()
                 .checked_sub(Duration::from_secs(2))
                 .unwrap_or_else(std::time::Instant::now);
+            let timer = HighResSleepTimer::new();
 
             while prod_handle.is_open()
                 && prod_handle.hwnd() != 0
@@ -587,7 +755,7 @@ mod win32_impl {
                 // Flip-Model (which Zoom's GDI PrintWindow reads as blank) or far off-screen,
                 // switch smoothly to GDI redirection + taskbar-corner parking without stealing focus.
                 if prod_handle.using_d3d11.load(Ordering::SeqCst)
-                    && last_zoom_check.elapsed() >= Duration::from_secs(1)
+                    && last_zoom_check.elapsed() >= Duration::from_secs(2)
                 {
                     last_zoom_check = std::time::Instant::now();
                     if win32_apps::is_zoom_running() {
@@ -606,15 +774,26 @@ mod win32_impl {
                 }
 
                 let started = std::time::Instant::now();
-                if let Some((bgra, w, h)) = crate::render_native_safe_screen_frame(&prod_app) {
+                let rendered = if let Some((bgra, w, h)) =
+                    crate::render_native_safe_screen_frame(&prod_app)
+                {
                     if prod_handle.generation.load(Ordering::SeqCst) == gen {
                         prod_handle.push_frame_shared(bgra, w, h);
                     }
-                }
+                    true
+                } else {
+                    false
+                };
                 let elapsed = started.elapsed();
-                let target = Duration::from_millis(16); // Up to 60 FPS butter-smooth mirror
+                // 120 FPS (8.333ms) pacing with high-res waitable timer so high-refresh monitors
+                // and OBS 120fps stay silky-smooth without oversleeping Windows' 15.6ms default tick!
+                let target = if rendered {
+                    Duration::from_micros(8_333)
+                } else {
+                    Duration::from_millis(4)
+                };
                 if elapsed < target {
-                    std::thread::sleep(target - elapsed);
+                    timer.sleep(target - elapsed);
                 }
             }
         });
@@ -1034,17 +1213,25 @@ mod win32_impl {
             WM_APP_FRAME => {
                 if !ctx_ptr.is_null() {
                     let ctx = &mut *ctx_ptr;
+                    ctx.handle.frame_pending.store(false, Ordering::Release);
                     if let Some(ref mut presenter) = ctx.presenter {
-                        let presented = {
+                        // Clone the Arc cheaply under lock so mutex is never held across GPU Map/Present
+                        let frame_opt = {
                             let guard = ctx
                                 .handle
                                 .latest_frame
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
-                            guard.as_ref().is_some_and(|f| presenter.present_bgra(f))
+                            guard.as_ref().map(|f| NativeFrameBuffer {
+                                bgra: Arc::clone(&f.bgra),
+                                width: f.width,
+                                height: f.height,
+                            })
                         };
-                        if presented {
-                            return LRESULT(0);
+                        if let Some(ref frame) = frame_opt {
+                            if presenter.present_bgra(frame) {
+                                return LRESULT(0);
+                            }
                         }
                     }
                     // GDI DWM-redirected path (Zoom-compatible + WGC-compatible): flush immediately
