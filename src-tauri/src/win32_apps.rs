@@ -908,25 +908,45 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             return BOOL(1);
         }
 
-        // Skip cloaked UWP/background windows
-        let mut cloaked: u32 = 0;
-        let _ = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
-        if cloaked != 0 {
-            return BOOL(1);
-        }
-
+        // Perform all cheap in-process Win32 checks BEFORE calling `DwmGetWindowAttribute`
+        // (which is a synchronous cross-process RPC to `dwm.exe` — filtering early cuts DWM
+        // RPC traffic by ~95%!).
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 || pid == collector.exclude_pid {
             return BOOL(1);
         }
 
+        let is_minimized = IsIconic(hwnd).as_bool();
+        let mut raw_rect = RECT::default();
+        if !is_minimized {
+            if GetWindowRect(hwnd, &mut raw_rect).is_err() {
+                return BOOL(1);
+            }
+            let rw = raw_rect.right - raw_rect.left;
+            let rh = raw_rect.bottom - raw_rect.top;
+            // Even compact Zoom toolbars are >= 120x28; skip hundreds of tiny 0x0/helper windows!
+            if rw < 80 || rh < 28 {
+                return BOOL(1);
+            }
+        } else {
+            let _ = GetWindowRect(hwnd, &mut raw_rect);
+        }
+
         let title_len = GetWindowTextLengthW(hwnd);
+        let is_toolwindow = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+        let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+
+        // Fast-reject untitled minimized/tiny/tool windows before touching DWM or process lookups
+        if title_len <= 0
+            && (is_minimized
+                || is_toolwindow
+                || (raw_rect.right - raw_rect.left) < 200
+                || (raw_rect.bottom - raw_rect.top) < 150)
+        {
+            return BOOL(1);
+        }
+
         let mut window_title = if title_len > 0 {
             let mut title_buf = vec![0u16; (title_len + 1) as usize];
             let written = GetWindowTextW(hwnd, &mut title_buf);
@@ -942,8 +962,7 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             return BOOL(1);
         }
 
-        // Resolve executable name — for Microsoft Store UWP `ApplicationFrameHost.exe`, resolve
-        // the real child `CoreWindow` PID so every Store app gets its true unique process name!
+        // Resolve executable name (cached PID->exe) before DWM RPCs
         let mut effective_pid = pid;
         let mut process_name =
             resolve_process_exe_name(pid).unwrap_or_else(|| String::from("unknown.exe"));
@@ -961,7 +980,6 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
         if (ex_style & WS_EX_LAYERED.0) != 0 {
             let mut alpha: u8 = 255;
             let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-            // Zoom floating toolbars/video strips often use translucent layered alpha (~180-235)
             let min_alpha = if zoom_proc { 80 } else { 240 };
             if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
                 && (flags.0 & LWA_ALPHA.0) != 0
@@ -971,14 +989,9 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             }
         }
 
-        let is_toolwindow = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
-        let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
         let proc_lower = process_name.to_ascii_lowercase();
         let title_lower = window_title.to_ascii_lowercase();
 
-        // Skip generic unowned toolwindows (tray popups, helper bars) unless they are Windows
-        // Shell toasts, Zoom/CptHost floating share bars & popups, app-owned pop-out windows,
-        // or startup splash/updater windows.
         if is_toolwindow
             && !has_owner
             && !zoom_proc
@@ -989,18 +1002,26 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             return BOOL(1);
         }
 
-        // Prefer DWM extended frame bounds for crisp drop-shadow-free redaction boxes
-        let mut rect = RECT::default();
-        let dwm_ok = DwmGetWindowAttribute(
+        // Only now query DWM (`DWMWA_CLOAKED` + `DWMWA_EXTENDED_FRAME_BOUNDS`) for real candidate apps!
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
             hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&mut rect as *mut RECT).cast(),
-            std::mem::size_of::<RECT>() as u32,
-        )
-        .is_ok();
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
 
-        if !dwm_ok {
-            let _ = GetWindowRect(hwnd, &mut rect);
+        let mut rect = raw_rect;
+        if !is_minimized {
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rect as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            );
         }
 
         let win_rect = WindowRect {
@@ -1009,8 +1030,6 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             width: rect.right - rect.left,
             height: rect.bottom - rect.top,
         };
-
-        let is_minimized = IsIconic(hwnd).as_bool();
 
         if zoom_proc {
             let mut cls_buf = [0u16; 128];

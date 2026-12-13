@@ -24,7 +24,6 @@ import type {
   CoverStyle,
   DetectedApp,
   EngineSnapshot,
-  PreviewFrame,
   ProtectionRule,
   ProtectionStrategy,
   RedactionMode,
@@ -89,7 +88,6 @@ function deduplicateApps(apps: DetectedApp[]): DetectedApp[] {
 export function App() {
   const [snapshot, setSnapshot] = useState<EngineSnapshot | null>(null);
   const [audienceView, setAudienceView] = useState(true);
-  const [liveFrame, setLiveFrame] = useState<PreviewFrame | null>(null);
   const [refreshingApps, setRefreshingApps] = useState(false);
   const [recordingFreezeKey, setRecordingFreezeKey] = useState(false);
   const [freezeError, setFreezeError] = useState<string | null>(null);
@@ -158,7 +156,7 @@ export function App() {
     };
   }, []);
 
-  // Poll open desktop applications & live FPS every 1s (paused while hidden/minimized)
+  // Poll open desktop applications & live FPS every 1.2s (paused while hidden/minimized)
   useEffect(() => {
     const id = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
@@ -166,60 +164,9 @@ export function App() {
         .getSnapshot()
         .then((next) => setSnapshot(next))
         .catch(() => {});
-    }, 1000);
+    }, 1200);
     return () => window.clearInterval(id);
   }, []);
-
-  // Self-paced ~24 FPS studio monitor preview while visible (keeps DWM & 120 FPS Safe Screen stutter-free)
-  useEffect(() => {
-    if (!isTauriRuntime()) {
-      return;
-    }
-
-    let cancelled = false;
-    let timerId: number | undefined;
-
-    const scheduleNext = (delayMs: number) => {
-      if (cancelled) return;
-      timerId = window.setTimeout(() => void tick(), delayMs);
-    };
-
-    const tick = async () => {
-      if (cancelled) return;
-      if (document.visibilityState !== "visible") {
-        scheduleNext(300);
-        return;
-      }
-      const started = performance.now();
-      try {
-        const previewWidth = isMaximized ? 960 : 560;
-        const frame = await openscreenBridge.captureSafeFrame(audienceView, previewWidth);
-        if (!cancelled && frame) {
-          setLiveFrame(frame);
-        }
-      } catch {
-        // Ignore transient capture errors
-      }
-      const targetMs = snapshot?.screenFrozen && audienceView ? 950 : 40;
-      const elapsed = performance.now() - started;
-      scheduleNext(Math.max(8, targetMs - elapsed));
-    };
-
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") {
-        if (timerId !== undefined) window.clearTimeout(timerId);
-        void tick();
-      }
-    };
-
-    void tick();
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      cancelled = true;
-      if (timerId !== undefined) window.clearTimeout(timerId);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [audienceView, snapshot?.screenFrozen, isMaximized]);
 
   // Live keyboard listener while recording a custom Freeze keybind
   useEffect(() => {
@@ -487,9 +434,7 @@ export function App() {
           ? "bg-success-soft-foreground"
           : "bg-muted-foreground";
 
-  const effectiveLatencyMs = Math.round(
-    liveFrame?.latencyMs ?? snapshot.latencyMs
-  );
+  const effectiveLatencyMs = Math.round(snapshot.latencyMs);
 
   const headerMeta =
     statusTone === "blackout"
@@ -635,7 +580,7 @@ export function App() {
               panicBlackout={snapshot.panicBlackout}
               screenFrozen={snapshot.screenFrozen}
               audienceView={audienceView}
-              liveFrame={liveFrame}
+              isMaximized={isMaximized}
             />
           </div>
 

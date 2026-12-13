@@ -254,6 +254,23 @@ export const openscreenBridge = {
     return null;
   },
 
+  async captureSafeFrameBinary(
+    audienceView: boolean,
+    maxWidth = 560
+  ): Promise<{ maskedRegions: number; latencyMs: number; jpeg: Uint8Array<ArrayBuffer> } | null> {
+    if (!isTauriRuntime()) return null;
+    const raw = await invoke<ArrayBuffer>("capture_safe_frame_binary", {
+      audienceView,
+      maxWidth,
+    });
+    if (!raw || raw.byteLength <= 8) return null;
+    const view = new DataView(raw);
+    const maskedRegions = view.getUint32(0, true);
+    const latencyMs = view.getUint32(4, true) / 10;
+    const jpeg = new Uint8Array(raw, 8);
+    return { maskedRegions, latencyMs, jpeg };
+  },
+
   async openSafeScreen(): Promise<boolean> {
     if (isTauriRuntime()) {
       return invoke<boolean>("open_safe_screen");

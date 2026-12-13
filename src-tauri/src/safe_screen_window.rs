@@ -75,11 +75,15 @@ impl SafeScreenHandle {
     }
 
     /// Returns only the unoccluded physical portions of `OpenScreen Safe Screen` that are
-    /// actually visible on screen (empty when buried behind Discord/Antigravity) so
-    /// Hall-of-Mirrors cleanup never touches windows in front of Safe Screen.
+    /// actually visible on screen (empty when parked off-screen or buried behind another app) so
+    /// Hall-of-Mirrors cleanup never touches windows in front of Safe Screen or wastes DWM RPCs.
     pub fn visible_rects_for_capture(&self) -> Vec<WindowRect> {
         let hwnd = self.hwnd();
-        if hwnd == 0 || !self.is_open() || self.is_minimized() {
+        if hwnd == 0
+            || !self.is_open()
+            || self.is_minimized()
+            || self.parked.load(Ordering::Relaxed)
+        {
             return Vec::new();
         }
         let Some(rect) = win32_apps::get_window_physical_rect(hwnd) else {
@@ -188,11 +192,12 @@ mod win32_impl {
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIFactory2,
-        IDXGIFactory5, IDXGISwapChain1, DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER,
-        DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-        DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+        IDXGIFactory2, IDXGIFactory5, IDXGIFactory6, IDXGISwapChain1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+        DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
+        DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+        DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
@@ -345,12 +350,33 @@ mod win32_impl {
         }
     }
 
-    /// Finds the DXGI adapter driving the primary desktop output at `(0, 0)` (falling back to the
-    /// first attached desktop output) so `D3D11Presenter` runs on the EXACT same GPU as DWM and
-    /// `DxgiDesktopCapturer` — eliminating cross-GPU PCIe copies & 144Hz DWM stalls on hybrid
-    /// Optimus / AMD+NVIDIA laptops!
+    /// Selects the integrated / low-power GPU that physically drives DWM & the laptop display via
+    /// `IDXGIFactory6::EnumAdapterByGpuPreference(DXGI_GPU_PREFERENCE_MINIMUM_POWER)` (falling back
+    /// to primary desktop output adapter on single-GPU desktops). On NVIDIA Optimus / AMD hybrid
+    /// laptops, this keeps OpenScreen 100% on the iGPU with ZERO cross-GPU PCIe copies and ZERO
+    /// NVIDIA dGPU wake-ups!
     unsafe fn find_primary_desktop_adapter() -> Option<IDXGIAdapter> {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
+            for idx in 0..8u32 {
+                let Ok(adapter) = factory6
+                    .EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                        idx,
+                        DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                    )
+                else {
+                    break;
+                };
+                if let Ok(desc) = adapter.GetDesc1() {
+                    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
+                        if let Ok(base) = adapter.cast::<IDXGIAdapter>() {
+                            return Some(base);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut fallback: Option<IDXGIAdapter> = None;
         for adapter_idx in 0..8u32 {
             let Ok(adapter) = factory.EnumAdapters1(adapter_idx) else {
@@ -451,7 +477,7 @@ mod win32_impl {
                 )
                 .is_ok()
                 {
-                    (true, "d3d11-flip-hw-samegpu")
+                    (true, "d3d11-flip-igpu")
                 } else {
                     (false, "none")
                 }

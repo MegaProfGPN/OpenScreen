@@ -56,6 +56,8 @@ pub struct FpsTracker {
     pub smoothed_fps: f32,
 }
 
+pub type BinaryPreviewCache = Arc<Mutex<Option<(u64, u32, Vec<u8>)>>>;
+
 pub struct AppState {
     pub live: Mutex<bool>,
     pub panic_blackout: Mutex<bool>,
@@ -79,6 +81,9 @@ pub struct AppState {
     pub taskbar_cache: Arc<Mutex<TaskbarButtonCache>>,
     pub cached_audience_frame: Arc<Mutex<Option<CachedFrame>>>,
     pub cached_local_frame: Arc<Mutex<Option<CachedFrame>>>,
+    // Track raw binary preview cache so identical seq skips re-encoding completely!
+    pub cached_audience_bin: BinaryPreviewCache,
+    pub cached_local_bin: BinaryPreviewCache,
     pub latest_audience_raw: Arc<Mutex<Option<LatestRawAudienceFrame>>>,
     pub latest_local_raw: Arc<Mutex<Option<LatestRawAudienceFrame>>>,
     pub audience_frame_seq: std::sync::atomic::AtomicU64,
@@ -114,6 +119,8 @@ impl AppState {
         self.scene_gen.fetch_add(1, Ordering::AcqRel);
         *lock_safe(&self.cached_audience_frame) = None;
         *lock_safe(&self.cached_local_frame) = None;
+        *lock_safe(&self.cached_audience_bin) = None;
+        *lock_safe(&self.cached_local_bin) = None;
         *lock_safe(&self.latest_audience_raw) = None;
         *lock_safe(&self.latest_local_raw) = None;
     }
@@ -143,6 +150,8 @@ impl Default for AppState {
             taskbar_cache: Arc::new(Mutex::new(TaskbarButtonCache::default())),
             cached_audience_frame: Arc::new(Mutex::new(None)),
             cached_local_frame: Arc::new(Mutex::new(None)),
+            cached_audience_bin: Arc::new(Mutex::new(None)),
+            cached_local_bin: Arc::new(Mutex::new(None)),
             latest_audience_raw: Arc::new(Mutex::new(None)),
             latest_local_raw: Arc::new(Mutex::new(None)),
             audience_frame_seq: std::sync::atomic::AtomicU64::new(1),
@@ -502,12 +511,12 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         }
     }
 
-    let started = Instant::now();
     let scene_gen = state.scene_gen.load(Ordering::Acquire);
-    // Event-driven DXGI capture + GPU VideoProcessor downscale FIRST:
+    // Event-driven WGC/DXGI capture + GPU VideoProcessor downscale FIRST:
     // If desktop pixels, cursor, and scene state did not change, skips all window enumeration,
     // redaction, and D3D11 presentation for near-0% idle CPU & zero 144Hz desktop jitter!
     let raw_desktop = capture::capture_primary_desktop_bgra(1280, None, scene_gen, true)?;
+    let started = raw_desktop.work_started;
 
     let detected = if let Some((_, ref post)) = raw_desktop.paired_apps {
         post.clone()
@@ -1177,6 +1186,98 @@ async fn capture_safe_frame(
     Ok(frame)
 }
 
+/// Zero-Base64 binary preview command returning raw `tauri::ipc::Response` bytes:
+/// `[masked_regions: u32 LE, latency_ms_x10: u32 LE, jpeg_bytes...]`.
+/// Eliminates Base64/JSON IPC overhead & Chromium `data:image/jpeg` MemoryCache bloat (~500MB RAM!).
+#[tauri::command]
+async fn capture_safe_frame_binary(
+    state: State<'_, AppState>,
+    audience_view: bool,
+    max_width: Option<u32>,
+) -> Result<tauri::ipc::Response, String> {
+    let target_w = max_width.unwrap_or(560).clamp(480, 960);
+    let live = *lock_safe(&state.live);
+    let panic_blackout = *lock_safe(&state.panic_blackout);
+    let screen_frozen = *lock_safe(&state.screen_frozen);
+
+    if live && !panic_blackout && screen_frozen && audience_view {
+        let mut guard = lock_safe(&state.frozen_state);
+        if let Some(ref mut frozen) = *guard {
+            let _ = capture::refresh_frozen_frame_with_dirty(frozen);
+            if let Some(bytes) = capture::encode_bgra_to_binary_preview(
+                &frozen.bgra,
+                frozen.width,
+                frozen.height,
+                target_w,
+                frozen.masked_regions,
+                0.5,
+            ) {
+                return Ok(tauri::ipc::Response::new(bytes));
+            }
+        }
+    }
+
+    if !audience_view {
+        *lock_safe(&state.last_local_preview_request) = Some(Instant::now());
+    }
+
+    let raw_source_arc = if audience_view {
+        Arc::clone(&state.latest_audience_raw)
+    } else {
+        Arc::clone(&state.latest_local_raw)
+    };
+    let bin_cache_arc = if audience_view {
+        Arc::clone(&state.cached_audience_bin)
+    } else {
+        Arc::clone(&state.cached_local_bin)
+    };
+
+    let shared = {
+        let guard = lock_safe(&raw_source_arc);
+        guard.as_ref().map(|raw| {
+            (
+                raw.seq,
+                Arc::clone(&raw.bgra),
+                raw.width,
+                raw.height,
+                raw.masked_regions,
+                raw.latency_ms,
+            )
+        })
+    };
+
+    if let Some((seq, bgra, w, h, masked_regions, latency_ms)) = shared {
+        {
+            let cache = lock_safe(&bin_cache_arc);
+            if let Some((c_seq, c_w, ref bytes)) = *cache {
+                if c_seq == seq && c_w == target_w {
+                    return Ok(tauri::ipc::Response::new(bytes.clone()));
+                }
+            }
+        }
+        let cache_clone = Arc::clone(&bin_cache_arc);
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            let encoded = capture::encode_bgra_to_binary_preview(
+                &bgra,
+                w,
+                h,
+                target_w,
+                masked_regions,
+                latency_ms,
+            )?;
+            *lock_safe(&cache_clone) = Some((seq, target_w, encoded.clone()));
+            Some(encoded)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(b) = bytes {
+            return Ok(tauri::ipc::Response::new(b));
+        }
+    }
+
+    Ok(tauri::ipc::Response::new(Vec::<u8>::new()))
+}
+
 #[tauri::command]
 fn set_strategy(
     app: AppHandle,
@@ -1566,6 +1667,7 @@ pub fn run() {
             set_rule_mode,
             upsert_rule,
             capture_safe_frame,
+            capture_safe_frame_binary,
             open_safe_screen,
             close_safe_screen,
             get_mcp_config_json,
