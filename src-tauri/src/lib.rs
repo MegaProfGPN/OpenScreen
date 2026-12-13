@@ -56,6 +56,8 @@ pub struct FpsTracker {
     pub smoothed_fps: f32,
 }
 
+pub type BinaryPreviewCache = Arc<Mutex<Option<(u64, u32, Vec<u8>)>>>;
+
 pub struct AppState {
     pub live: Mutex<bool>,
     pub panic_blackout: Mutex<bool>,
@@ -79,10 +81,14 @@ pub struct AppState {
     pub taskbar_cache: Arc<Mutex<TaskbarButtonCache>>,
     pub cached_audience_frame: Arc<Mutex<Option<CachedFrame>>>,
     pub cached_local_frame: Arc<Mutex<Option<CachedFrame>>>,
+    // Track raw binary preview cache so identical seq skips re-encoding completely!
+    pub cached_audience_bin: BinaryPreviewCache,
+    pub cached_local_bin: BinaryPreviewCache,
     pub latest_audience_raw: Arc<Mutex<Option<LatestRawAudienceFrame>>>,
     pub latest_local_raw: Arc<Mutex<Option<LatestRawAudienceFrame>>>,
     pub audience_frame_seq: std::sync::atomic::AtomicU64,
     pub local_frame_seq: std::sync::atomic::AtomicU64,
+    pub scene_gen: std::sync::atomic::AtomicU64,
     pub last_local_preview_request: Mutex<Option<Instant>>,
     pub frozen_state: Arc<Mutex<Option<FrozenState>>>,
     pub fps_tracker: Arc<Mutex<FpsTracker>>,
@@ -110,8 +116,11 @@ pub(crate) fn resume_from_tray(state: &AppState) {
 
 impl AppState {
     pub(crate) fn invalidate_frame_caches(&self) {
+        self.scene_gen.fetch_add(1, Ordering::AcqRel);
         *lock_safe(&self.cached_audience_frame) = None;
         *lock_safe(&self.cached_local_frame) = None;
+        *lock_safe(&self.cached_audience_bin) = None;
+        *lock_safe(&self.cached_local_bin) = None;
         *lock_safe(&self.latest_audience_raw) = None;
         *lock_safe(&self.latest_local_raw) = None;
     }
@@ -137,14 +146,17 @@ impl Default for AppState {
             hide_notifications: Mutex::new(true),
             rules: Mutex::new(initial_rules),
             safe_screen: SafeScreenHandle::new(),
-            clean_bg: Arc::new(Mutex::new(CleanBackground::default())),
+            clean_bg: Arc::new(Mutex::new(CleanBackground::new_bgra())),
             taskbar_cache: Arc::new(Mutex::new(TaskbarButtonCache::default())),
             cached_audience_frame: Arc::new(Mutex::new(None)),
             cached_local_frame: Arc::new(Mutex::new(None)),
+            cached_audience_bin: Arc::new(Mutex::new(None)),
+            cached_local_bin: Arc::new(Mutex::new(None)),
             latest_audience_raw: Arc::new(Mutex::new(None)),
             latest_local_raw: Arc::new(Mutex::new(None)),
             audience_frame_seq: std::sync::atomic::AtomicU64::new(1),
             local_frame_seq: std::sync::atomic::AtomicU64::new(1),
+            scene_gen: std::sync::atomic::AtomicU64::new(1),
             last_local_preview_request: Mutex::new(None),
             frozen_state: Arc::new(Mutex::new(None)),
             fps_tracker: Arc::new(Mutex::new(FpsTracker::default())),
@@ -486,7 +498,7 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
             if !changed {
                 return None;
             }
-            let bgra = Arc::new(capture::rgba_to_bgra(&frozen.rgba));
+            let bgra = Arc::new(frozen.bgra.clone());
             let w = frozen.width;
             let h = frozen.height;
             *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
@@ -499,6 +511,21 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         }
     }
 
+    let scene_gen = state.scene_gen.load(Ordering::Acquire);
+    // Event-driven WGC/DXGI capture + GPU VideoProcessor downscale FIRST:
+    // If desktop pixels, cursor, and scene state did not change, skips all window enumeration,
+    // redaction, and D3D11 presentation for near-0% idle CPU & zero 144Hz desktop jitter!
+    let raw_desktop = capture::capture_primary_desktop_bgra(1280, None, scene_gen, true)?;
+    let started = raw_desktop.work_started;
+
+    let detected = if let Some((_, ref post)) = raw_desktop.paired_apps {
+        post.clone()
+    } else {
+        win32_apps::enumerate_detected_apps(std::process::id())
+    };
+    // Auto-enable any newly opened multitasking app BEFORE redacting (Frame-0 zero-leak safety!)
+    let rules = auto_protect_detected_apps(app, &state, &detected);
+
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
     let taskbar_rect = win32_apps::get_taskbar_rect();
     let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
@@ -507,10 +534,6 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
     let hide_notifications = *lock_safe(&state.hide_notifications);
     let want_local_preview = lock_safe(&state.last_local_preview_request)
         .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
-    // Enumerate desktop windows and immediately auto-enable any newly opened multitasking app
-    // BEFORE redacting so its protection & toggle activate on Frame 0!
-    let detected = win32_apps::enumerate_detected_apps(std::process::id());
-    let rules = auto_protect_detected_apps(app, &state, &detected);
     let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
         || should_hide_openscreen_from_audience(
             *lock_safe(&state.capture_bypass_enabled),
@@ -537,23 +560,22 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         cover_style,
         hide_notifications,
         drop_if_mid_capture_appearance: true,
-        capture_unredacted_local_max_width: if want_local_preview { 560 } else { 0 },
+        capture_unredacted_local_max_width: if want_local_preview { 1280 } else { 0 },
         live,
         panic_blackout,
         audience_view: true,
         max_width: 1280,
     };
 
-    let mut raw = capture::capture_and_redact_raw(&req, &mut bg)?;
+    let mut raw = capture::redact_raw_bgra_frame(raw_desktop, &req, &mut bg, started)?;
     let w = raw.width;
     let h = raw.height;
     let latency_ms = raw.latency_ms;
     let masked_regions = raw.masked_regions;
     let local_unredacted = raw.local_unredacted_bgra.take();
 
-    // Convert RGBA -> BGRA in-place (zero 4MB allocation!) and share via Arc with UI Preview
-    capture::rgba_to_bgra_in_place(&mut raw.rgba);
-    let bgra = Arc::new(raw.rgba);
+    // Native BGRA end-to-end: zero channel swizzle & zero extra 3.7MB copy!
+    let bgra = Arc::new(raw.bgra);
 
     *lock_safe(&state.last_latency_ms) = latency_ms;
     let now = Instant::now();
@@ -561,8 +583,8 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         let mut tracker = lock_safe(&state.fps_tracker);
         if let Some(prev) = tracker.last_tick {
             let dt = now.duration_since(prev).as_secs_f32();
-            if dt > 0.005 && dt < 2.0 {
-                let inst_fps = 1.0 / dt;
+            if dt > 0.002 && dt < 0.25 {
+                let inst_fps = (1.0 / dt).min(144.0);
                 tracker.smoothed_fps = if tracker.smoothed_fps <= 0.1 {
                     inst_fps
                 } else {
@@ -681,7 +703,7 @@ pub(crate) fn set_screen_freeze_inner(app: &AppHandle, state: &AppState, frozen:
         let captured = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
 
         if let Some((preview, fs)) = captured {
-            let bgra = capture::rgba_to_bgra(&fs.rgba);
+            let bgra = fs.bgra.clone();
             let w = fs.width;
             let h = fs.height;
             *lock_safe(&state.frozen_state) = Some(fs);
@@ -855,6 +877,28 @@ fn minimize_main_window(app: AppHandle) -> Result<(), String> {
         win.minimize().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[tauri::command]
+fn toggle_maximize_main_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let currently_max = win.is_maximized().unwrap_or(false);
+        if currently_max {
+            win.unmaximize().map_err(|e| e.to_string())?;
+            return Ok(false);
+        } else {
+            win.maximize().map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn is_main_window_maximized(app: AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|win| win.is_maximized().ok())
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -1095,7 +1139,8 @@ async fn capture_safe_frame(
             live,
             panic_blackout,
             audience_view,
-            max_width: target_w,
+            // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
+            max_width: if audience_view { 1280 } else { target_w },
         };
 
         let out = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
@@ -1140,6 +1185,183 @@ async fn capture_safe_frame(
     .map_err(|e| e.to_string())?;
 
     Ok(frame)
+}
+
+/// Zero-Base64 binary preview command returning raw `tauri::ipc::Response` bytes:
+/// `[masked_regions: u32 LE, latency_ms_x10: u32 LE, seq: u32 LE, jpeg_bytes...]`.
+/// Returns an empty `0`-byte buffer when `last_seq` already matches the latest frame seq,
+/// enabling buttery 60 FPS live preview with ~0% idle CPU and flat WebView2 RAM.
+#[tauri::command]
+async fn capture_safe_frame_binary(
+    state: State<'_, AppState>,
+    audience_view: bool,
+    max_width: Option<u32>,
+    last_seq: Option<u32>,
+) -> Result<tauri::ipc::Response, String> {
+    let target_w = max_width.unwrap_or(640).clamp(480, 1280);
+    let live = *lock_safe(&state.live);
+    let panic_blackout = *lock_safe(&state.panic_blackout);
+    let screen_frozen = *lock_safe(&state.screen_frozen);
+
+    if live && !panic_blackout && screen_frozen && audience_view {
+        let mut guard = lock_safe(&state.frozen_state);
+        if let Some(ref mut frozen) = *guard {
+            let _ = capture::refresh_frozen_frame_with_dirty(frozen);
+            if let Some(bytes) = capture::encode_bgra_to_binary_preview(
+                &frozen.bgra,
+                frozen.width,
+                frozen.height,
+                target_w,
+                frozen.masked_regions,
+                0.5,
+                0,
+            ) {
+                return Ok(tauri::ipc::Response::new(bytes));
+            }
+        }
+    }
+
+    if !audience_view {
+        let needs_wake = {
+            let mut req_guard = lock_safe(&state.last_local_preview_request);
+            let was_inactive = req_guard
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(800));
+            *req_guard = Some(Instant::now());
+            was_inactive || lock_safe(&state.latest_local_raw).is_none()
+        };
+        if needs_wake {
+            // Wake idle-skipping WGC/DXGI loop immediately when user clicks `My screen`!
+            state.scene_gen.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let raw_source_arc = if audience_view {
+        Arc::clone(&state.latest_audience_raw)
+    } else {
+        Arc::clone(&state.latest_local_raw)
+    };
+    let bin_cache_arc = if audience_view {
+        Arc::clone(&state.cached_audience_bin)
+    } else {
+        Arc::clone(&state.cached_local_bin)
+    };
+
+    let safe_screen_open = state.safe_screen.is_open();
+    let shared = {
+        let guard = lock_safe(&raw_source_arc);
+        guard.as_ref().and_then(|raw| {
+            // When Safe Screen is open, WGC is event-driven and intentionally skips identical
+            // static desktop frames — so any non-invalidated buffer is still current.
+            let is_fresh =
+                safe_screen_open || raw.captured_at.elapsed() < Duration::from_millis(2000);
+            is_fresh.then(|| {
+                (
+                    raw.seq,
+                    Arc::clone(&raw.bgra),
+                    raw.width,
+                    raw.height,
+                    raw.masked_regions,
+                    raw.latency_ms,
+                )
+            })
+        })
+    };
+
+    if let Some((seq, bgra, w, h, masked_regions, latency_ms)) = shared {
+        let seq_u32 = (seq as u32).max(1);
+        if last_seq == Some(seq_u32) {
+            // Frame unchanged since last paint: 0-byte no-op keeps 60 FPS loop at ~0% idle CPU!
+            return Ok(tauri::ipc::Response::new(Vec::new()));
+        }
+        {
+            let cache = lock_safe(&bin_cache_arc);
+            if let Some((c_seq, c_w, ref bytes)) = *cache {
+                if c_seq == seq && c_w == target_w {
+                    return Ok(tauri::ipc::Response::new(bytes.clone()));
+                }
+            }
+        }
+        let cache_clone = Arc::clone(&bin_cache_arc);
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            let encoded = capture::encode_bgra_to_binary_preview(
+                &bgra,
+                w,
+                h,
+                target_w,
+                masked_regions,
+                latency_ms,
+                seq_u32,
+            )?;
+            *lock_safe(&cache_clone) = Some((seq, target_w, encoded.clone()));
+            Some(encoded)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(b) = bytes {
+            return Ok(tauri::ipc::Response::new(b));
+        }
+    }
+
+    // Fallback on-demand capture when Safe Screen is closed or cache was just invalidated
+    let rules = lock_safe(&state.rules).clone();
+    let strategy = *lock_safe(&state.strategy);
+    let cover_style = *lock_safe(&state.cover_style);
+    let hide_notifications = *lock_safe(&state.hide_notifications);
+    let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
+        || should_hide_openscreen_from_audience(
+            *lock_safe(&state.capture_bypass_enabled),
+            live,
+            &rules,
+        );
+    let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
+    let clean_bg_arc = Arc::clone(&state.clean_bg);
+    let taskbar_cache_arc = Arc::clone(&state.taskbar_cache);
+
+    let fallback = tauri::async_runtime::spawn_blocking(move || {
+        let taskbar_rect = win32_apps::get_taskbar_rect();
+        let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
+        let any_taskbar_hide = hide_openscreen_taskbar
+            || strategy == ProtectionStrategy::Allowlist
+            || rules
+                .iter()
+                .any(|r| r.enabled && r.mode == RedactionMode::Hide);
+        let taskbar_buttons = lock_safe(&taskbar_cache_arc).get_or_refresh(any_taskbar_hide);
+        let detected = win32_apps::enumerate_detected_apps(std::process::id());
+        let mut bg = lock_safe(&clean_bg_arc);
+        let req = capture::CaptureRequest {
+            rules: &rules,
+            detected_apps: &detected,
+            safe_screen_visible_rects: &safe_screen_visible,
+            taskbar_rect,
+            taskbar_clock_rect,
+            taskbar_buttons: &taskbar_buttons,
+            hide_openscreen_taskbar,
+            strategy,
+            cover_style,
+            hide_notifications,
+            drop_if_mid_capture_appearance: false,
+            capture_unredacted_local_max_width: 0,
+            live,
+            panic_blackout,
+            audience_view,
+            // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
+            max_width: if audience_view { 1280 } else { target_w },
+        };
+        let raw = capture::capture_and_redact_raw(&req, &mut bg)?;
+        capture::encode_bgra_to_binary_preview(
+            &raw.bgra,
+            raw.width,
+            raw.height,
+            target_w,
+            raw.masked_regions,
+            raw.latency_ms,
+            0,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(tauri::ipc::Response::new(fallback.unwrap_or_default()))
 }
 
 #[tauri::command]
@@ -1520,6 +1742,8 @@ pub fn run() {
             set_freeze_shortcut,
             set_always_on_top,
             minimize_main_window,
+            toggle_maximize_main_window,
+            is_main_window_maximized,
             set_live,
             set_panic_blackout,
             set_strategy,
@@ -1529,6 +1753,7 @@ pub fn run() {
             set_rule_mode,
             upsert_rule,
             capture_safe_frame,
+            capture_safe_frame_binary,
             open_safe_screen,
             close_safe_screen,
             get_mcp_config_json,

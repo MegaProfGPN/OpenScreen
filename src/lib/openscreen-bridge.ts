@@ -155,6 +155,20 @@ export const openscreenBridge = {
     }
   },
 
+  async toggleMaximizeMainWindow(): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("toggle_maximize_main_window");
+    }
+    return false;
+  },
+
+  async isMainWindowMaximized(): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("is_main_window_maximized");
+    }
+    return false;
+  },
+
   async setLive(live: boolean): Promise<boolean> {
     if (isTauriRuntime()) {
       return invoke<boolean>("set_live", { live });
@@ -238,6 +252,50 @@ export const openscreenBridge = {
       });
     }
     return null;
+  },
+
+  async captureSafeFrameBinary(
+    audienceView: boolean,
+    maxWidth = 640,
+    lastSeq = 0
+  ): Promise<
+    | { unchanged: true }
+    | {
+        unchanged: false;
+        maskedRegions: number;
+        latencyMs: number;
+        seq: number;
+        jpeg: Uint8Array<ArrayBuffer>;
+      }
+    | null
+  > {
+    if (!isTauriRuntime()) return null;
+    const raw = await invoke<ArrayBuffer | ArrayBufferView | number[]>(
+      "capture_safe_frame_binary",
+      {
+        audienceView,
+        maxWidth,
+        lastSeq: lastSeq > 0 ? lastSeq : null,
+      }
+    );
+    if (!raw) return null;
+    const bytes: Uint8Array<ArrayBuffer> | null =
+      raw instanceof ArrayBuffer
+        ? new Uint8Array(raw)
+        : ArrayBuffer.isView(raw)
+          ? new Uint8Array(raw.buffer as ArrayBuffer, raw.byteOffset, raw.byteLength)
+          : Array.isArray(raw)
+            ? new Uint8Array(raw)
+            : null;
+    if (!bytes) return null;
+    if (bytes.byteLength === 0) return { unchanged: true };
+    if (bytes.byteLength <= 12) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const maskedRegions = view.getUint32(0, true);
+    const latencyMs = view.getUint32(4, true) / 10;
+    const seq = view.getUint32(8, true);
+    const jpeg = bytes.subarray(12);
+    return { unchanged: false, maskedRegions, latencyMs, seq, jpeg };
   },
 
   async openSafeScreen(): Promise<boolean> {

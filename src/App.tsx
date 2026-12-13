@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { PipMiniMonitor } from "@/components/PipMiniMonitor";
 import { TablerIcon } from "@/components/TablerIcon";
@@ -24,7 +24,6 @@ import type {
   CoverStyle,
   DetectedApp,
   EngineSnapshot,
-  PreviewFrame,
   ProtectionRule,
   ProtectionStrategy,
   RedactionMode,
@@ -89,11 +88,27 @@ function deduplicateApps(apps: DetectedApp[]): DetectedApp[] {
 export function App() {
   const [snapshot, setSnapshot] = useState<EngineSnapshot | null>(null);
   const [audienceView, setAudienceView] = useState(true);
-  const [liveFrame, setLiveFrame] = useState<PreviewFrame | null>(null);
   const [refreshingApps, setRefreshingApps] = useState(false);
   const [recordingFreezeKey, setRecordingFreezeKey] = useState(false);
   const [freezeError, setFreezeError] = useState<string | null>(null);
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [previewExpanded, setPreviewExpanded] = useState(false);
   const lastModeByAppRef = useRef<Record<string, RedactionMode>>({});
+
+  const handleTogglePreviewExpand = useCallback(() => {
+    setPreviewExpanded((prev) => !prev);
+  }, []);
+
+  useEffect(() => {
+    if (!previewExpanded || recordingFreezeKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPreviewExpanded(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewExpanded, recordingFreezeKey]);
 
   const refreshSnapshot = async () => {
     const next = await openscreenBridge.getSnapshot();
@@ -135,66 +150,39 @@ export function App() {
     };
   }, []);
 
-  // Poll open desktop applications & live FPS every 1s
+  // Track window maximize/restore state (button click, double-click header, Win+Up/Down)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    const syncMax = () => {
+      openscreenBridge
+        .isMainWindowMaximized()
+        .then((v) => {
+          if (active) setIsMaximized(v);
+        })
+        .catch(() => {});
+    };
+    syncMax();
+    const unlistenPromise = getCurrentWindow().onResized(() => {
+      syncMax();
+    });
+    return () => {
+      active = false;
+      unlistenPromise.then((u) => u()).catch(() => {});
+    };
+  }, []);
+
+  // Poll open desktop applications & live FPS every 1.2s (paused while hidden/minimized)
   useEffect(() => {
     const id = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
       openscreenBridge
         .getSnapshot()
         .then((next) => setSnapshot(next))
         .catch(() => {});
-    }, 1000);
+    }, 1200);
     return () => window.clearInterval(id);
   }, []);
-
-  // Self-paced ~30 FPS live studio monitor loop while visible (zero IPC pileup, pauses when hidden)
-  useEffect(() => {
-    if (!isTauriRuntime()) {
-      return;
-    }
-
-    let cancelled = false;
-    let timerId: number | undefined;
-
-    const scheduleNext = (delayMs: number) => {
-      if (cancelled) return;
-      timerId = window.setTimeout(() => void tick(), delayMs);
-    };
-
-    const tick = async () => {
-      if (cancelled) return;
-      if (document.visibilityState !== "visible") {
-        scheduleNext(300);
-        return;
-      }
-      const started = performance.now();
-      try {
-        const frame = await openscreenBridge.captureSafeFrame(audienceView, 560);
-        if (!cancelled && frame) {
-          setLiveFrame(frame);
-        }
-      } catch {
-        // Ignore transient capture errors
-      }
-      const targetMs = snapshot?.screenFrozen && audienceView ? 950 : 33;
-      const elapsed = performance.now() - started;
-      scheduleNext(Math.max(4, targetMs - elapsed));
-    };
-
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") {
-        if (timerId !== undefined) window.clearTimeout(timerId);
-        void tick();
-      }
-    };
-
-    void tick();
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      cancelled = true;
-      if (timerId !== undefined) window.clearTimeout(timerId);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [audienceView, snapshot?.screenFrozen]);
 
   // Live keyboard listener while recording a custom Freeze keybind
   useEffect(() => {
@@ -424,6 +412,11 @@ export function App() {
     await openscreenBridge.minimizeMainWindow();
   };
 
+  const handleToggleMaximize = async () => {
+    const next = await openscreenBridge.toggleMaximizeMainWindow();
+    setIsMaximized(next);
+  };
+
   const handleClose = async () => {
     if (isTauriRuntime()) {
       await getCurrentWindow().close();
@@ -457,9 +450,7 @@ export function App() {
           ? "bg-success-soft-foreground"
           : "bg-muted-foreground";
 
-  const effectiveLatencyMs = Math.round(
-    liveFrame?.latencyMs ?? snapshot.latencyMs
-  );
+  const effectiveLatencyMs = Math.round(snapshot.latencyMs);
 
   const headerMeta =
     statusTone === "blackout"
@@ -495,6 +486,10 @@ export function App() {
       {/* Studio Header (52px) */}
       <header
         data-tauri-drag-region
+        onDoubleClick={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return;
+          void handleToggleMaximize();
+        }}
         className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border px-5"
       >
         <div
@@ -550,9 +545,20 @@ export function App() {
               type="button"
               onClick={handleMinimize}
               aria-label="Minimize window"
+              title="Minimize window"
               className="flex size-7 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
             >
               <TablerIcon name="minus" size={15} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleToggleMaximize()}
+              aria-label={isMaximized ? "Restore window" : "Expand window"}
+              title={isMaximized ? "Restore window" : "Expand window"}
+              className="flex size-7 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
+            >
+              <TablerIcon name={isMaximized ? "restore" : "expand"} size={15} />
             </button>
 
             <button
@@ -569,10 +575,22 @@ export function App() {
       </header>
 
       {/* Broadcast Studio 2-Pane Body (56% Monitor + Controls | 44% Open Applications) */}
-      <main className="grid min-h-0 flex-1 grid-cols-[minmax(0,1.28fr)_minmax(0,1fr)] divide-x divide-border overflow-hidden">
+      <main
+        className={cn(
+          "grid min-h-0 flex-1 overflow-hidden",
+          previewExpanded
+            ? "grid-cols-1"
+            : "grid-cols-[minmax(0,1.28fr)_minmax(0,1fr)] divide-x divide-border"
+        )}
+      >
         {/* Left Studio Pane: Large Live Monitor + 3 Spacious Control Cards */}
-        <section className="flex min-h-0 flex-col justify-between gap-4 bg-background/55 p-5">
-          <div className="flex min-h-0 flex-col gap-3">
+        <section
+          className={cn(
+            "flex min-h-0 flex-col justify-between bg-background/55",
+            previewExpanded ? "gap-3 p-3.5" : "gap-4 p-5"
+          )}
+        >
+          <div className="flex min-h-0 flex-1 flex-col gap-3">
             <div className="flex items-center justify-between gap-3">
               <SegmentedControl
                 size="sm"
@@ -590,12 +608,15 @@ export function App() {
               panicBlackout={snapshot.panicBlackout}
               screenFrozen={snapshot.screenFrozen}
               audienceView={audienceView}
-              liveFrame={liveFrame}
+              isMaximized={isMaximized}
+              isExpanded={previewExpanded}
+              onToggleExpand={handleTogglePreviewExpand}
             />
           </div>
 
           {/* 3-Up Spacious Safety Control Cards */}
-          <div className="grid shrink-0 grid-cols-3 gap-2.5">
+          {!previewExpanded && (
+            <div className="grid shrink-0 grid-cols-3 gap-2.5">
             {/* Freeze screen */}
             <div className="flex flex-col justify-between gap-2.5 rounded-[10px] border border-border bg-surface p-3">
               <div className="flex items-center justify-between gap-2">
@@ -747,11 +768,13 @@ export function App() {
                 </div>
               </div>
             </div>
-          </div>
+            </div>
+          )}
         </section>
 
         {/* Right Pane: Spacious Open Applications Card List */}
-        <section className="flex min-h-0 flex-col p-5">
+        {!previewExpanded && (
+          <section className="flex min-h-0 flex-col p-5">
           <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <h2 className="text-xs font-medium text-secondary-foreground">
@@ -984,7 +1007,8 @@ export function App() {
               })}
             </div>
           )}
-        </section>
+          </section>
+        )}
       </main>
 
       {/* Quiet Footer Bar (38px) */}

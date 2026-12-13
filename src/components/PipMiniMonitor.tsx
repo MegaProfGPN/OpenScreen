@@ -1,34 +1,162 @@
+import { memo, useEffect, useRef, useState } from "react";
 import { TablerIcon } from "@/components/TablerIcon";
 import { Spinner } from "@/components/ui/spinner";
+import { isTauriRuntime, openscreenBridge } from "@/lib/openscreen-bridge";
 import { cn } from "@/lib/utils";
-import type { PreviewFrame } from "@/types/openscreen";
 
 interface PipMiniMonitorProps {
   live: boolean;
   panicBlackout: boolean;
   screenFrozen?: boolean;
   audienceView: boolean;
-  liveFrame: PreviewFrame | null;
+  isMaximized?: boolean;
+  isExpanded?: boolean;
+  onToggleExpand?: () => void;
 }
 
-export function PipMiniMonitor({
+/**
+ * Isolated zero-leak studio monitor rendered directly onto an HTML5 `<canvas>` from raw binary
+ * JPEG IPC bytes via `createImageBitmap(blob)` + immediate `bitmap.close()`.
+ * - Never triggers root `App` re-renders.
+ * - Zero Chromium `data:image/jpeg;base64` MemoryCache bloat (keeps WebView2 RAM flat).
+ * - Smooth 60 FPS when focused (10 FPS unfocused, 0 FPS minimized/hidden) with `lastSeq`
+ *   zero-byte short-circuiting so static desktops use ~0% CPU.
+ */
+export const PipMiniMonitor = memo(function PipMiniMonitor({
   live,
   panicBlackout,
   screenFrozen = false,
   audienceView,
-  liveFrame,
+  isMaximized = false,
+  isExpanded = false,
+  onToggleExpand,
 }: PipMiniMonitorProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [hasFrame, setHasFrame] = useState(false);
+  const [maskedRegions, setMaskedRegions] = useState(0);
   const isFrozenView = Boolean(screenFrozen && audienceView && !panicBlackout);
 
-  if (liveFrame?.dataUrl) {
-    return (
-      <div className="relative aspect-[16/9] max-h-full w-full overflow-hidden rounded-[10px] border border-foreground/10 bg-background select-none">
-        <img
-          src={liveFrame.dataUrl}
-          alt={audienceView ? "Audience Safe Screen output" : "Local display"}
-          className="h-full w-full bg-background object-contain"
-          draggable={false}
-        />
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+
+    let cancelled = false;
+    let timerId: number | undefined;
+    let rafId: number | undefined;
+    let windowFocused = document.hasFocus();
+    let gotFirstFrame = false;
+    let lastSeq = 0;
+
+    const previewWidth =
+      isExpanded && isMaximized ? 1280 : isExpanded || isMaximized ? 1024 : 640;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      if (delayMs <= 16 && windowFocused && !screenFrozen) {
+        rafId = window.requestAnimationFrame(() => void tick());
+      } else {
+        timerId = window.setTimeout(() => void tick(), delayMs);
+      }
+    };
+
+    const tick = async () => {
+      if (cancelled) return;
+      if (document.visibilityState !== "visible") {
+        scheduleNext(400);
+        return;
+      }
+
+      const started = performance.now();
+      try {
+        const packet = await openscreenBridge.captureSafeFrameBinary(
+          audienceView,
+          previewWidth,
+          lastSeq
+        );
+        if (!cancelled && packet && !packet.unchanged && packet.jpeg.byteLength > 0) {
+          const blob = new Blob([packet.jpeg], { type: "image/jpeg" });
+          const bitmap = await createImageBitmap(blob);
+          const canvas = canvasRef.current;
+          if (!cancelled && canvas) {
+            if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+              canvas.width = bitmap.width;
+              canvas.height = bitmap.height;
+            }
+            const ctx = canvas.getContext("2d", { alpha: false });
+            if (ctx) {
+              ctx.drawImage(bitmap, 0, 0);
+            }
+            lastSeq = packet.seq;
+            gotFirstFrame = true;
+            setHasFrame((prev) => (prev ? prev : true));
+            setMaskedRegions((prev) =>
+              prev === packet.maskedRegions ? prev : packet.maskedRegions
+            );
+          }
+          // Release decoded image memory immediately so WebView2 never bloats!
+          bitmap.close();
+        }
+      } catch {
+        // Ignore transient decode/IPC errors
+      }
+
+      // Smooth 60 FPS focused (16ms), 10 FPS unfocused (100ms), 1 FPS frozen
+      const targetMs = !gotFirstFrame
+        ? 32
+        : screenFrozen && audienceView
+          ? 950
+          : windowFocused
+            ? 16
+            : 100;
+      const elapsed = performance.now() - started;
+      scheduleNext(Math.max(8, targetMs - elapsed));
+    };
+
+    const wakeNow = () => {
+      if (document.visibilityState === "visible") {
+        if (timerId !== undefined) window.clearTimeout(timerId);
+        if (rafId !== undefined) window.cancelAnimationFrame(rafId);
+        void tick();
+      }
+    };
+
+    const onFocus = () => {
+      windowFocused = true;
+      wakeNow();
+    };
+    const onBlur = () => {
+      windowFocused = false;
+    };
+
+    void tick();
+    document.addEventListener("visibilitychange", wakeNow);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+      if (rafId !== undefined) window.cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", wakeNow);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [audienceView, screenFrozen, isMaximized, isExpanded]);
+
+  return (
+    <div
+      onDoubleClick={onToggleExpand}
+      className="group relative flex min-h-0 w-full flex-1 flex-col items-center justify-center overflow-hidden rounded-[10px] border border-foreground/10 bg-background select-none"
+    >
+      <canvas
+        ref={canvasRef}
+        aria-label={audienceView ? "Audience Safe Screen output" : "Local display"}
+        className={cn(
+          "h-full w-full bg-background object-contain",
+          !hasFrame && "hidden"
+        )}
+      />
+
+      {hasFrame ? (
         <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1.5 rounded-[6px] border border-foreground/10 bg-background/85 px-2 py-0.5 text-[11px] text-foreground backdrop-blur-xs">
           <span
             className={cn(
@@ -47,30 +175,50 @@ export function PipMiniMonitor({
               ? "Blackout"
               : isFrozenView
                 ? "Frozen · clock live"
-                : `${audienceView ? "Audience" : "My screen"} · ${liveFrame.maskedRegions} protected`}
+                : `${audienceView ? "Audience" : "My screen"} · ${maskedRegions} protected`}
           </span>
         </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="relative flex aspect-[16/9] max-h-full w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-[10px] border border-foreground/10 bg-background px-4 text-center select-none">
-      {panicBlackout && audienceView ? (
-        <>
-          <TablerIcon name="eyeOff" size={18} className="text-muted-foreground" />
-          <p className="text-xs font-medium text-foreground">
-            Audience output blacked out
-          </p>
-        </>
       ) : (
-        <>
-          <Spinner size="sm" />
-          <p className="text-xs text-muted-foreground">
-            Capturing {audienceView ? "audience" : "local"} preview
-          </p>
-        </>
+        <div className="flex flex-col items-center justify-center gap-2 px-4 text-center">
+          {panicBlackout && audienceView ? (
+            <>
+              <TablerIcon name="eyeOff" size={18} className="text-muted-foreground" />
+              <p className="text-xs font-medium text-foreground">
+                Audience output blacked out
+              </p>
+            </>
+          ) : (
+            <>
+              <Spinner size="sm" />
+              <p className="text-xs text-muted-foreground">
+                Capturing {audienceView ? "audience" : "local"} preview
+              </p>
+            </>
+          )}
+        </div>
+      )}
+
+      {onToggleExpand && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleExpand();
+          }}
+          aria-label={isExpanded ? "Shrink preview" : "Expand preview"}
+          title={
+            isExpanded
+              ? "Perkecil layar preview (Esc)"
+              : "Perbesar layar preview (Double-click)"
+          }
+          className={cn(
+            "absolute right-2.5 bottom-2.5 flex size-8 items-center justify-center rounded-[8px] border border-foreground/15 bg-background/80 text-foreground/90 shadow-sm backdrop-blur-xs transition-all duration-fast hover:scale-105 hover:bg-background hover:text-foreground",
+            !isExpanded && "opacity-85 group-hover:opacity-100"
+          )}
+        >
+          <TablerIcon name={isExpanded ? "restore" : "expand"} size={17} stroke={2} />
+        </button>
       )}
     </div>
   );
-}
+});
