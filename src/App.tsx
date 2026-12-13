@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { PipMiniMonitor } from "@/components/PipMiniMonitor";
 import { TablerIcon } from "@/components/TablerIcon";
@@ -92,7 +92,23 @@ export function App() {
   const [recordingFreezeKey, setRecordingFreezeKey] = useState(false);
   const [freezeError, setFreezeError] = useState<string | null>(null);
   const [isMaximized, setIsMaximized] = useState(false);
+  const [previewExpanded, setPreviewExpanded] = useState(false);
   const lastModeByAppRef = useRef<Record<string, RedactionMode>>({});
+
+  const handleTogglePreviewExpand = useCallback(() => {
+    setPreviewExpanded((prev) => !prev);
+  }, []);
+
+  useEffect(() => {
+    if (!previewExpanded || recordingFreezeKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPreviewExpanded(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewExpanded, recordingFreezeKey]);
 
   const refreshSnapshot = async () => {
     const next = await openscreenBridge.getSnapshot();
@@ -559,9 +575,21 @@ export function App() {
       </header>
 
       {/* Broadcast Studio 2-Pane Body (56% Monitor + Controls | 44% Open Applications) */}
-      <main className="grid min-h-0 flex-1 grid-cols-[minmax(0,1.28fr)_minmax(0,1fr)] divide-x divide-border overflow-hidden">
+      <main
+        className={cn(
+          "grid min-h-0 flex-1 overflow-hidden",
+          previewExpanded
+            ? "grid-cols-1"
+            : "grid-cols-[minmax(0,1.28fr)_minmax(0,1fr)] divide-x divide-border"
+        )}
+      >
         {/* Left Studio Pane: Large Live Monitor + 3 Spacious Control Cards */}
-        <section className="flex min-h-0 flex-col justify-between gap-4 bg-background/55 p-5">
+        <section
+          className={cn(
+            "flex min-h-0 flex-col justify-between bg-background/55",
+            previewExpanded ? "gap-3 p-3.5" : "gap-4 p-5"
+          )}
+        >
           <div className="flex min-h-0 flex-1 flex-col gap-3">
             <div className="flex items-center justify-between gap-3">
               <SegmentedControl
@@ -581,11 +609,14 @@ export function App() {
               screenFrozen={snapshot.screenFrozen}
               audienceView={audienceView}
               isMaximized={isMaximized}
+              isExpanded={previewExpanded}
+              onToggleExpand={handleTogglePreviewExpand}
             />
           </div>
 
           {/* 3-Up Spacious Safety Control Cards */}
-          <div className="grid shrink-0 grid-cols-3 gap-2.5">
+          {!previewExpanded && (
+            <div className="grid shrink-0 grid-cols-3 gap-2.5">
             {/* Freeze screen */}
             <div className="flex flex-col justify-between gap-2.5 rounded-[10px] border border-border bg-surface p-3">
               <div className="flex items-center justify-between gap-2">
@@ -737,11 +768,13 @@ export function App() {
                 </div>
               </div>
             </div>
-          </div>
+            </div>
+          )}
         </section>
 
         {/* Right Pane: Spacious Open Applications Card List */}
-        <section className="flex min-h-0 flex-col p-5">
+        {!previewExpanded && (
+          <section className="flex min-h-0 flex-col p-5">
           <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <h2 className="text-xs font-medium text-secondary-foreground">
@@ -974,7 +1007,8 @@ export function App() {
               })}
             </div>
           )}
-        </section>
+          </section>
+        )}
       </main>
 
       {/* Quiet Footer Bar (38px) */}

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "openscreen";
-pub const SERVER_VERSION: &str = "0.3.1";
+pub const SERVER_VERSION: &str = "4.0.0";
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {

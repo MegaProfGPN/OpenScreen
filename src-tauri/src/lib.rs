@@ -560,7 +560,7 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         cover_style,
         hide_notifications,
         drop_if_mid_capture_appearance: true,
-        capture_unredacted_local_max_width: if want_local_preview { 560 } else { 0 },
+        capture_unredacted_local_max_width: if want_local_preview { 1280 } else { 0 },
         live,
         panic_blackout,
         audience_view: true,
@@ -1139,7 +1139,8 @@ async fn capture_safe_frame(
             live,
             panic_blackout,
             audience_view,
-            max_width: target_w,
+            // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
+            max_width: if audience_view { 1280 } else { target_w },
         };
 
         let out = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
@@ -1187,15 +1188,17 @@ async fn capture_safe_frame(
 }
 
 /// Zero-Base64 binary preview command returning raw `tauri::ipc::Response` bytes:
-/// `[masked_regions: u32 LE, latency_ms_x10: u32 LE, jpeg_bytes...]`.
-/// Eliminates Base64/JSON IPC overhead & Chromium `data:image/jpeg` MemoryCache bloat (~500MB RAM!).
+/// `[masked_regions: u32 LE, latency_ms_x10: u32 LE, seq: u32 LE, jpeg_bytes...]`.
+/// Returns an empty `0`-byte buffer when `last_seq` already matches the latest frame seq,
+/// enabling buttery 60 FPS live preview with ~0% idle CPU and flat WebView2 RAM.
 #[tauri::command]
 async fn capture_safe_frame_binary(
     state: State<'_, AppState>,
     audience_view: bool,
     max_width: Option<u32>,
+    last_seq: Option<u32>,
 ) -> Result<tauri::ipc::Response, String> {
-    let target_w = max_width.unwrap_or(560).clamp(480, 960);
+    let target_w = max_width.unwrap_or(640).clamp(480, 1280);
     let live = *lock_safe(&state.live);
     let panic_blackout = *lock_safe(&state.panic_blackout);
     let screen_frozen = *lock_safe(&state.screen_frozen);
@@ -1211,6 +1214,7 @@ async fn capture_safe_frame_binary(
                 target_w,
                 frozen.masked_regions,
                 0.5,
+                0,
             ) {
                 return Ok(tauri::ipc::Response::new(bytes));
             }
@@ -1218,7 +1222,17 @@ async fn capture_safe_frame_binary(
     }
 
     if !audience_view {
-        *lock_safe(&state.last_local_preview_request) = Some(Instant::now());
+        let needs_wake = {
+            let mut req_guard = lock_safe(&state.last_local_preview_request);
+            let was_inactive = req_guard
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(800));
+            *req_guard = Some(Instant::now());
+            was_inactive || lock_safe(&state.latest_local_raw).is_none()
+        };
+        if needs_wake {
+            // Wake idle-skipping WGC/DXGI loop immediately when user clicks `My screen`!
+            state.scene_gen.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     let raw_source_arc = if audience_view {
@@ -1232,21 +1246,33 @@ async fn capture_safe_frame_binary(
         Arc::clone(&state.cached_local_bin)
     };
 
+    let safe_screen_open = state.safe_screen.is_open();
     let shared = {
         let guard = lock_safe(&raw_source_arc);
-        guard.as_ref().map(|raw| {
-            (
-                raw.seq,
-                Arc::clone(&raw.bgra),
-                raw.width,
-                raw.height,
-                raw.masked_regions,
-                raw.latency_ms,
-            )
+        guard.as_ref().and_then(|raw| {
+            // When Safe Screen is open, WGC is event-driven and intentionally skips identical
+            // static desktop frames — so any non-invalidated buffer is still current.
+            let is_fresh =
+                safe_screen_open || raw.captured_at.elapsed() < Duration::from_millis(2000);
+            is_fresh.then(|| {
+                (
+                    raw.seq,
+                    Arc::clone(&raw.bgra),
+                    raw.width,
+                    raw.height,
+                    raw.masked_regions,
+                    raw.latency_ms,
+                )
+            })
         })
     };
 
     if let Some((seq, bgra, w, h, masked_regions, latency_ms)) = shared {
+        let seq_u32 = (seq as u32).max(1);
+        if last_seq == Some(seq_u32) {
+            // Frame unchanged since last paint: 0-byte no-op keeps 60 FPS loop at ~0% idle CPU!
+            return Ok(tauri::ipc::Response::new(Vec::new()));
+        }
         {
             let cache = lock_safe(&bin_cache_arc);
             if let Some((c_seq, c_w, ref bytes)) = *cache {
@@ -1264,6 +1290,7 @@ async fn capture_safe_frame_binary(
                 target_w,
                 masked_regions,
                 latency_ms,
+                seq_u32,
             )?;
             *lock_safe(&cache_clone) = Some((seq, target_w, encoded.clone()));
             Some(encoded)
@@ -1275,7 +1302,66 @@ async fn capture_safe_frame_binary(
         }
     }
 
-    Ok(tauri::ipc::Response::new(Vec::<u8>::new()))
+    // Fallback on-demand capture when Safe Screen is closed or cache was just invalidated
+    let rules = lock_safe(&state.rules).clone();
+    let strategy = *lock_safe(&state.strategy);
+    let cover_style = *lock_safe(&state.cover_style);
+    let hide_notifications = *lock_safe(&state.hide_notifications);
+    let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
+        || should_hide_openscreen_from_audience(
+            *lock_safe(&state.capture_bypass_enabled),
+            live,
+            &rules,
+        );
+    let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
+    let clean_bg_arc = Arc::clone(&state.clean_bg);
+    let taskbar_cache_arc = Arc::clone(&state.taskbar_cache);
+
+    let fallback = tauri::async_runtime::spawn_blocking(move || {
+        let taskbar_rect = win32_apps::get_taskbar_rect();
+        let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
+        let any_taskbar_hide = hide_openscreen_taskbar
+            || strategy == ProtectionStrategy::Allowlist
+            || rules
+                .iter()
+                .any(|r| r.enabled && r.mode == RedactionMode::Hide);
+        let taskbar_buttons = lock_safe(&taskbar_cache_arc).get_or_refresh(any_taskbar_hide);
+        let detected = win32_apps::enumerate_detected_apps(std::process::id());
+        let mut bg = lock_safe(&clean_bg_arc);
+        let req = capture::CaptureRequest {
+            rules: &rules,
+            detected_apps: &detected,
+            safe_screen_visible_rects: &safe_screen_visible,
+            taskbar_rect,
+            taskbar_clock_rect,
+            taskbar_buttons: &taskbar_buttons,
+            hide_openscreen_taskbar,
+            strategy,
+            cover_style,
+            hide_notifications,
+            drop_if_mid_capture_appearance: false,
+            capture_unredacted_local_max_width: 0,
+            live,
+            panic_blackout,
+            audience_view,
+            // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
+            max_width: if audience_view { 1280 } else { target_w },
+        };
+        let raw = capture::capture_and_redact_raw(&req, &mut bg)?;
+        capture::encode_bgra_to_binary_preview(
+            &raw.bgra,
+            raw.width,
+            raw.height,
+            target_w,
+            raw.masked_regions,
+            raw.latency_ms,
+            0,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(tauri::ipc::Response::new(fallback.unwrap_or_default()))
 }
 
 #[tauri::command]

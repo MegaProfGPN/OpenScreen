@@ -1119,11 +1119,78 @@ pub struct TaskbarAppButton {
     pub is_app: bool,
 }
 
+/// Normalizes a taskbar label or process/rule keyword by lowercasing and turning punctuation
+/// separators (`-`, `_`, `.`, `/`, `:`) into single spaces (e.g. `"Bitter-ai"` -> `"bitter ai"`).
+fn normalize_taskbar_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Strips all non-alphanumeric separators so `"bitter-ai"`, `"Bitter AI"`, and `"BitterAI"`
+/// all normalize to `"bitterai"`.
+fn normalize_taskbar_compact(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn taskbar_haystack_matches_keyword(
+    name_lower: &str,
+    id_lower: &str,
+    name_spaces: &str,
+    id_spaces: &str,
+    name_compact: &str,
+    id_compact: &str,
+    keyword: &str,
+) -> bool {
+    let kw = keyword.trim().to_ascii_lowercase();
+    if kw.len() < 2 {
+        return false;
+    }
+    if name_lower.contains(kw.as_str()) || id_lower.contains(kw.as_str()) {
+        return true;
+    }
+    let kw_spaces = normalize_taskbar_spaces(&kw);
+    if kw_spaces.len() >= 3
+        && (name_spaces.contains(kw_spaces.as_str()) || id_spaces.contains(kw_spaces.as_str()))
+    {
+        return true;
+    }
+    let kw_compact = normalize_taskbar_compact(&kw);
+    kw_compact.len() >= 4
+        && (name_compact.contains(kw_compact.as_str()) || id_compact.contains(kw_compact.as_str()))
+}
+
 /// Returns `true` ONLY when `button` on the Windows taskbar belongs to an app actively protected
 /// under **`Hide`** mode. Apps in `Blur` or `Cover` mode keep their taskbar icon visible so only
 /// `Hide` removes the app icon from the taskbar. Structural buttons (`Start`, `Search`, `Task View`)
 /// and disabled rules never match.
 pub fn taskbar_button_matches_rule(button: &TaskbarAppButton, rule: &ProtectionRule) -> bool {
+    taskbar_button_matches_rule_with_apps(button, rule, &[])
+}
+
+/// Extended taskbar matcher that also incorporates live `detected_apps` window titles for
+/// `RuleCategory::App` rules whose executable name differs from their taskbar button label
+/// (e.g. `bitter-ai.exe` -> `"Bitter AI"`, `KOS-PostInstall.exe` -> `"KernelOS Toolbox"`).
+pub fn taskbar_button_matches_rule_with_apps(
+    button: &TaskbarAppButton,
+    rule: &ProtectionRule,
+    detected_apps: &[DetectedApp],
+) -> bool {
     if !button.is_app || !rule.enabled || rule.mode != RedactionMode::Hide {
         return false;
     }
@@ -1133,6 +1200,10 @@ pub fn taskbar_button_matches_rule(button: &TaskbarAppButton, rule: &ProtectionR
     if name_lower.is_empty() && id_lower.is_empty() {
         return false;
     }
+    let name_spaces = normalize_taskbar_spaces(&button.name);
+    let id_spaces = normalize_taskbar_spaces(&button.automation_id);
+    let name_compact = normalize_taskbar_compact(&button.name);
+    let id_compact = normalize_taskbar_compact(&button.automation_id);
 
     let mut keywords: Vec<String> = Vec::new();
     if let Some(ref p) = rule.match_process {
@@ -1177,10 +1248,50 @@ pub fn taskbar_button_matches_rule(button: &TaskbarAppButton, rule: &ProtectionR
     if display_kw.len() >= 2 {
         keywords.push(display_kw);
     }
+    let short_kw = rule.short_name.trim().to_ascii_lowercase();
+    if short_kw.len() >= 2 {
+        keywords.push(short_kw);
+    }
 
-    keywords
-        .iter()
-        .any(|kw| name_lower.contains(kw.as_str()) || id_lower.contains(kw.as_str()))
+    // For App rules, also match against live running/minimized window titles of apps owned by
+    // this rule (catches apps whose exe name differs from their taskbar label, e.g.
+    // `bitter-ai.exe` -> `"Bitter AI"` or `KOS-PostInstall.exe` -> `"KernelOS Toolbox"`).
+    if rule.category == crate::models::RuleCategory::App {
+        for app in detected_apps {
+            if !rule.matches_app_identity(app) {
+                continue;
+            }
+            let title = app.window_title.trim();
+            if title.len() >= 3 {
+                keywords.push(title.to_ascii_lowercase());
+                // Also extract trailing app-name segment from `"Document - App Name"` titles
+                for sep in [" - ", " — ", " – ", " | "] {
+                    if let Some((_, tail)) = title.rsplit_once(sep) {
+                        let tail = tail.trim();
+                        if tail.len() >= 3 {
+                            keywords.push(tail.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            let disp = app.display_name.trim();
+            if disp.len() >= 3 {
+                keywords.push(disp.to_ascii_lowercase());
+            }
+        }
+    }
+
+    keywords.iter().any(|kw| {
+        taskbar_haystack_matches_keyword(
+            &name_lower,
+            &id_lower,
+            &name_spaces,
+            &id_spaces,
+            &name_compact,
+            &id_compact,
+            kw,
+        )
+    })
 }
 
 /// Returns `true` when `button` on the taskbar belongs to OpenScreen itself
@@ -1743,5 +1854,89 @@ mod tests {
         assert!(!taskbar_button_matches_rule(&zoom_btn, &zoom_rule));
         zoom_rule.mode = RedactionMode::Cover;
         assert!(!taskbar_button_matches_rule(&zoom_btn, &zoom_rule));
+    }
+
+    #[test]
+    fn test_taskbar_button_matches_hyphenated_and_custom_title_apps() {
+        use crate::models::{DetectedApp, ProtectionRule, RedactionMode, RuleCategory, WindowRect};
+
+        let bitter_rule = ProtectionRule {
+            id: "app-bitter-ai".into(),
+            name: "Bitter-ai".into(),
+            short_name: "Bitter-ai".into(),
+            source_label: "bitter-ai.exe".into(),
+            match_process: Some("bitter-ai".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: RuleCategory::App,
+            icon_key: "appWindow".into(),
+            enabled: true,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+        let bitter_btn = TaskbarAppButton {
+            name: "Bitter AI - 1 running window".into(),
+            automation_id: "Appid: com.bitter.desktop".into(),
+            rect: WindowRect {
+                x: 900,
+                y: 1032,
+                width: 44,
+                height: 48,
+            },
+            is_app: true,
+        };
+        // Matches even without detected_apps (e.g. pinned taskbar icon) via hyphen->space normalization
+        assert!(taskbar_button_matches_rule(&bitter_btn, &bitter_rule));
+
+        // Custom-title exe (`KOS-PostInstall.exe` -> `"KernelOS Toolbox"`) matches via live detected_apps
+        let kos_rule = ProtectionRule {
+            id: "app-kos-postinstall".into(),
+            name: "KOS-PostInstall".into(),
+            short_name: "KOS-PostInstall".into(),
+            source_label: "KOS-PostInstall.exe".into(),
+            match_process: Some("kos-postinstall".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: RuleCategory::App,
+            icon_key: "appWindow".into(),
+            enabled: true,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+        let kos_btn = TaskbarAppButton {
+            name: "KernelOS Toolbox - 1 running window".into(),
+            automation_id: "Appid: KernelOS.Toolbox".into(),
+            rect: WindowRect {
+                x: 948,
+                y: 1032,
+                width: 44,
+                height: 48,
+            },
+            is_app: true,
+        };
+        let detected = vec![DetectedApp {
+            hwnd: 1180876,
+            pid: 176524,
+            process_name: "KOS-PostInstall.exe".into(),
+            window_title: "KernelOS Toolbox".into(),
+            display_name: "KOS-PostInstall".into(),
+            icon_key: "appWindow".into(),
+            rect: WindowRect {
+                x: 241,
+                y: 48,
+                width: 1438,
+                height: 925,
+            },
+            is_minimized: false,
+        }];
+        assert!(taskbar_button_matches_rule_with_apps(
+            &kos_btn, &kos_rule, &detected
+        ));
+        // Does not falsely match unrelated buttons
+        assert!(!taskbar_button_matches_rule_with_apps(
+            &bitter_btn,
+            &kos_rule,
+            &detected
+        ));
     }
 }

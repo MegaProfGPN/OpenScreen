@@ -6,8 +6,8 @@ use crate::redactor::{
     apply_blackout, apply_blur, apply_cover_with_style_bgra, compute_visible_rects, CleanBackground,
 };
 use crate::win32_apps::{
-    is_openscreen_taskbar_button, is_windows_notification_toast, taskbar_button_matches_rule,
-    TaskbarAppButton,
+    is_openscreen_taskbar_button, is_windows_notification_toast,
+    taskbar_button_matches_rule_with_apps, TaskbarAppButton,
 };
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
@@ -2876,10 +2876,11 @@ pub fn encode_bgra_to_preview_scaled(
     )
 }
 
-/// Encodes a scaled BGRA preview into raw binary bytes prefixed with an 8-byte header
-/// (`[masked_regions: u32 LE, latency_ms_x10: u32 LE, jpeg_bytes...]`) so the studio UI can draw
-/// directly onto a `<canvas>` via `createImageBitmap(blob)` + `bitmap.close()` with ZERO Base64
-/// overhead, ZERO JSON escaping, and ZERO Chromium `data:image/jpeg` memory cache bloat!
+/// Encodes a scaled BGRA preview into raw binary bytes prefixed with a 12-byte header
+/// (`[masked_regions: u32 LE, latency_ms_x10: u32 LE, seq: u32 LE, jpeg_bytes...]`) so the studio
+/// UI can draw directly onto a `<canvas>` at 60 FPS via `createImageBitmap(blob)` + `bitmap.close()`
+/// with ZERO Base64 overhead, ZERO JSON escaping, ZERO Chromium `data:image/jpeg` memory cache
+/// bloat, and zero work when `seq` hasn't changed!
 pub fn encode_bgra_to_binary_preview(
     bgra: &[u8],
     width: u32,
@@ -2887,11 +2888,13 @@ pub fn encode_bgra_to_binary_preview(
     max_width: u32,
     masked_regions: usize,
     latency_ms: f32,
+    seq: u32,
 ) -> Option<Vec<u8>> {
-    let (jpeg_bytes, _, _) = encode_pixels_to_jpeg_raw(bgra, width, height, max_width, true, 64)?;
-    let mut out = Vec::with_capacity(8 + jpeg_bytes.len());
+    let (jpeg_bytes, _, _) = encode_pixels_to_jpeg_raw(bgra, width, height, max_width, true, 70)?;
+    let mut out = Vec::with_capacity(12 + jpeg_bytes.len());
     out.extend_from_slice(&(masked_regions as u32).to_le_bytes());
     out.extend_from_slice(&((latency_ms.max(0.0) * 10.0).round() as u32).to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&jpeg_bytes);
     Some(out)
 }
@@ -2904,6 +2907,13 @@ fn encode_pixels_to_jpeg_raw(
     is_bgra: bool,
     quality: u8,
 ) -> Option<(Vec<u8>, u32, u32)> {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static RGB_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static X_OFFSETS_SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
     if width == 0 || height == 0 || pixels.len() < (width as usize) * (height as usize) * 4 {
         return None;
     }
@@ -2917,58 +2927,67 @@ fn encode_pixels_to_jpeg_raw(
         (width, height)
     };
 
-    let mut rgb = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
-    if out_w == width && out_h == height {
-        if is_bgra {
-            for px in pixels.as_chunks::<4>().0 {
-                rgb.push(px[2]);
-                rgb.push(px[1]);
-                rgb.push(px[0]);
-            }
-        } else {
-            for px in pixels.as_chunks::<4>().0 {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
-        }
-    } else {
-        let sw = width as usize;
-        let sh = height as usize;
-        let ow = out_w as usize;
-        let oh = out_h as usize;
-        let x_offsets: Vec<usize> = (0..ow).map(|dx| ((dx * sw) / ow).min(sw - 1) * 4).collect();
-        if is_bgra {
-            for dy in 0..oh {
-                let sy = (dy * sh / oh).min(sh - 1);
-                let row_off = sy * sw * 4;
-                let srow = &pixels[row_off..row_off + sw * 4];
-                for &sx_off in &x_offsets {
-                    rgb.push(srow[sx_off + 2]);
-                    rgb.push(srow[sx_off + 1]);
-                    rgb.push(srow[sx_off]);
+    let needed_rgb = (out_w as usize) * (out_h as usize) * 3;
+    RGB_SCRATCH.with(|rgb_cell| {
+        let mut rgb = rgb_cell.borrow_mut();
+        rgb.clear();
+        rgb.reserve(needed_rgb);
+        if out_w == width && out_h == height {
+            if is_bgra {
+                for px in pixels.as_chunks::<4>().0 {
+                    rgb.push(px[2]);
+                    rgb.push(px[1]);
+                    rgb.push(px[0]);
+                }
+            } else {
+                for px in pixels.as_chunks::<4>().0 {
+                    rgb.push(px[0]);
+                    rgb.push(px[1]);
+                    rgb.push(px[2]);
                 }
             }
         } else {
-            for dy in 0..oh {
-                let sy = (dy * sh / oh).min(sh - 1);
-                let row_off = sy * sw * 4;
-                let srow = &pixels[row_off..row_off + sw * 4];
-                for &sx_off in &x_offsets {
-                    rgb.push(srow[sx_off]);
-                    rgb.push(srow[sx_off + 1]);
-                    rgb.push(srow[sx_off + 2]);
+            let sw = width as usize;
+            let sh = height as usize;
+            let ow = out_w as usize;
+            let oh = out_h as usize;
+            X_OFFSETS_SCRATCH.with(|x_cell| {
+                let mut x_offsets = x_cell.borrow_mut();
+                x_offsets.clear();
+                x_offsets.extend((0..ow).map(|dx| ((dx * sw) / ow).min(sw - 1) * 4));
+                if is_bgra {
+                    for dy in 0..oh {
+                        let sy = (dy * sh / oh).min(sh - 1);
+                        let row_off = sy * sw * 4;
+                        let srow = &pixels[row_off..row_off + sw * 4];
+                        for &sx_off in x_offsets.iter() {
+                            rgb.push(srow[sx_off + 2]);
+                            rgb.push(srow[sx_off + 1]);
+                            rgb.push(srow[sx_off]);
+                        }
+                    }
+                } else {
+                    for dy in 0..oh {
+                        let sy = (dy * sh / oh).min(sh - 1);
+                        let row_off = sy * sw * 4;
+                        let srow = &pixels[row_off..row_off + sw * 4];
+                        for &sx_off in x_offsets.iter() {
+                            rgb.push(srow[sx_off]);
+                            rgb.push(srow[sx_off + 1]);
+                            rgb.push(srow[sx_off + 2]);
+                        }
+                    }
                 }
-            }
+            });
         }
-    }
 
-    let mut jpeg_bytes = Vec::with_capacity(24_000);
-    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
-    encoder
-        .encode(&rgb, out_w, out_h, image::ExtendedColorType::Rgb8)
-        .ok()?;
-    Some((jpeg_bytes, out_w, out_h))
+        let mut jpeg_bytes = Vec::with_capacity(32_768);
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
+        encoder
+            .encode(&rgb, out_w, out_h, image::ExtendedColorType::Rgb8)
+            .ok()?;
+        Some((jpeg_bytes, out_w, out_h))
+    })
 }
 
 fn encode_pixels_to_preview_scaled(
@@ -3403,10 +3422,9 @@ pub fn redact_raw_bgra_frame(
                     .iter()
                     .map(|btn| {
                         let hidden_by_rule = match req.strategy {
-                            ProtectionStrategy::Blacklist => req
-                                .rules
-                                .iter()
-                                .any(|r| taskbar_button_matches_rule(btn, r)),
+                            ProtectionStrategy::Blacklist => req.rules.iter().any(|r| {
+                                taskbar_button_matches_rule_with_apps(btn, r, req.detected_apps)
+                            }),
                             ProtectionStrategy::Allowlist => {
                                 btn.is_app
                                     && !req.rules.iter().any(|r| {
@@ -3415,7 +3433,11 @@ pub fn redact_raw_bgra_frame(
                                         }
                                         let mut probe = r.clone();
                                         probe.mode = RedactionMode::Hide;
-                                        taskbar_button_matches_rule(btn, &probe)
+                                        taskbar_button_matches_rule_with_apps(
+                                            btn,
+                                            &probe,
+                                            req.detected_apps,
+                                        )
                                     })
                             }
                         };

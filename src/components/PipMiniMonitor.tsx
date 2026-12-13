@@ -10,6 +10,8 @@ interface PipMiniMonitorProps {
   screenFrozen?: boolean;
   audienceView: boolean;
   isMaximized?: boolean;
+  isExpanded?: boolean;
+  onToggleExpand?: () => void;
 }
 
 /**
@@ -17,7 +19,8 @@ interface PipMiniMonitorProps {
  * JPEG IPC bytes via `createImageBitmap(blob)` + immediate `bitmap.close()`.
  * - Never triggers root `App` re-renders.
  * - Zero Chromium `data:image/jpeg;base64` MemoryCache bloat (keeps WebView2 RAM flat).
- * - Focus-aware pacing: 15 FPS when focused, 3 FPS when unfocused, 0 FPS when minimized/hidden.
+ * - Smooth 60 FPS when focused (10 FPS unfocused, 0 FPS minimized/hidden) with `lastSeq`
+ *   zero-byte short-circuiting so static desktops use ~0% CPU.
  */
 export const PipMiniMonitor = memo(function PipMiniMonitor({
   live,
@@ -25,6 +28,8 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
   screenFrozen = false,
   audienceView,
   isMaximized = false,
+  isExpanded = false,
+  onToggleExpand,
 }: PipMiniMonitorProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
@@ -36,11 +41,21 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
 
     let cancelled = false;
     let timerId: number | undefined;
+    let rafId: number | undefined;
     let windowFocused = document.hasFocus();
+    let gotFirstFrame = false;
+    let lastSeq = 0;
+
+    const previewWidth =
+      isExpanded && isMaximized ? 1280 : isExpanded || isMaximized ? 1024 : 640;
 
     const scheduleNext = (delayMs: number) => {
       if (cancelled) return;
-      timerId = window.setTimeout(() => void tick(), delayMs);
+      if (delayMs <= 16 && windowFocused && !screenFrozen) {
+        rafId = window.requestAnimationFrame(() => void tick());
+      } else {
+        timerId = window.setTimeout(() => void tick(), delayMs);
+      }
     };
 
     const tick = async () => {
@@ -52,12 +67,12 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
 
       const started = performance.now();
       try {
-        const previewWidth = isMaximized ? 840 : 520;
         const packet = await openscreenBridge.captureSafeFrameBinary(
           audienceView,
-          previewWidth
+          previewWidth,
+          lastSeq
         );
-        if (!cancelled && packet && packet.jpeg.byteLength > 0) {
+        if (!cancelled && packet && !packet.unchanged && packet.jpeg.byteLength > 0) {
           const blob = new Blob([packet.jpeg], { type: "image/jpeg" });
           const bitmap = await createImageBitmap(blob);
           const canvas = canvasRef.current;
@@ -70,6 +85,8 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
             if (ctx) {
               ctx.drawImage(bitmap, 0, 0);
             }
+            lastSeq = packet.seq;
+            gotFirstFrame = true;
             setHasFrame((prev) => (prev ? prev : true));
             setMaskedRegions((prev) =>
               prev === packet.maskedRegions ? prev : packet.maskedRegions
@@ -82,20 +99,22 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
         // Ignore transient decode/IPC errors
       }
 
-      // Focus-aware cadence: 15 FPS while focused, 3 FPS while unfocused (stops DWM double-comp!)
-      const targetMs =
-        screenFrozen && audienceView
+      // Smooth 60 FPS focused (16ms), 10 FPS unfocused (100ms), 1 FPS frozen
+      const targetMs = !gotFirstFrame
+        ? 32
+        : screenFrozen && audienceView
           ? 950
           : windowFocused
-            ? 66
-            : 330;
+            ? 16
+            : 100;
       const elapsed = performance.now() - started;
-      scheduleNext(Math.max(16, targetMs - elapsed));
+      scheduleNext(Math.max(8, targetMs - elapsed));
     };
 
     const wakeNow = () => {
       if (document.visibilityState === "visible") {
         if (timerId !== undefined) window.clearTimeout(timerId);
+        if (rafId !== undefined) window.cancelAnimationFrame(rafId);
         void tick();
       }
     };
@@ -116,14 +135,18 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
     return () => {
       cancelled = true;
       if (timerId !== undefined) window.clearTimeout(timerId);
+      if (rafId !== undefined) window.cancelAnimationFrame(rafId);
       document.removeEventListener("visibilitychange", wakeNow);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
     };
-  }, [audienceView, screenFrozen, isMaximized]);
+  }, [audienceView, screenFrozen, isMaximized, isExpanded]);
 
   return (
-    <div className="relative flex min-h-0 w-full flex-1 flex-col items-center justify-center overflow-hidden rounded-[10px] border border-foreground/10 bg-background select-none">
+    <div
+      onDoubleClick={onToggleExpand}
+      className="group relative flex min-h-0 w-full flex-1 flex-col items-center justify-center overflow-hidden rounded-[10px] border border-foreground/10 bg-background select-none"
+    >
       <canvas
         ref={canvasRef}
         aria-label={audienceView ? "Audience Safe Screen output" : "Local display"}
@@ -173,6 +196,28 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
             </>
           )}
         </div>
+      )}
+
+      {onToggleExpand && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleExpand();
+          }}
+          aria-label={isExpanded ? "Shrink preview" : "Expand preview"}
+          title={
+            isExpanded
+              ? "Perkecil layar preview (Esc)"
+              : "Perbesar layar preview (Double-click)"
+          }
+          className={cn(
+            "absolute right-2.5 bottom-2.5 flex size-8 items-center justify-center rounded-[8px] border border-foreground/15 bg-background/80 text-foreground/90 shadow-sm backdrop-blur-xs transition-all duration-fast hover:scale-105 hover:bg-background hover:text-foreground",
+            !isExpanded && "opacity-85 group-hover:opacity-100"
+          )}
+        >
+          <TablerIcon name={isExpanded ? "restore" : "expand"} size={17} stroke={2} />
+        </button>
       )}
     </div>
   );
