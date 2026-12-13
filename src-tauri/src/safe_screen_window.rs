@@ -202,10 +202,11 @@ mod win32_impl {
         IsWindow, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, CS_HREDRAW,
         CS_VREDRAW, GWLP_USERDATA, HWND_BOTTOM, HWND_TOP, IDC_ARROW, MSG, SC_MINIMIZE,
-        SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-        SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
-        WM_DESTROY, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_SIZE,
-        WM_SYSCOMMAND, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+        SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+        WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_NCDESTROY,
+        WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW, WS_EX_APPWINDOW,
+        WS_OVERLAPPEDWINDOW,
     };
 
     const WM_APP_FRAME: u32 = WM_APP + 101;
@@ -214,7 +215,6 @@ mod win32_impl {
     const PRF_NONCLIENT: u32 = 0x0000_0002;
     const PRF_CLIENT: u32 = 0x0000_0004;
     const PRF_ERASEBKGND: u32 = 0x0000_0008;
-    const ZOOM_ON_SCREEN_ORIGIN: (i32, i32) = (40, 40);
     static CLASS_ONCE: Once = Once::new();
 
     /// Computes an off-screen `(x, y)` coordinate guaranteed to sit past the right edge of the
@@ -229,17 +229,42 @@ mod win32_impl {
         )
     }
 
-    /// Computes the background placement `(origin, is_parked_off_screen)` for `OpenScreen Safe Screen`.
-    /// When Zoom is active (`zoom_active == true`), Zoom's Share Screen window picker and capture
-    /// engine filter out / pause off-screen windows — so Safe Screen stays fully inside the primary
-    /// monitor at `HWND_BOTTOM` (`(40, 40)`, behind all user apps) instead of parking off-screen.
+    /// Computes a Zoom-compatible hidden parking origin at the far bottom-right 2×2 corner of the
+    /// virtual desktop (`(vx + vw - 2, vy + vh - 2)`), tucked completely behind the topmost Windows
+    /// Taskbar (`HWND_BOTTOM`). Visually invisible on the user's Desktop (clicking Minimize hides
+    /// the window cleanly!), while keeping `MonitorFromWindow(..., MONITOR_DEFAULTTONULL) != NULL`
+    /// so Zoom's Share Screen picker & `PrintWindow`/WGC capture stay 100% live at full resolution.
+    pub(super) fn zoom_parked_origin(
+        virtual_x: i32,
+        virtual_y: i32,
+        virtual_w: i32,
+        virtual_h: i32,
+    ) -> (i32, i32) {
+        (
+            virtual_x
+                .saturating_add(virtual_w.max(640))
+                .saturating_sub(2),
+            virtual_y
+                .saturating_add(virtual_h.max(480))
+                .saturating_sub(2),
+        )
+    }
+
+    /// Computes the background/minimized parking origin for `OpenScreen Safe Screen`.
+    /// Always sets `parked = true` so clicking Minimize hides the window cleanly from the Desktop
+    /// and clicking the taskbar icon or "Show mirror" brings it right back on-screen.
     pub(super) fn background_window_origin(
         virtual_x: i32,
+        virtual_y: i32,
         virtual_w: i32,
+        virtual_h: i32,
         zoom_active: bool,
     ) -> ((i32, i32), bool) {
         if zoom_active {
-            (ZOOM_ON_SCREEN_ORIGIN, false)
+            (
+                zoom_parked_origin(virtual_x, virtual_y, virtual_w, virtual_h),
+                true,
+            )
         } else {
             (parked_window_origin(virtual_x, virtual_w), true)
         }
@@ -247,8 +272,18 @@ mod win32_impl {
 
     unsafe fn current_background_origin() -> ((i32, i32), bool) {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        background_window_origin(vx, vw, win32_apps::is_zoom_running())
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        background_window_origin(vx, vy, vw, vh, win32_apps::is_zoom_running())
+    }
+
+    unsafe fn current_zoom_parked_origin() -> (i32, i32) {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        zoom_parked_origin(vx, vy, vw, vh)
     }
 
     /// Direct3D 11 GPU Flip-Model SwapChain presenter bound to the Safe Screen HWND.
@@ -548,11 +583,10 @@ mod win32_impl {
                     continue;
                 }
 
-                // If Zoom launches AFTER OpenScreen started while Safe Screen was parked off-screen
-                // or using D3D11 Flip-Model (which Zoom's GDI PrintWindow reads as blank), switch
-                // smoothly to on-screen HWND_BOTTOM + GDI redirection without stealing focus.
-                if (prod_handle.parked.load(Ordering::SeqCst)
-                    || prod_handle.using_d3d11.load(Ordering::SeqCst))
+                // If Zoom launches AFTER OpenScreen started while Safe Screen was using D3D11
+                // Flip-Model (which Zoom's GDI PrintWindow reads as blank) or far off-screen,
+                // switch smoothly to GDI redirection + taskbar-corner parking without stealing focus.
+                if prod_handle.using_d3d11.load(Ordering::SeqCst)
                     && last_zoom_check.elapsed() >= Duration::from_secs(1)
                 {
                     last_zoom_check = std::time::Instant::now();
@@ -955,9 +989,9 @@ mod win32_impl {
                         let _ = ctx.app.emit("openscreen://state-changed", ());
                     }
                     if ctx.parked {
-                        ctx.parked = false;
-                        ctx.handle.parked.store(false, Ordering::SeqCst);
-                        let (zx, zy) = ZOOM_ON_SCREEN_ORIGIN;
+                        // Move from far off-screen (x > virtual_w) to the hidden 2x2 taskbar corner
+                        // so Zoom's Share Picker detects it while staying visually hidden from Desktop!
+                        let (zx, zy) = current_zoom_parked_origin();
                         let _ = SetWindowPos(
                             hwnd,
                             HWND_BOTTOM,
@@ -1269,12 +1303,18 @@ mod tests {
 
     #[test]
     fn test_background_window_origin_stays_on_screen_when_zoom_active() {
-        let ((zx, zy), z_parked) = super::win32_impl::background_window_origin(0, 1920, true);
-        assert!(!z_parked);
+        // Zoom active: tucked behind bottom-right 2x2 taskbar corner (parked = true so hidden
+        // from Desktop & clickable Minimize works, yet still intersects primary monitor!)
+        let ((zx, zy), z_parked) =
+            super::win32_impl::background_window_origin(0, 0, 1920, 1200, true);
+        assert!(z_parked);
+        assert_eq!((zx, zy), (1918, 1198));
         assert!((0..1920).contains(&zx));
-        assert!((0..1080).contains(&zy));
+        assert!((0..1200).contains(&zy));
 
-        let ((dx, dy), d_parked) = super::win32_impl::background_window_origin(0, 1920, false);
+        // Zoom inactive: parked completely off-screen for Discord/OBS
+        let ((dx, dy), d_parked) =
+            super::win32_impl::background_window_origin(0, 0, 1920, 1200, false);
         assert!(d_parked);
         assert!(dx >= 2000);
         assert_eq!(dy, 0);
