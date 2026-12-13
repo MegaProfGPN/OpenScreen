@@ -7,6 +7,7 @@ import {
   IconBrandDiscord,
   IconBrandWhatsapp,
   IconBrandYoutube,
+  IconBrandZoom,
   IconBroadcast,
   IconCheck,
   IconChevronDown,
@@ -52,6 +53,8 @@ export function TablerIcon({
       return <IconBrandYoutube {...props} />;
     case "discord":
       return <IconBrandDiscord {...props} />;
+    case "zoom":
+      return <IconBrandZoom {...props} />;
     case "chrome":
       return <IconBrandChrome {...props} />;
     case "code":

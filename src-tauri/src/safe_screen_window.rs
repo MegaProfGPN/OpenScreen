@@ -23,6 +23,8 @@ pub struct NativeFrameBuffer {
 pub struct SafeScreenHandle {
     open: AtomicBool,
     minimized: AtomicBool,
+    parked: AtomicBool,
+    using_d3d11: AtomicBool,
     hwnd: AtomicIsize,
     generation: AtomicU64,
     renderer_name: Mutex<String>,
@@ -35,6 +37,8 @@ impl Default for SafeScreenHandle {
         Self {
             open: AtomicBool::new(false),
             minimized: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            using_d3d11: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
             generation: AtomicU64::new(0),
             renderer_name: Mutex::new("stopped".into()),
@@ -139,6 +143,8 @@ impl SafeScreenHandle {
             self.generation.fetch_add(1, Ordering::SeqCst);
             self.open.store(false, Ordering::SeqCst);
             self.minimized.store(false, Ordering::SeqCst);
+            self.parked.store(false, Ordering::SeqCst);
+            self.using_d3d11.store(false, Ordering::SeqCst);
             self.hwnd.store(0, Ordering::SeqCst);
             *self.renderer_name.lock().unwrap_or_else(|e| e.into_inner()) = "stopped".into();
             if raw != 0 {
@@ -164,7 +170,9 @@ mod win32_impl {
     use std::time::Duration;
     use tauri::{AppHandle, Emitter};
     use windows::core::{w, Interface};
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
     };
@@ -182,10 +190,10 @@ mod win32_impl {
         DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC, GetDeviceCaps,
-        InvalidateRect, ReleaseDC, SetStretchBltMode, StretchDIBits, ValidateRect, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DESKTOPHORZRES, DESKTOPVERTRES, DIB_RGB_COLORS, HALFTONE, HDC,
-        PAINTSTRUCT, SRCCOPY,
+        BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
+        GetDeviceCaps, InvalidateRect, ReleaseDC, SetStretchBltMode, StretchDIBits, UpdateWindow,
+        ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DESKTOPHORZRES, DESKTOPVERTRES,
+        DIB_RGB_COLORS, HALFTONE, HDC, PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -196,12 +204,17 @@ mod win32_impl {
         CS_VREDRAW, GWLP_USERDATA, HWND_BOTTOM, HWND_TOP, IDC_ARROW, MSG, SC_MINIMIZE,
         SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
         SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
-        WM_DESTROY, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_SIZE, WM_SYSCOMMAND,
-        WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+        WM_DESTROY, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_SIZE,
+        WM_SYSCOMMAND, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
     };
 
     const WM_APP_FRAME: u32 = WM_APP + 101;
     const WM_APP_RESTORE_ON_SCREEN: u32 = WM_APP + 102;
+    const WM_APP_ENSURE_ON_SCREEN_BOTTOM: u32 = WM_APP + 103;
+    const PRF_NONCLIENT: u32 = 0x0000_0002;
+    const PRF_CLIENT: u32 = 0x0000_0004;
+    const PRF_ERASEBKGND: u32 = 0x0000_0008;
+    const ZOOM_ON_SCREEN_ORIGIN: (i32, i32) = (40, 40);
     static CLASS_ONCE: Once = Once::new();
 
     /// Computes an off-screen `(x, y)` coordinate guaranteed to sit past the right edge of the
@@ -216,10 +229,26 @@ mod win32_impl {
         )
     }
 
-    unsafe fn current_parked_origin() -> (i32, i32) {
+    /// Computes the background placement `(origin, is_parked_off_screen)` for `OpenScreen Safe Screen`.
+    /// When Zoom is active (`zoom_active == true`), Zoom's Share Screen window picker and capture
+    /// engine filter out / pause off-screen windows — so Safe Screen stays fully inside the primary
+    /// monitor at `HWND_BOTTOM` (`(40, 40)`, behind all user apps) instead of parking off-screen.
+    pub(super) fn background_window_origin(
+        virtual_x: i32,
+        virtual_w: i32,
+        zoom_active: bool,
+    ) -> ((i32, i32), bool) {
+        if zoom_active {
+            (ZOOM_ON_SCREEN_ORIGIN, false)
+        } else {
+            (parked_window_origin(virtual_x, virtual_w), true)
+        }
+    }
+
+    unsafe fn current_background_origin() -> ((i32, i32), bool) {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        parked_window_origin(vx, vw)
+        background_window_origin(vx, vw, win32_apps::is_zoom_running())
     }
 
     /// Direct3D 11 GPU Flip-Model SwapChain presenter bound to the Safe Screen HWND.
@@ -459,7 +488,8 @@ mod win32_impl {
                             let _ = ShowWindowAsync(hwnd, SW_SHOW);
                         }
                         if background {
-                            let (px, py) = current_parked_origin();
+                            let ((px, py), is_parked) = current_background_origin();
+                            handle.parked.store(is_parked, Ordering::SeqCst);
                             let _ = SetWindowPos(
                                 hwnd,
                                 HWND_BOTTOM,
@@ -505,6 +535,10 @@ mod win32_impl {
                 std::thread::sleep(Duration::from_millis(20));
             }
 
+            let mut last_zoom_check = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .unwrap_or_else(std::time::Instant::now);
+
             while prod_handle.is_open()
                 && prod_handle.hwnd() != 0
                 && prod_handle.generation.load(Ordering::SeqCst) == gen
@@ -512,6 +546,29 @@ mod win32_impl {
                 if prod_handle.is_minimized() {
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
+                }
+
+                // If Zoom launches AFTER OpenScreen started while Safe Screen was parked off-screen
+                // or using D3D11 Flip-Model (which Zoom's GDI PrintWindow reads as blank), switch
+                // smoothly to on-screen HWND_BOTTOM + GDI redirection without stealing focus.
+                if (prod_handle.parked.load(Ordering::SeqCst)
+                    || prod_handle.using_d3d11.load(Ordering::SeqCst))
+                    && last_zoom_check.elapsed() >= Duration::from_secs(1)
+                {
+                    last_zoom_check = std::time::Instant::now();
+                    if win32_apps::is_zoom_running() {
+                        let raw = prod_handle.hwnd();
+                        if raw != 0 {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(raw as *mut core::ffi::c_void),
+                                    WM_APP_ENSURE_ON_SCREEN_BOTTOM,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
                 }
 
                 let started = std::time::Instant::now();
@@ -588,11 +645,12 @@ mod win32_impl {
             let _ = AdjustWindowRectEx(&mut adj, style, false, WS_EX_APPWINDOW);
             let outer_w = adj.right - adj.left;
             let outer_h = adj.bottom - adj.top;
-            let (init_x, init_y) = if background {
-                current_parked_origin()
+            let ((init_x, init_y), init_parked) = if background {
+                current_background_origin()
             } else {
-                (80, 60)
+                ((80, 60), false)
             };
+            handle.parked.store(init_parked, Ordering::SeqCst);
 
             let hwnd = match CreateWindowExW(
                 WS_EX_APPWINDOW,
@@ -638,11 +696,26 @@ mod win32_impl {
             // Explicitly ensure Safe Screen IS capturable by Discord, Zoom, Google Meet, and OBS
             let _ = win32_apps::set_window_capture_bypass(hwnd.0 as isize, false);
 
-            let presenter = D3D11Presenter::new(hwnd, client_w as u32, client_h as u32);
-            let label = presenter
-                .as_ref()
-                .map(|p| p.backend_label)
-                .unwrap_or("gdi-fallback");
+            // When Zoom is running, skip DXGI Flip-Model SwapChain so DWM's GDI redirection
+            // bitmap stays populated for Zoom's `PrintWindow(0)` / `PW_CLIENTONLY` capture while
+            // ALSO serving `PW_RENDERFULLCONTENT` / WGC for Discord, OBS, and Zoom WGC!
+            let zoom_active = win32_apps::is_zoom_running();
+            let presenter = if zoom_active {
+                None
+            } else {
+                D3D11Presenter::new(hwnd, client_w as u32, client_h as u32)
+            };
+            handle
+                .using_d3d11
+                .store(presenter.is_some(), Ordering::SeqCst);
+            let label = if zoom_active {
+                "gdi-zoom-compat"
+            } else {
+                presenter
+                    .as_ref()
+                    .map(|p| p.backend_label)
+                    .unwrap_or("gdi-fallback")
+            };
 
             *handle
                 .renderer_name
@@ -654,7 +727,7 @@ mod win32_impl {
                 app: app.clone(),
                 gen,
                 presenter,
-                parked: background,
+                parked: init_parked,
                 saved_pos: (80, 60),
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
@@ -689,8 +762,30 @@ mod win32_impl {
     }
 
     unsafe fn paint_frame_to_hdc(hdc: HDC, client: RECT, handle: &SafeScreenHandle) {
-        let cw = (client.right - client.left).max(1);
-        let ch = (client.bottom - client.top).max(1);
+        paint_frame_to_hdc_at(
+            hdc,
+            client.left,
+            client.top,
+            (client.right - client.left).max(1),
+            (client.bottom - client.top).max(1),
+            handle,
+        );
+    }
+
+    unsafe fn paint_frame_to_hdc_at(
+        hdc: HDC,
+        ox: i32,
+        oy: i32,
+        cw: i32,
+        ch: i32,
+        handle: &SafeScreenHandle,
+    ) {
+        let target_rect = RECT {
+            left: ox,
+            top: oy,
+            right: ox + cw,
+            bottom: oy + ch,
+        };
 
         let guard = handle
             .latest_frame
@@ -698,7 +793,7 @@ mod win32_impl {
             .unwrap_or_else(|e| e.into_inner());
         let Some(ref frame) = *guard else {
             let black = CreateSolidBrush(COLORREF(0x0000_0000));
-            let _ = FillRect(hdc, &client, black);
+            let _ = FillRect(hdc, &target_rect, black);
             let _ = DeleteObject(black);
             return;
         };
@@ -723,32 +818,32 @@ mod win32_impl {
             let black = CreateSolidBrush(COLORREF(0x0000_0000));
             if dx > 0 {
                 let left_bar = RECT {
-                    left: 0,
-                    top: 0,
-                    right: dx,
-                    bottom: ch,
+                    left: ox,
+                    top: oy,
+                    right: ox + dx,
+                    bottom: oy + ch,
                 };
                 let right_bar = RECT {
-                    left: dx + dw,
-                    top: 0,
-                    right: cw,
-                    bottom: ch,
+                    left: ox + dx + dw,
+                    top: oy,
+                    right: ox + cw,
+                    bottom: oy + ch,
                 };
                 let _ = FillRect(hdc, &left_bar, black);
                 let _ = FillRect(hdc, &right_bar, black);
             }
             if dy > 0 {
                 let top_bar = RECT {
-                    left: 0,
-                    top: 0,
-                    right: cw,
-                    bottom: dy,
+                    left: ox,
+                    top: oy,
+                    right: ox + cw,
+                    bottom: oy + dy,
                 };
                 let bot_bar = RECT {
-                    left: 0,
-                    top: dy + dh,
-                    right: cw,
-                    bottom: ch,
+                    left: ox,
+                    top: oy + dy + dh,
+                    right: ox + cw,
+                    bottom: oy + ch,
                 };
                 let _ = FillRect(hdc, &top_bar, black);
                 let _ = FillRect(hdc, &bot_bar, black);
@@ -772,8 +867,8 @@ mod win32_impl {
         let _ = SetStretchBltMode(hdc, HALFTONE);
         StretchDIBits(
             hdc,
-            dx,
-            dy,
+            ox + dx,
+            oy + dy,
             dw,
             dh,
             0,
@@ -798,10 +893,12 @@ mod win32_impl {
         match msg {
             WM_ERASEBKGND => LRESULT(1),
             WM_SYSCOMMAND => {
-                // Smart Live-Minimize: when user clicks Minimize (`—`), hide the window cleanly
-                // off-screen (disappears from Desktop!) without truly iconifying it so Discord /
-                // OBS / Bandicam capture NEVER freezes!
+                // Smart Live-Minimize: when user clicks Minimize (`—`), hide the window smoothly
+                // without truly iconifying it so Discord / Zoom / OBS capture NEVER freezes!
+                // When Zoom is running, keep it on-screen behind all apps (HWND_BOTTOM) so Zoom
+                // does not pause sharing due to off-screen coordinates.
                 if (wparam.0 & 0xFFF0) == SC_MINIMIZE as usize {
+                    let ((px, py), is_parked) = current_background_origin();
                     if !ctx_ptr.is_null() {
                         let ctx = &mut *ctx_ptr;
                         if !ctx.parked {
@@ -809,10 +906,10 @@ mod win32_impl {
                             if GetWindowRect(hwnd, &mut rc).is_ok() {
                                 ctx.saved_pos = (rc.left.max(0), rc.top.max(0));
                             }
-                            ctx.parked = true;
                         }
+                        ctx.parked = is_parked;
+                        ctx.handle.parked.store(is_parked, Ordering::SeqCst);
                     }
-                    let (px, py) = current_parked_origin();
                     let _ =
                         SetWindowPos(hwnd, HWND_BOTTOM, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                     return LRESULT(0);
@@ -826,6 +923,7 @@ mod win32_impl {
                     let ctx = &mut *ctx_ptr;
                     if ctx.parked {
                         ctx.parked = false;
+                        ctx.handle.parked.store(false, Ordering::SeqCst);
                         let (sx, sy) = ctx.saved_pos;
                         let _ = SetWindowPos(hwnd, HWND_TOP, sx, sy, 0, 0, SWP_NOSIZE);
                     }
@@ -837,9 +935,41 @@ mod win32_impl {
                     let ctx = &mut *ctx_ptr;
                     if ctx.parked {
                         ctx.parked = false;
+                        ctx.handle.parked.store(false, Ordering::SeqCst);
                         let (sx, sy) = ctx.saved_pos;
                         let _ = SetWindowPos(hwnd, HWND_TOP, sx, sy, 0, 0, SWP_NOSIZE);
                     }
+                }
+                LRESULT(0)
+            }
+            WM_APP_ENSURE_ON_SCREEN_BOTTOM => {
+                if !ctx_ptr.is_null() {
+                    let ctx = &mut *ctx_ptr;
+                    if ctx.presenter.is_some() {
+                        ctx.presenter = None;
+                        ctx.handle.using_d3d11.store(false, Ordering::SeqCst);
+                        *ctx.handle
+                            .renderer_name
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = "gdi-zoom-compat".into();
+                        let _ = ctx.app.emit("openscreen://state-changed", ());
+                    }
+                    if ctx.parked {
+                        ctx.parked = false;
+                        ctx.handle.parked.store(false, Ordering::SeqCst);
+                        let (zx, zy) = ZOOM_ON_SCREEN_ORIGIN;
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_BOTTOM,
+                            zx,
+                            zy,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    let _ = UpdateWindow(hwnd);
                 }
                 LRESULT(0)
             }
@@ -883,8 +1013,10 @@ mod win32_impl {
                             return LRESULT(0);
                         }
                     }
-                    // Fallback only if D3D11 SwapChain was unavailable
+                    // GDI DWM-redirected path (Zoom-compatible + WGC-compatible): flush immediately
+                    // via InvalidateRect + UpdateWindow so occluded PrintWindow/WGC stays live!
                     let _ = InvalidateRect(hwnd, None, false);
+                    let _ = UpdateWindow(hwnd);
                 }
                 LRESULT(0)
             }
@@ -916,6 +1048,41 @@ mod win32_impl {
                     }
                 }
                 let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_PRINT => {
+                // Serves Zoom & legacy GDI `PrintWindow(hwnd, hdc, 0)` capturers with real frames
+                // instead of a blank D3D11 surface by painting the frame directly into the caller's HDC.
+                let target_hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                let flags = lparam.0 as u32;
+                if (flags & PRF_NONCLIENT) != 0 {
+                    let nc_only = flags & !(PRF_CLIENT | PRF_ERASEBKGND);
+                    let _ = DefWindowProcW(hwnd, msg, wparam, LPARAM(nc_only as isize));
+                }
+                if !ctx_ptr.is_null()
+                    && !target_hdc.is_invalid()
+                    && (flags == 0 || (flags & PRF_CLIENT) != 0)
+                {
+                    let ctx = &*ctx_ptr;
+                    let mut client = RECT::default();
+                    let mut win_rect = RECT::default();
+                    if GetClientRect(hwnd, &mut client).is_ok()
+                        && GetWindowRect(hwnd, &mut win_rect).is_ok()
+                    {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        let _ = ClientToScreen(hwnd, &mut pt);
+                        let ox = (pt.x - win_rect.left).max(0);
+                        let oy = (pt.y - win_rect.top).max(0);
+                        paint_frame_to_hdc_at(
+                            target_hdc,
+                            ox,
+                            oy,
+                            (client.right - client.left).max(1),
+                            (client.bottom - client.top).max(1),
+                            &ctx.handle,
+                        );
+                    }
+                }
                 LRESULT(0)
             }
             WM_PRINTCLIENT => {
@@ -1098,5 +1265,18 @@ mod tests {
         let (x2, y2) = super::win32_impl::parked_window_origin(-1920, 3840);
         assert!(x2 >= 2000);
         assert_eq!(y2, 0);
+    }
+
+    #[test]
+    fn test_background_window_origin_stays_on_screen_when_zoom_active() {
+        let ((zx, zy), z_parked) = super::win32_impl::background_window_origin(0, 1920, true);
+        assert!(!z_parked);
+        assert!((0..1920).contains(&zx));
+        assert!((0..1080).contains(&zy));
+
+        let ((dx, dy), d_parked) = super::win32_impl::background_window_origin(0, 1920, false);
+        assert!(d_parked);
+        assert!(dx >= 2000);
+        assert_eq!(dy, 0);
     }
 }

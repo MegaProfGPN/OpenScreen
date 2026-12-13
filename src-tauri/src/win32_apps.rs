@@ -9,6 +9,82 @@ pub enum Win32Error {
     UnsupportedPlatform,
 }
 
+/// Returns `true` for Zoom desktop processes (`Zoom.exe` and its screen-share/toolbar host `CptHost.exe`).
+pub fn is_zoom_process(process_name: &str) -> bool {
+    let lower = process_name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    stem == "zoom" || stem == "cpthost" || stem.starts_with("zoom_")
+}
+
+/// Returns `true` when a visible top-level window owned by `Zoom.exe` or `CptHost.exe` is an
+/// actual user-visible Zoom surface (meeting window, Zoom Workplace, floating share toolbar,
+/// mini video panel, or Zoom popup) rather than an internal shadow/accessibility/notifier helper.
+pub fn should_include_zoom_window(
+    class_name: &str,
+    _window_title: &str,
+    is_minimized: bool,
+    rect: WindowRect,
+) -> bool {
+    let cls_lower = class_name.trim().to_ascii_lowercase();
+    if cls_lower.is_empty()
+        || cls_lower == "zoomshadowframeclass"
+        || cls_lower == "tooltips_class32"
+        || cls_lower == "gdi+ hook window class"
+        || cls_lower == "cpt message window"
+        || cls_lower == "batterypowermonitorclass"
+        || cls_lower == "annotationbutton"
+        || cls_lower.starts_with("zoom_acc_notify")
+        || cls_lower.starts_with("zoom_pt_acc_notify")
+        || cls_lower.starts_with("zoom_pt_notification_app_bar")
+        || cls_lower.starts_with("cvideocapdevicesnotifier")
+        || cls_lower.starts_with("tasksyncwindow_")
+        || cls_lower.contains("shadow")
+    {
+        return false;
+    }
+
+    if is_minimized {
+        // Keep minimized main/meeting windows in the app list, skip minimized helper overlays
+        return matches!(
+            cls_lower.as_str(),
+            "zpptmainfrmwndclassex"
+                | "confmultitabcontentwndclass"
+                | "zpptenhanceloginmainwindowclassex"
+                | "zpcontentviewwndclass"
+        );
+    }
+
+    // Zoom's floating screen-share toolbar is ~460x38px and collapsed video strip is ~220x44px
+    rect.width >= 120 && rect.height >= 28
+}
+
+/// Fast (< 0.02 ms) check for whether Zoom Workplace / Zoom Meeting is currently running on this PC.
+/// Used by `OpenScreen Safe Screen` so it stays on-screen at `HWND_BOTTOM` (never parked off-screen
+/// where Zoom's Share Window picker & capture engine filter it out).
+#[cfg(windows)]
+pub fn is_zoom_running() -> bool {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+    unsafe {
+        let classes = [
+            w!("ZPPTMainFrmWndClassEx"),
+            w!("ConfMultiTabContentWndClass"),
+            w!("ZPPTEnhanceLoginMainWindowClassEx"),
+            w!("ZPContentViewWndClass"),
+            w!("cpt message window"),
+        ];
+        classes
+            .iter()
+            .any(|cls| FindWindowW(*cls, None).is_ok_and(|h| !h.is_invalid()))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_zoom_running() -> bool {
+    false
+}
+
 /// Normalizes an executable filename (e.g. `WhatsApp.exe` -> `WhatsApp`, `Code.exe` -> `VS Code`)
 /// and picks a matching Tabler icon key.
 pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) {
@@ -23,6 +99,12 @@ pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) 
     }
     if lower.contains("discord") || title_lower.contains("discord") {
         return ("Discord".into(), "discord".into());
+    }
+    if is_zoom_process(&lower)
+        || title_lower.contains("zoom workplace")
+        || title_lower.contains("zoom meeting")
+    {
+        return ("Zoom".into(), "zoom".into());
     }
     if lower.contains("chrome")
         || lower.contains("msedge")
@@ -181,26 +263,33 @@ pub fn get_windows_above_hwnd(target_hwnd_raw: isize, exclude_pid: u32) -> Vec<W
                 continue;
             }
 
-            // Never let click-through transparent overlays or toolwindows occlude real apps
+            // Never let click-through transparent overlays occlude real apps.
+            // Keep Zoom floating toolbars/panels in occlusion check so Hall-of-Mirrors cleanup
+            // never erases Zoom's own toolbar when Zoom protection is OFF.
             let ex_style = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
-            if (ex_style & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0)) != 0 {
+            if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+                continue;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(cur, Some(&mut pid));
+            if pid == 0 || pid == exclude_pid {
+                continue;
+            }
+            let is_zoom_win = (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0)) != 0
+                && resolve_process_exe_name(pid).is_some_and(|exe| is_zoom_process(&exe));
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && !is_zoom_win {
                 continue;
             }
             if (ex_style & WS_EX_LAYERED.0) != 0 {
                 let mut alpha: u8 = 255;
                 let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                let min_alpha = if is_zoom_win { 80 } else { 240 };
                 if GetLayeredWindowAttributes(cur, None, Some(&mut alpha), Some(&mut flags)).is_ok()
                     && (flags.0 & LWA_ALPHA.0) != 0
-                    && alpha < 240
+                    && alpha < min_alpha
                 {
                     continue;
                 }
-            }
-
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(cur, Some(&mut pid));
-            if pid == 0 || pid == exclude_pid {
-                continue;
             }
 
             let mut cloaked: u32 = 0;
@@ -227,7 +316,8 @@ pub fn get_windows_above_hwnd(target_hwnd_raw: isize, exclude_pid: u32) -> Vec<W
             }
             let w = r.right - r.left;
             let h = r.bottom - r.top;
-            if w >= 80 && h >= 60 {
+            let min_h = if is_zoom_win { 28 } else { 60 };
+            if w >= 80 && h >= min_h {
                 rects.push(WindowRect {
                     x: r.left,
                     y: r.top,
@@ -724,10 +814,10 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        GWL_EXSTYLE, GW_OWNER, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        EnumWindows, GetClassNameW, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, GWL_EXSTYLE, GW_OWNER, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     struct Collector {
@@ -742,21 +832,10 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             return BOOL(1);
         }
 
-        // Skip click-through transparent overlays & invisible layered windows so they never
-        // falsely occlude real apps (e.g. Discord/WhatsApp) during Safe Screen Z-order checks.
+        // Skip click-through transparent overlays so they never falsely occlude real apps.
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
             return BOOL(1);
-        }
-        if (ex_style & WS_EX_LAYERED.0) != 0 {
-            let mut alpha: u8 = 255;
-            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-            if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
-                && (flags.0 & LWA_ALPHA.0) != 0
-                && alpha < 240
-            {
-                return BOOL(1);
-            }
         }
 
         // Skip cloaked UWP/background windows
@@ -807,16 +886,32 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             }
         }
 
+        let zoom_proc = is_zoom_process(&process_name);
+
+        if (ex_style & WS_EX_LAYERED.0) != 0 {
+            let mut alpha: u8 = 255;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            // Zoom floating toolbars/video strips often use translucent layered alpha (~180-235)
+            let min_alpha = if zoom_proc { 80 } else { 240 };
+            if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+                && alpha < min_alpha
+            {
+                return BOOL(1);
+            }
+        }
+
         let is_toolwindow = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
         let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
         let proc_lower = process_name.to_ascii_lowercase();
         let title_lower = window_title.to_ascii_lowercase();
 
         // Skip generic unowned toolwindows (tray popups, helper bars) unless they are Windows
-        // Shell toasts, app-owned pop-out/dialog windows (e.g. Discord pop-out call), or startup
-        // splash/updater windows.
+        // Shell toasts, Zoom/CptHost floating share bars & popups, app-owned pop-out windows,
+        // or startup splash/updater windows.
         if is_toolwindow
             && !has_owner
+            && !zoom_proc
             && !proc_lower.contains("shellexperiencehost")
             && !title_lower.contains("discord")
             && !title_lower.contains("whatsapp")
@@ -846,27 +941,43 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
         };
 
         let is_minimized = IsIconic(hwnd).as_bool();
-        if !is_minimized && (win_rect.width < 80 || win_rect.height < 60) {
-            return BOOL(1);
-        }
-        // Filter tiny owned toolwindows (tooltips / floating micro-pills) while keeping pop-out calls
-        if is_toolwindow
-            && has_owner
-            && !proc_lower.contains("shellexperiencehost")
-            && (is_minimized || win_rect.width < 140 || win_rect.height < 90)
-        {
-            return BOOL(1);
-        }
 
-        if window_title.is_empty()
-            && !should_include_untitled_startup_window(
-                &process_name,
-                is_minimized,
-                is_toolwindow,
-                win_rect,
-            )
-        {
-            return BOOL(1);
+        if zoom_proc {
+            let mut cls_buf = [0u16; 128];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+            let class_name = if cls_len > 0 {
+                OsString::from_wide(&cls_buf[..cls_len as usize])
+                    .to_string_lossy()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            if !should_include_zoom_window(&class_name, &window_title, is_minimized, win_rect) {
+                return BOOL(1);
+            }
+        } else {
+            if !is_minimized && (win_rect.width < 80 || win_rect.height < 60) {
+                return BOOL(1);
+            }
+            // Filter tiny owned toolwindows (tooltips / floating micro-pills) while keeping pop-out calls
+            if is_toolwindow
+                && has_owner
+                && !proc_lower.contains("shellexperiencehost")
+                && (is_minimized || win_rect.width < 140 || win_rect.height < 90)
+            {
+                return BOOL(1);
+            }
+
+            if window_title.is_empty()
+                && !should_include_untitled_startup_window(
+                    &process_name,
+                    is_minimized,
+                    is_toolwindow,
+                    win_rect,
+                )
+            {
+                return BOOL(1);
+            }
         }
 
         let (display_name, icon_key) = classify_process(&process_name, &window_title);
@@ -958,6 +1069,10 @@ pub fn taskbar_button_matches_rule(button: &TaskbarAppButton, rule: &ProtectionR
                 "soffice" => keywords.push("libreoffice".into()),
                 "windowsterminal" => keywords.push("terminal".into()),
                 "ms-teams" | "teams" => keywords.push("microsoft teams".into()),
+                "zoom" | "cpthost" => {
+                    keywords.push("zoom workplace".into());
+                    keywords.push("zoom".into());
+                }
                 _ => {}
             }
             keywords.push(stem);
@@ -1406,5 +1521,138 @@ mod tests {
             is_app: true,
         };
         assert!(taskbar_button_matches_rule(&ppt_btn, &ppt_rule));
+    }
+
+    #[test]
+    fn test_classify_process_zoom_and_cpthost() {
+        assert!(is_zoom_process("Zoom.exe"));
+        assert!(is_zoom_process("CptHost.exe"));
+        assert!(!is_zoom_process("Discord.exe"));
+        assert_eq!(
+            classify_process("Zoom.exe", "Zoom Workplace"),
+            ("Zoom".into(), "zoom".into())
+        );
+        assert_eq!(
+            classify_process("CptHost.exe", ""),
+            ("Zoom".into(), "zoom".into())
+        );
+    }
+
+    #[test]
+    fn test_should_include_zoom_window_catches_floating_toolbar_skips_helpers() {
+        let toolbar = WindowRect {
+            x: 420,
+            y: 0,
+            width: 580,
+            height: 40,
+        };
+        let float_notif = WindowRect {
+            x: 100,
+            y: 20,
+            width: 240,
+            height: 57,
+        };
+        let meeting = WindowRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+
+        // Floating share toolbar (40px tall, empty title) & meeting windows MUST be included
+        assert!(should_include_zoom_window(
+            "ZPControlPanelClass",
+            "",
+            false,
+            toolbar
+        ));
+        assert!(should_include_zoom_window(
+            "zFloatWidgetNotifiWndClass",
+            "",
+            false,
+            float_notif
+        ));
+        assert!(should_include_zoom_window(
+            "ConfMultiTabContentWndClass",
+            "Zoom Workplace",
+            false,
+            meeting
+        ));
+        assert!(should_include_zoom_window(
+            "ZPPTMainFrmWndClassEx",
+            "Zoom Workplace",
+            true,
+            meeting
+        ));
+
+        // Shadow, tooltip, notifier, and accessibility helpers MUST be skipped
+        assert!(!should_include_zoom_window(
+            "ZoomShadowFrameClass",
+            "ZoomPTUIShadow",
+            false,
+            meeting
+        ));
+        assert!(!should_include_zoom_window(
+            "tooltips_class32",
+            "",
+            false,
+            meeting
+        ));
+        assert!(!should_include_zoom_window(
+            "CVideoCapDevicesNotifier_0x123",
+            "",
+            false,
+            meeting
+        ));
+        assert!(!should_include_zoom_window(
+            "zoom_acc_notify_wnd",
+            "",
+            false,
+            WindowRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn test_taskbar_button_matches_zoom_workplace_only_in_hide_mode() {
+        let zoom_btn = TaskbarAppButton {
+            name: "Zoom Workplace - 1 running window".into(),
+            automation_id: "Appid: Zoom.Zoom".into(),
+            rect: WindowRect {
+                x: 650,
+                y: 1152,
+                width: 44,
+                height: 48,
+            },
+            is_app: true,
+        };
+        let mut zoom_rule = ProtectionRule::from_detected_app(
+            &DetectedApp {
+                hwnd: 1,
+                pid: 1,
+                process_name: "Zoom.exe".into(),
+                display_name: "Zoom".into(),
+                window_title: "Zoom Workplace".into(),
+                rect: WindowRect {
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                },
+                is_minimized: false,
+                icon_key: "zoom".into(),
+            },
+            RedactionMode::Hide,
+        );
+        assert!(taskbar_button_matches_rule(&zoom_btn, &zoom_rule));
+
+        zoom_rule.mode = RedactionMode::Blur;
+        assert!(!taskbar_button_matches_rule(&zoom_btn, &zoom_rule));
+        zoom_rule.mode = RedactionMode::Cover;
+        assert!(!taskbar_button_matches_rule(&zoom_btn, &zoom_rule));
     }
 }

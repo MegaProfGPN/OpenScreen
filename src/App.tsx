@@ -59,8 +59,10 @@ function appIdentityKey(app: DetectedApp): string {
   const proc = app.processName.toLowerCase().replace(/\.root\.exe$/i, ".exe");
   if (
     proc === "applicationframehost.exe" ||
+    proc === "cpthost.exe" ||
     app.iconKey === "whatsapp" ||
-    app.iconKey === "discord"
+    app.iconKey === "discord" ||
+    app.iconKey === "zoom"
   ) {
     return `app:${app.displayName.toLowerCase()}`;
   }
@@ -579,7 +581,7 @@ export function App() {
                 onValueChange={(v) => setAudienceView(v === "audience")}
               />
               <span className="truncate text-xs text-muted-foreground">
-                Safe Screen · Discord / OBS
+                Safe Screen · Discord / Zoom / OBS
               </span>
             </div>
 

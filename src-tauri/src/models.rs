@@ -90,24 +90,36 @@ impl ProtectionRule {
     /// so a single rule matches `.Root.exe`, `.exe`, `ApplicationFrameHost.exe` UWP frames, and web tabs.
     pub fn normalize(&mut self) {
         let mut was_root_proc = false;
+        let mut was_zoom_helper = false;
         if let Some(ref mut proc_kw) = self.match_process {
             let lower = proc_kw.trim().to_ascii_lowercase();
             let stripped_exe = lower.strip_suffix(".exe").unwrap_or(&lower);
             let stripped = if let Some(base) = stripped_exe.strip_suffix(".root") {
                 was_root_proc = true;
                 base
+            } else if stripped_exe == "cpthost" {
+                was_zoom_helper = true;
+                "zoom"
             } else {
                 stripped_exe
             };
             *proc_kw = stripped.to_string();
         }
 
+        if was_zoom_helper && self.id == "app-cpthost" {
+            self.id = "app-zoom".into();
+            self.name = "Zoom".into();
+            self.short_name = "Zoom".into();
+            self.icon_key = "zoom".into();
+        }
+
         let is_store_multi = was_root_proc
+            || was_zoom_helper
             || matches!(
                 self.match_process.as_deref(),
-                Some("whatsapp" | "discord" | "telegram")
+                Some("whatsapp" | "discord" | "telegram" | "zoom")
             )
-            || matches!(self.icon_key.as_str(), "whatsapp" | "discord");
+            || matches!(self.icon_key.as_str(), "whatsapp" | "discord" | "zoom");
 
         if is_store_multi {
             if self
@@ -144,7 +156,14 @@ impl ProtectionRule {
             .match_process
             .as_ref()
             .filter(|p| !p.trim().is_empty())
-            .map(|p| proc_lower.contains(&p.to_ascii_lowercase()));
+            .map(|p| {
+                let kw = p.to_ascii_lowercase();
+                if kw == "zoom" {
+                    proc_lower.contains("zoom") || proc_lower.contains("cpthost")
+                } else {
+                    proc_lower.contains(&kw)
+                }
+            });
 
         let title_match = self
             .match_title_contains
@@ -415,6 +434,30 @@ mod tests {
         assert!(rule.matches_app(&sample_app(
             "chrome.exe",
             "(3) WhatsApp - Google Chrome",
+            false
+        )));
+        assert!(!rule.matches_app(&sample_app("Discord.exe", "Discord", false)));
+    }
+
+    #[test]
+    fn test_normalize_zoom_matches_zoom_cpthost_and_web_tabs() {
+        let mut rule = ProtectionRule::from_detected_app(
+            &sample_app("CptHost.exe", "Zoom Meeting", false),
+            RedactionMode::Hide,
+        );
+        rule.normalize();
+
+        assert_eq!(rule.id, "app-zoom");
+        assert_eq!(rule.match_process.as_deref(), Some("zoom"));
+        assert_eq!(rule.match_title_contains.as_deref(), Some("zoom"));
+        assert!(rule.match_any);
+
+        assert!(rule.matches_app(&sample_app("Zoom.exe", "Zoom Workplace", false)));
+        assert!(rule.matches_app(&sample_app("Zoom.exe", "", false)));
+        assert!(rule.matches_app(&sample_app("CptHost.exe", "", false)));
+        assert!(rule.matches_app(&sample_app(
+            "chrome.exe",
+            "Zoom Meeting - Google Chrome",
             false
         )));
         assert!(!rule.matches_app(&sample_app("Discord.exe", "Discord", false)));

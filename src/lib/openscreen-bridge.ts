@@ -292,12 +292,16 @@ export function buildRuleForDetectedApp(
   const procLower = app.processName.toLowerCase();
   const isUwpHost = procLower === "applicationframehost.exe";
   const isRootProc = procLower.endsWith(".root.exe");
-  const stem = procLower.replace(/\.root\.exe$/i, "").replace(/\.exe$/i, "");
+  const rawStem = procLower.replace(/\.root\.exe$/i, "").replace(/\.exe$/i, "");
+  const isZoomProc = rawStem === "zoom" || rawStem === "cpthost";
+  const stem = isZoomProc ? "zoom" : rawStem;
   const isMultiProcessApp =
     isUwpHost ||
     isRootProc ||
+    isZoomProc ||
     app.iconKey === "whatsapp" ||
-    app.iconKey === "discord";
+    app.iconKey === "discord" ||
+    app.iconKey === "zoom";
   const slug = (isUwpHost ? app.displayName.toLowerCase() : stem).replace(
     /[^a-z0-9]+/g,
     "-"
@@ -385,7 +389,12 @@ export function findAllMatchingRulesForApp(
   const candidates = rules.filter((r) => {
     if (r.category !== "app") return false;
     const pMatch = r.matchProcess
-      ? procLower.includes(r.matchProcess.toLowerCase())
+      ? (() => {
+          const kw = r.matchProcess.toLowerCase();
+          return kw === "zoom"
+            ? procLower.includes("zoom") || procLower.includes("cpthost")
+            : procLower.includes(kw);
+        })()
       : null;
     const tMatch = r.matchTitleContains
       ? titleLower.includes(r.matchTitleContains.toLowerCase())

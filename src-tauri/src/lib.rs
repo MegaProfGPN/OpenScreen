@@ -860,6 +860,9 @@ fn minimize_main_window(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn set_live(app: AppHandle, state: State<'_, AppState>, live: bool) -> bool {
     *lock_safe(&state.live) = live;
+    if live && !state.safe_screen.is_open() {
+        let _ = state.safe_screen.open_background(app.clone());
+    }
     if !live {
         lock_safe(&state.fps_tracker).smoothed_fps = 0.0;
         // Release active freeze cleanly when pausing engine to Standby
