@@ -1,20 +1,33 @@
 use crate::mcp_server::handle_jsonrpc_with;
-use crate::models::{ProtectionRule, RedactionMode, RuleCategory};
+use crate::models::{slugify_id, ProtectionRule, RedactionMode, RuleCategory};
 use crate::{
-    build_snapshot, close_safe_screen_inner, merged_detected_apps, open_safe_screen_inner,
-    persist_current_settings, set_freeze_enabled_inner, set_screen_freeze_inner,
-    sync_main_capture_bypass, update_freeze_shortcut_inner, AppState,
+    build_snapshot, close_safe_screen_inner, lock_safe, merged_detected_apps,
+    open_safe_screen_inner, persist_current_settings, set_capture_bypass_inner,
+    set_freeze_enabled_inner, set_live_inner, set_screen_freeze_inner, sync_main_capture_bypass,
+    update_freeze_shortcut_inner, AppState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::thread;
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const BRIDGE_ADDR: &str = "127.0.0.1:17420";
+const MAX_BRIDGE_WORKERS: usize = 16;
+const MAX_HEADER_COUNT: usize = 64;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 1_048_576;
 
-#[derive(Debug, Deserialize)]
+static BRIDGE_TOKEN: OnceLock<String> = OnceLock::new();
+static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum BridgeCommand {
     Status,
@@ -57,6 +70,98 @@ pub struct BridgeResponse {
     pub error: Option<String>,
 }
 
+pub fn bridge_token_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    Some(base.join("com.openscreen.privacy").join("bridge.token"))
+}
+
+fn generate_bridge_token() -> String {
+    let mut out = String::with_capacity(64);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for round in 0..4u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(pid);
+        h.write_u128(nanos);
+        h.write_u64(round);
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+fn init_bridge_token() -> &'static str {
+    BRIDGE_TOKEN.get_or_init(|| {
+        let token = generate_bridge_token();
+        if let Some(path) = bridge_token_path() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(err) = std::fs::write(&path, &token) {
+                eprintln!(
+                    "[OpenScreen] Warning: could not write bridge token to {}: {err}",
+                    path.display()
+                );
+            }
+        }
+        token
+    })
+}
+
+pub fn read_bridge_token() -> Option<String> {
+    let path = bridge_token_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn validate_bridge_auth(
+    headers: &[(String, String)],
+    expected_token: &str,
+    path: &str,
+) -> Result<(), &'static str> {
+    if path.starts_with("/mcp")
+        && std::env::var("OPENSCREEN_ALLOW_UNAUTH_HTTP_MCP").as_deref() == Ok("1")
+    {
+        return Ok(());
+    }
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("x-openscreen-token")
+            && constant_time_eq(v.trim().as_bytes(), expected_token.as_bytes())
+        {
+            return Ok(());
+        }
+        if k.eq_ignore_ascii_case("authorization") {
+            let trimmed = v.trim();
+            if let Some(bearer) = trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))
+            {
+                if constant_time_eq(bearer.trim().as_bytes(), expected_token.as_bytes()) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err("Unauthorized: missing or invalid OpenScreen bridge token")
+}
+
 /// Validates HTTP headers against browser CSRF and DNS rebinding attacks.
 /// Rejects any request carrying browser origin/fetch headers (`Origin`, `Sec-Fetch-Site`, `Referer`)
 /// and requires `Host` (when present) to be strictly `127.0.0.1:17420` or `localhost:17420`.
@@ -78,26 +183,93 @@ pub fn validate_bridge_headers(headers: &[(String, String)]) -> Result<(), &'sta
     Ok(())
 }
 
+struct WorkerGuard;
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Starts a strictly loopback-only (`127.0.0.1:17420`) HTTP server inside `openscreen.exe`
 /// serving BOTH:
 /// - `POST /mcp`     -> Direct Streamable HTTP MCP JSON-RPC 2.0 endpoint for Antigravity
 /// - `POST /command` -> Fast internal IPC for `openscreen.exe --mcp` stdio mode & single-instance focus
 pub fn start_bridge_server(app: AppHandle) {
+    let token = init_bridge_token().to_string();
     thread::spawn(move || {
-        let Ok(listener) = TcpListener::bind(BRIDGE_ADDR) else {
-            return;
+        let listener = match TcpListener::bind(BRIDGE_ADDR) {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("[OpenScreen] Failed to bind localhost bridge on {BRIDGE_ADDR}: {err}");
+                return;
+            }
         };
 
-        for stream in listener.incoming().flatten() {
+        for mut stream in listener.incoming().flatten() {
+            if ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel) >= MAX_BRIDGE_WORKERS {
+                ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+                write_http(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    r#"{"ok":false,"error":"Too many concurrent bridge requests"}"#,
+                );
+                continue;
+            }
             let app_clone = app.clone();
+            let token_clone = token.clone();
             thread::spawn(move || {
-                handle_connection(stream, &app_clone);
+                let _guard = WorkerGuard;
+                handle_connection(stream, &app_clone, &token_clone);
             });
         }
     });
 }
 
-fn handle_connection(mut stream: TcpStream, app: &AppHandle) {
+fn read_chunked_body<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (&'static str, &'static str)> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader
+            .read_line(&mut size_line)
+            .map_err(|_| ("400 Bad Request", "Failed to read chunk size"))?;
+        if n == 0 || size_line.len() > 256 {
+            return Err(("400 Bad Request", "Invalid chunked encoding"));
+        }
+        let hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex, 16)
+            .map_err(|_| ("400 Bad Request", "Invalid chunk size"))?;
+        if chunk_size == 0 {
+            // Drain trailing headers until empty CRLF line
+            let mut trailer = String::new();
+            for _ in 0..16 {
+                trailer.clear();
+                if reader.read_line(&mut trailer).unwrap_or(0) == 0 || trailer.trim().is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(chunk_size) > max_bytes {
+            return Err(("413 Payload Too Large", "Request body exceeds 1 MiB limit"));
+        }
+        let start = out.len();
+        out.resize(start + chunk_size, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .map_err(|_| ("400 Bad Request", "Truncated chunk payload"))?;
+        // Consume CRLF after chunk payload
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|_| ("400 Bad Request", "Missing CRLF after chunk"))?;
+    }
+    Ok(out)
+}
+
+fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &str) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
 
@@ -107,7 +279,7 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle) {
     });
 
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() {
+    if reader.read_line(&mut request_line).is_err() || request_line.len() > 2048 {
         return;
     }
 
@@ -124,11 +296,26 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle) {
         return;
     }
 
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut total_header_bytes: usize = 0;
     let mut headers: Vec<(String, String)> = Vec::new();
     loop {
         let mut header = String::new();
-        if reader.read_line(&mut header).is_err() {
+        let n = match reader.read_line(&mut header) {
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        if n == 0 {
+            return;
+        }
+        total_header_bytes += n;
+        if headers.len() >= MAX_HEADER_COUNT || total_header_bytes > MAX_HEADER_BYTES {
+            write_http(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                r#"{"ok":false,"error":"Too many or overly large HTTP headers"}"#,
+            );
             return;
         }
         let trimmed = header.trim();
@@ -139,7 +326,21 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle) {
             let key = k.trim().to_string();
             let val = v.trim().to_string();
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse().unwrap_or(0);
+                match val.parse::<usize>() {
+                    Ok(len) => content_length = Some(len),
+                    Err(_) => {
+                        write_http(
+                            &mut stream,
+                            "400 Bad Request",
+                            r#"{"ok":false,"error":"Invalid Content-Length header"}"#,
+                        );
+                        return;
+                    }
+                }
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
             }
             headers.push((key, val));
         }
@@ -152,10 +353,45 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle) {
         return;
     }
 
-    let mut body = vec![0u8; content_length.min(1_048_576)];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
+    if let Err(reason) = validate_bridge_auth(&headers, expected_token, &path) {
+        let msg = serde_json::to_string(&json!({ "ok": false, "error": reason }))
+            .unwrap_or_else(|_| r#"{"ok":false,"error":"Unauthorized"}"#.into());
+        write_http(&mut stream, "401 Unauthorized", &msg);
         return;
     }
+
+    let body = if is_chunked {
+        match read_chunked_body(&mut reader, MAX_BODY_BYTES) {
+            Ok(b) => b,
+            Err((status, reason)) => {
+                let msg = serde_json::to_string(&json!({ "ok": false, "error": reason }))
+                    .unwrap_or_else(|_| r#"{"ok":false,"error":"Bad body"}"#.into());
+                write_http(&mut stream, status, &msg);
+                return;
+            }
+        }
+    } else if let Some(len) = content_length {
+        if len > MAX_BODY_BYTES {
+            write_http(
+                &mut stream,
+                "413 Payload Too Large",
+                r#"{"ok":false,"error":"Request body exceeds 1 MiB limit"}"#,
+            );
+            return;
+        }
+        let mut buf = vec![0u8; len];
+        if len > 0 && reader.read_exact(&mut buf).is_err() {
+            return;
+        }
+        buf
+    } else {
+        write_http(
+            &mut stream,
+            "411 Length Required",
+            r#"{"ok":false,"error":"Content-Length or chunked Transfer-Encoding required"}"#,
+        );
+        return;
+    };
 
     // Streamable HTTP MCP endpoint (`POST /mcp`)
     if path.starts_with("/mcp") {
@@ -200,72 +436,102 @@ fn write_http(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
+fn require_bool_arg(args: &Value, key: &str) -> Result<bool, String> {
+    args.get(key)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("Missing or invalid boolean parameter '{key}'"))
+}
+
+fn require_str_arg(args: &Value, key: &str) -> Result<String, String> {
+    let val = args
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Missing or empty string parameter '{key}'"))?;
+    Ok(val.to_string())
+}
+
+/// Shared strict argument validator for BOTH in-process HTTP MCP and stdio `--mcp` mode.
+pub(crate) fn parse_mcp_tool_command(name: &str, args: &Value) -> Result<BridgeCommand, String> {
+    match name {
+        "openscreen_status" => Ok(BridgeCommand::Status),
+        "openscreen_list_detected_apps" => Ok(BridgeCommand::ListDetectedApps),
+        "openscreen_set_live" => Ok(BridgeCommand::SetLive {
+            live: require_bool_arg(args, "live")?,
+        }),
+        "openscreen_set_panic_blackout" => Ok(BridgeCommand::SetPanicBlackout {
+            enabled: require_bool_arg(args, "enabled")?,
+        }),
+        "openscreen_set_capture_bypass" => Ok(BridgeCommand::SetCaptureBypass {
+            enabled: require_bool_arg(args, "enabled")?,
+        }),
+        "openscreen_set_freeze_enabled" => Ok(BridgeCommand::SetFreezeEnabled {
+            enabled: require_bool_arg(args, "enabled")?,
+        }),
+        "openscreen_set_screen_freeze" => Ok(BridgeCommand::SetScreenFreeze {
+            frozen: require_bool_arg(args, "frozen")?,
+        }),
+        "openscreen_set_freeze_shortcut" => Ok(BridgeCommand::SetFreezeShortcut {
+            shortcut: require_str_arg(args, "shortcut")?,
+        }),
+        "openscreen_set_safe_screen" => Ok(BridgeCommand::SetSafeScreen {
+            open: require_bool_arg(args, "open")?,
+        }),
+        "openscreen_set_app_rule" => {
+            let target = require_str_arg(args, "target")?;
+            let mode_str = require_str_arg(args, "mode")?;
+            let mode = match mode_str.to_ascii_lowercase().as_str() {
+                "blur" => RedactionMode::Blur,
+                "cover" => RedactionMode::Cover,
+                "hide" => RedactionMode::Hide,
+                other => {
+                    return Err(format!(
+                        "Invalid redaction mode '{other}'; expected 'blur', 'cover', or 'hide'"
+                    ))
+                }
+            };
+            let enabled = require_bool_arg(args, "enabled")?;
+            let match_type = match args.get("match_type") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                    "process" => Some("process".to_string()),
+                    "title" => Some("title".to_string()),
+                    other => {
+                        return Err(format!(
+                            "Invalid match_type '{other}'; expected 'process' or 'title'"
+                        ))
+                    }
+                },
+                Some(_) => return Err("Invalid parameter 'match_type'; expected string".into()),
+            };
+            Ok(BridgeCommand::SetAppRule {
+                target,
+                mode,
+                enabled,
+                match_type,
+            })
+        }
+        other => Err(format!("Unknown OpenScreen MCP tool: {other}")),
+    }
+}
+
 fn dispatch_mcp_tool_in_process(
     name: &str,
     args: &Value,
     app: &AppHandle,
 ) -> Result<Value, String> {
-    let cmd = match name {
-        "openscreen_launch" => {
-            let _ = dispatch_command(BridgeCommand::FocusMain, app);
-            let resp = dispatch_command(BridgeCommand::Status, app);
-            return Ok(json!({
-                "launched": false,
-                "alreadyRunning": true,
-                "status": resp.data
-            }));
-        }
-        "openscreen_status" => BridgeCommand::Status,
-        "openscreen_list_detected_apps" => BridgeCommand::ListDetectedApps,
-        "openscreen_set_live" => BridgeCommand::SetLive {
-            live: args.get("live").and_then(Value::as_bool).unwrap_or(true),
-        },
-        "openscreen_set_panic_blackout" => BridgeCommand::SetPanicBlackout {
-            enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-        },
-        "openscreen_set_capture_bypass" => BridgeCommand::SetCaptureBypass {
-            enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-        },
-        "openscreen_set_freeze_enabled" => BridgeCommand::SetFreezeEnabled {
-            enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-        },
-        "openscreen_set_screen_freeze" => BridgeCommand::SetScreenFreeze {
-            frozen: args.get("frozen").and_then(Value::as_bool).unwrap_or(true),
-        },
-        "openscreen_set_freeze_shortcut" => BridgeCommand::SetFreezeShortcut {
-            shortcut: args
-                .get("shortcut")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-        },
-        "openscreen_set_safe_screen" => BridgeCommand::SetSafeScreen {
-            open: args.get("open").and_then(Value::as_bool).unwrap_or(true),
-        },
-        "openscreen_set_app_rule" => {
-            let mode_str = args.get("mode").and_then(Value::as_str).unwrap_or("blur");
-            let mode = match mode_str {
-                "cover" => RedactionMode::Cover,
-                "hide" => RedactionMode::Hide,
-                _ => RedactionMode::Blur,
-            };
-            BridgeCommand::SetAppRule {
-                target: args
-                    .get("target")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                mode,
-                enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                match_type: args
-                    .get("match_type")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-            }
-        }
-        other => return Err(format!("Unknown OpenScreen MCP tool: {other}")),
-    };
+    if name == "openscreen_launch" {
+        let _ = dispatch_command(BridgeCommand::FocusMain, app);
+        let resp = dispatch_command(BridgeCommand::Status, app);
+        return Ok(json!({
+            "launched": false,
+            "alreadyRunning": true,
+            "status": resp.data
+        }));
+    }
 
+    let cmd = parse_mcp_tool_command(name, args)?;
     let resp = dispatch_command(cmd, app);
     if resp.ok {
         Ok(resp.data)
@@ -300,35 +566,19 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             ok_json(apps)
         }
         BridgeCommand::SetLive { live } => {
-            *state.live.lock().unwrap_or_else(|e| e.into_inner()) = live;
-            let _ = sync_main_capture_bypass(app, &state);
-            state.invalidate_frame_caches();
-            let _ = app.emit("openscreen://state-changed", ());
+            let _ = set_live_inner(app, &state, live);
             ok_json(build_snapshot(&state))
         }
         BridgeCommand::SetPanicBlackout { enabled } => {
-            *state
-                .panic_blackout
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = enabled;
+            *lock_safe(&state.panic_blackout) = enabled;
             state.invalidate_frame_caches();
             let _ = app.emit("openscreen://panic-changed", enabled);
             let _ = app.emit("openscreen://state-changed", ());
             ok_json(build_snapshot(&state))
         }
         BridgeCommand::SetCaptureBypass { enabled } => {
-            *state
-                .capture_bypass_enabled
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = enabled;
-            match sync_main_capture_bypass(app, &state) {
-                Ok(()) => {
-                    state.invalidate_frame_caches();
-                    persist_current_settings(app, &state);
-                    let _ = app.emit("openscreen://bypass-changed", enabled);
-                    let _ = app.emit("openscreen://state-changed", ());
-                    ok_json(build_snapshot(&state))
-                }
+            match set_capture_bypass_inner(app, &state, enabled) {
+                Ok(_) => ok_json(build_snapshot(&state)),
                 Err(e) => err_json(e),
             }
         }
@@ -368,45 +618,72 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             enabled,
             match_type,
         } => {
-            let normalized = target.trim().to_ascii_lowercase();
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                return err_json("Target app or tab keyword cannot be empty".into());
+            }
+            let by_title = match_type
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("title"));
+            let normalized_raw = trimmed.to_ascii_lowercase();
+            let normalized = if by_title {
+                normalized_raw.clone()
+            } else {
+                let stem = normalized_raw
+                    .strip_suffix(".root.exe")
+                    .or_else(|| normalized_raw.strip_suffix(".exe"))
+                    .or_else(|| normalized_raw.strip_suffix(".root"))
+                    .unwrap_or(&normalized_raw);
+                if stem == "cpthost" {
+                    "zoom".to_string()
+                } else {
+                    stem.to_string()
+                }
+            };
             if normalized.is_empty() {
                 return err_json("Target app or tab keyword cannot be empty".into());
             }
 
             {
-                let mut rules = state.rules.lock().unwrap();
+                let mut rules = lock_safe(&state.rules);
                 if let Some(existing) = rules.iter_mut().find(|r| {
                     r.category != RuleCategory::Ocr
                         && (r.id.eq_ignore_ascii_case(&normalized)
+                            || r.id.eq_ignore_ascii_case(&format!("app-{normalized}"))
                             || r.name.eq_ignore_ascii_case(&normalized)
                             || r.match_process
                                 .as_ref()
                                 .is_some_and(|p| p.eq_ignore_ascii_case(&normalized))
-                            || r.match_title_contains
-                                .as_ref()
-                                .is_some_and(|t| t.eq_ignore_ascii_case(&normalized)))
+                            || (by_title
+                                && r.match_title_contains
+                                    .as_ref()
+                                    .is_some_and(|t| t.eq_ignore_ascii_case(&normalized))))
                 }) {
                     existing.mode = mode;
                     existing.enabled = enabled;
+                    existing.normalize();
                 } else {
-                    let by_title = match_type
-                        .as_deref()
-                        .is_some_and(|m| m.eq_ignore_ascii_case("title"));
-                    let clean_slug: String = normalized
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                        .collect();
-                    let display = capitalize(&target);
-                    let icon_key = crate::win32_apps::classify_process(&target, &target).1;
+                    let clean_slug = slugify_id(&normalized);
+                    let display = capitalize(&normalized);
+                    let source_exe = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+                        trimmed.to_string()
+                    } else {
+                        format!("{normalized}.exe")
+                    };
+                    let icon_key = crate::win32_apps::classify_process(&source_exe, &display).1;
 
-                    rules.push(ProtectionRule {
-                        id: format!("mcp-{clean_slug}"),
+                    let mut rule = ProtectionRule {
+                        id: if by_title {
+                            format!("tab-{clean_slug}")
+                        } else {
+                            format!("app-{clean_slug}")
+                        },
                         name: display.clone(),
                         short_name: display,
                         source_label: if by_title {
                             "Browser tab".into()
                         } else {
-                            format!("{target}.exe")
+                            source_exe
                         },
                         match_process: if by_title {
                             None
@@ -424,7 +701,9 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                         enabled,
                         mode,
                         pinned: false,
-                    });
+                    };
+                    rule.normalize();
+                    rules.push(rule);
                 }
             }
 
@@ -501,5 +780,57 @@ mod tests {
             }
             _ => panic!("expected SetAppRule"),
         }
+    }
+
+    #[test]
+    fn test_parse_mcp_tool_command_rejects_missing_or_wrong_typed_args() {
+        assert!(parse_mcp_tool_command("openscreen_set_panic_blackout", &json!({})).is_err());
+        assert!(parse_mcp_tool_command(
+            "openscreen_set_panic_blackout",
+            &json!({"enabled": "false"})
+        )
+        .is_err());
+        assert!(parse_mcp_tool_command(
+            "openscreen_set_app_rule",
+            &json!({"target": "whatsapp", "mode": "invalid", "enabled": true})
+        )
+        .is_err());
+        assert!(parse_mcp_tool_command(
+            "openscreen_set_app_rule",
+            &json!({"target": "whatsapp", "mode": "hide", "enabled": false})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_validate_bridge_auth_and_chunked_body_decoding() {
+        let token = "secret-test-token";
+        assert!(validate_bridge_auth(&[], token, "/command").is_err());
+        assert!(validate_bridge_auth(
+            &[("X-OpenScreen-Token".into(), "wrong".into())],
+            token,
+            "/command"
+        )
+        .is_err());
+        assert!(validate_bridge_auth(
+            &[("X-OpenScreen-Token".into(), token.into())],
+            token,
+            "/command"
+        )
+        .is_ok());
+        assert!(validate_bridge_auth(
+            &[("Authorization".into(), format!("Bearer {token}"))],
+            token,
+            "/mcp"
+        )
+        .is_ok());
+
+        let chunked = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(&chunked[..]);
+        let decoded = read_chunked_body(&mut cursor, 1024).expect("chunked decode");
+        assert_eq!(decoded, b"hello world");
+
+        let mut cursor_small = std::io::Cursor::new(&chunked[..]);
+        assert!(read_chunked_body(&mut cursor_small, 8).is_err());
     }
 }

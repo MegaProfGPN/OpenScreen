@@ -1,26 +1,16 @@
-use crate::mcp_bridge::BRIDGE_ADDR;
-use crate::win32_apps::enumerate_detected_apps;
-use serde::{Deserialize, Serialize};
+use crate::mcp_bridge::{parse_mcp_tool_command, read_bridge_token, BRIDGE_ADDR};
+use crate::win32_apps::{enumerate_detected_apps, is_windows_notification_toast};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "openscreen";
 pub const SERVER_VERSION: &str = "4.0.0";
-
-#[derive(Debug, Deserialize)]
-pub struct JsonRpcRequest {
-    #[allow(dead_code)]
-    pub jsonrpc: Option<String>,
-    pub id: Option<Value>,
-    pub method: String,
-    #[serde(default)]
-    pub params: Value,
-}
 
 #[derive(Debug, Serialize)]
 pub struct JsonRpcResponse {
@@ -227,8 +217,8 @@ pub fn handle_jsonrpc_with<F>(line: &str, mut exec_tool: F) -> Option<JsonRpcRes
 where
     F: FnMut(&str, &Value) -> Result<Value, String>,
 {
-    let req: JsonRpcRequest = match serde_json::from_str(line) {
-        Ok(r) => r,
+    let raw_val: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
         Err(err) => {
             return Some(JsonRpcResponse {
                 jsonrpc: "2.0",
@@ -242,10 +232,36 @@ where
         }
     };
 
-    // Notifications (no id) require no response per JSON-RPC 2.0 / MCP spec
-    let id = req.id?;
+    let Some(obj) = raw_val.as_object() else {
+        return Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id: Value::Null,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32600,
+                message: "Invalid Request: expected JSON object".into(),
+            }),
+        });
+    };
 
-    match req.method.as_str() {
+    // Per JSON-RPC 2.0: absence of `id` indicates a notification (no response);
+    // explicit `"id": null` is a request and MUST receive a response with `"id": null`.
+    let id = obj.get("id")?.clone();
+
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32600,
+                message: "Invalid Request: missing string 'method'".into(),
+            }),
+        });
+    };
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
         "initialize" => Some(JsonRpcResponse {
             jsonrpc: "2.0",
             id,
@@ -274,9 +290,8 @@ where
             error: None,
         }),
         "tools/call" => {
-            let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = req
-                .params
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
@@ -319,8 +334,11 @@ fn call_local_gui_bridge(payload: Value) -> Result<Value, String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
+    let token_header = read_bridge_token()
+        .map(|t| format!("X-OpenScreen-Token: {t}\r\n"))
+        .unwrap_or_default();
     let req = format!(
-        "POST /command HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /command HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\n{token_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -358,7 +376,8 @@ fn locate_self_exe() -> Option<PathBuf> {
 }
 
 fn launch_gui_instance() -> Result<Value, String> {
-    if let Ok(status) = call_local_gui_bridge(json!({ "action": "status" })) {
+    if call_local_gui_bridge(json!({ "action": "focus_main" })).is_ok() {
+        let status = call_local_gui_bridge(json!({ "action": "status" })).unwrap_or(Value::Null);
         return Ok(json!({
             "launched": false,
             "alreadyRunning": true,
@@ -369,8 +388,12 @@ fn launch_gui_instance() -> Result<Value, String> {
     let exe =
         locate_self_exe().ok_or_else(|| "Could not resolve openscreen.exe path".to_string())?;
 
-    // Spawn the SAME binary without `--mcp` so it opens the desktop flyout GUI.
+    // Spawn the SAME binary without `--mcp` and detach stdio completely so the GUI/WebView2
+    // process can never write to or hold open the MCP JSON-RPC stdio pipes.
     Command::new(&exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Failed to spawn {}: {e}", exe.display()))?;
 
@@ -394,60 +417,25 @@ fn launch_gui_instance() -> Result<Value, String> {
 }
 
 fn execute_stdio_tool(name: &str, args: &Value) -> Result<Value, String> {
-    match name {
-        "openscreen_launch" => launch_gui_instance(),
-        "openscreen_status" => call_local_gui_bridge(json!({ "action": "status" })),
-        "openscreen_list_detected_apps" => {
-            match call_local_gui_bridge(json!({ "action": "list_detected_apps" })) {
-                Ok(data) => Ok(data),
-                Err(_) => {
-                    let apps = enumerate_detected_apps(std::process::id());
-                    Ok(json!({
-                        "source": "direct_win32",
-                        "openscreenRunning": false,
-                        "count": apps.len(),
-                        "apps": apps
-                    }))
-                }
-            }
-        }
-        "openscreen_set_app_rule" => call_local_gui_bridge(json!({
-            "action": "set_app_rule",
-            "target": args.get("target").and_then(Value::as_str).unwrap_or(""),
-            "mode": args.get("mode").and_then(Value::as_str).unwrap_or("blur"),
-            "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-            "match_type": args.get("match_type").and_then(Value::as_str)
-        })),
-        "openscreen_set_capture_bypass" => call_local_gui_bridge(json!({
-            "action": "set_capture_bypass",
-            "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true)
-        })),
-        "openscreen_set_freeze_enabled" => call_local_gui_bridge(json!({
-            "action": "set_freeze_enabled",
-            "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true)
-        })),
-        "openscreen_set_screen_freeze" => call_local_gui_bridge(json!({
-            "action": "set_screen_freeze",
-            "frozen": args.get("frozen").and_then(Value::as_bool).unwrap_or(true)
-        })),
-        "openscreen_set_freeze_shortcut" => call_local_gui_bridge(json!({
-            "action": "set_freeze_shortcut",
-            "shortcut": args.get("shortcut").and_then(Value::as_str).unwrap_or("")
-        })),
-        "openscreen_set_panic_blackout" => call_local_gui_bridge(json!({
-            "action": "set_panic_blackout",
-            "enabled": args.get("enabled").and_then(Value::as_bool).unwrap_or(true)
-        })),
-        "openscreen_set_safe_screen" => call_local_gui_bridge(json!({
-            "action": "set_safe_screen",
-            "open": args.get("open").and_then(Value::as_bool).unwrap_or(true)
-        })),
-        "openscreen_set_live" => call_local_gui_bridge(json!({
-            "action": "set_live",
-            "live": args.get("live").and_then(Value::as_bool).unwrap_or(true)
-        })),
-        other => Err(format!("Unknown OpenScreen MCP tool: {other}")),
+    if name == "openscreen_launch" {
+        return launch_gui_instance();
     }
+    if name == "openscreen_list_detected_apps" {
+        return match call_local_gui_bridge(json!({ "action": "list_detected_apps" })) {
+            Ok(data) => Ok(data),
+            Err(_) => {
+                let apps: Vec<_> = enumerate_detected_apps(std::process::id())
+                    .into_iter()
+                    .filter(|app| !is_windows_notification_toast(app))
+                    .collect();
+                Ok(json!(apps))
+            }
+        };
+    }
+
+    let cmd = parse_mcp_tool_command(name, args)?;
+    let payload = serde_json::to_value(cmd).map_err(|e| e.to_string())?;
+    call_local_gui_bridge(payload)
 }
 
 /// If an OpenScreen GUI instance is already listening on localhost, brings it to the foreground
@@ -500,5 +488,13 @@ mod tests {
     fn test_notification_returns_none() {
         let req = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         assert!(handle_jsonrpc_with(req, |_, _| Ok(json!({}))).is_none());
+    }
+
+    #[test]
+    fn test_explicit_null_id_is_handled_as_request_not_notification() {
+        let req = r#"{"jsonrpc":"2.0","id":null,"method":"ping","params":{}}"#;
+        let resp = handle_jsonrpc_with(req, |_, _| Ok(json!({}))).expect("null id must respond");
+        assert_eq!(resp.id, Value::Null);
+        assert!(resp.error.is_none());
     }
 }

@@ -49,15 +49,14 @@ impl CleanBackground {
         height: u32,
         excluded: &[WindowRect],
     ) {
-        let same_size = self.width == width
-            && self.height == height
-            && self.rgba.len() == frame_pixels.len();
-        if same_size
-            && self.all_known
-            && self
-                .last_update
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
-        {
+        let same_size =
+            self.width == width && self.height == height && self.rgba.len() == frame_pixels.len();
+        let throttle = if self.all_known {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(80)
+        };
+        if same_size && self.last_update.is_some_and(|t| t.elapsed() < throttle) {
             return;
         }
         self.update_outside_rects(frame_pixels, width, height, excluded);
@@ -179,6 +178,12 @@ impl CleanBackground {
             return;
         }
 
+        let (border_px, fill_px) = if self.is_bgra {
+            ([64u8, 48, 43, 255], [27u8, 21, 19, 255])
+        } else {
+            ([43u8, 48, 64, 255], [19u8, 21, 27, 255])
+        };
+
         for y in y0..y1 {
             let is_border_y = y < y0 + 2 || y + 2 >= y1;
             for x in x0..x1 {
@@ -188,17 +193,11 @@ impl CleanBackground {
                     rgba[b_idx..b_idx + 4].copy_from_slice(&self.rgba[b_idx..b_idx + 4]);
                 } else {
                     let is_border = is_border_y || x < x0 + 2 || x + 2 >= x1;
-                    if is_border {
-                        rgba[b_idx] = 43;
-                        rgba[b_idx + 1] = 48;
-                        rgba[b_idx + 2] = 64;
-                        rgba[b_idx + 3] = 255;
+                    rgba[b_idx..b_idx + 4].copy_from_slice(if is_border {
+                        &border_px
                     } else {
-                        rgba[b_idx] = 19;
-                        rgba[b_idx + 1] = 21;
-                        rgba[b_idx + 2] = 27;
-                        rgba[b_idx + 3] = 255;
-                    }
+                        &fill_px
+                    });
                 }
             }
         }
@@ -898,5 +897,33 @@ mod tests {
         assert_eq!(&frame[0..4], &[200, 200, 200, 200]);
         let inside = (2 * 8 + 2) * 4;
         assert_eq!(&frame[inside..inside + 4], &[42, 42, 42, 42]);
+    }
+
+    #[test]
+    fn test_clean_background_throttles_when_unknown_and_respects_bgra_fallback() {
+        let mut bg = CleanBackground::new_bgra();
+        let excluded = [WindowRect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        }];
+        let frame1 = vec![10u8; 8 * 8 * 4];
+        bg.update_outside_rects_throttled(&frame1, 8, 8, &excluded);
+        assert!(!bg.all_known);
+        let first_ts = bg.last_update.expect("last_update set");
+
+        // Immediate second call while !all_known must be throttled
+        let frame2 = vec![99u8; 8 * 8 * 4];
+        bg.update_outside_rects_throttled(&frame2, 8, 8, &excluded);
+        assert_eq!(bg.last_update, Some(first_ts));
+
+        // Unknown pixel fallback in BGRA mode must write B=64, G=48, R=43, A=255 for border
+        // and B=27, G=21, R=19, A=255 for interior
+        let mut out = vec![0u8; 8 * 8 * 4];
+        bg.restore_rect(&mut out, 8, 8, excluded[0]);
+        assert_eq!(&out[0..4], &[64, 48, 43, 255]);
+        let center = (4 * 8 + 4) * 4;
+        assert_eq!(&out[center..center + 4], &[27, 21, 19, 255]);
     }
 }

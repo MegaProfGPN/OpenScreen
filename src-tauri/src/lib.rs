@@ -26,7 +26,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
-fn lock_safe<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock_safe<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -91,6 +91,8 @@ pub struct AppState {
     pub scene_gen: std::sync::atomic::AtomicU64,
     pub last_local_preview_request: Mutex<Option<Instant>>,
     pub frozen_state: Arc<Mutex<Option<FrozenState>>>,
+    pub frozen_frame_seq: Arc<std::sync::atomic::AtomicU64>,
+    pub freeze_transition_lock: Mutex<()>,
     pub fps_tracker: Arc<Mutex<FpsTracker>>,
     pub last_latency_ms: Arc<Mutex<f32>>,
     pub quitting: AtomicBool,
@@ -159,6 +161,8 @@ impl Default for AppState {
             scene_gen: std::sync::atomic::AtomicU64::new(1),
             last_local_preview_request: Mutex::new(None),
             frozen_state: Arc::new(Mutex::new(None)),
+            frozen_frame_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            freeze_transition_lock: Mutex::new(()),
             fps_tracker: Arc::new(Mutex::new(FpsTracker::default())),
             last_latency_ms: Arc::new(Mutex::new(0.0)),
             quitting: AtomicBool::new(false),
@@ -166,10 +170,37 @@ impl Default for AppState {
     }
 }
 
+pub(crate) fn is_reserved_shortcut(sc: Shortcut) -> Option<&'static str> {
+    let panic_sc = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyP);
+    let bypass_sc = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyB);
+    if sc == panic_sc {
+        return Some("Ctrl+Shift+P is reserved for Instant Blackout");
+    }
+    if sc == bypass_sc {
+        return Some("Ctrl+Shift+B is reserved for Capture Bypass");
+    }
+    None
+}
+
 /// Parses a human-readable global shortcut (e.g. `"Ctrl+Shift+F"`, `"Ctrl+Z"`, `"F8"`)
 /// into a `(Shortcut, canonical_label)` pair.
 pub fn parse_shortcut_string(spec: &str) -> Result<(Shortcut, String), String> {
-    let parts: Vec<&str> = spec
+    // Handle legacy canonical `"Numpad+"` (which contains a literal `+`) before splitting on `+`
+    let normalized_spec = {
+        let trimmed = spec.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.rfind("numpad+") {
+            let mut s = String::with_capacity(trimmed.len() + 2);
+            s.push_str(&trimmed[..pos]);
+            s.push_str("NumpadAdd");
+            s.push_str(&trimmed[pos + "numpad+".len()..]);
+            s
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let parts: Vec<&str> = normalized_spec
         .split('+')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -327,11 +358,12 @@ fn parse_key_code(token: &str) -> Result<(Code, &'static str, bool), String> {
         "NUMPAD7" => (Code::Numpad7, "Numpad7", true),
         "NUMPAD8" => (Code::Numpad8, "Numpad8", true),
         "NUMPAD9" => (Code::Numpad9, "Numpad9", true),
-        "NUMPADADD" => (Code::NumpadAdd, "Numpad+", true),
-        "NUMPADSUBTRACT" => (Code::NumpadSubtract, "Numpad-", true),
-        "NUMPADMULTIPLY" => (Code::NumpadMultiply, "Numpad*", true),
-        "NUMPADDIVIDE" => (Code::NumpadDivide, "Numpad/", true),
-        "NUMPADDECIMAL" => (Code::NumpadDecimal, "Numpad.", true),
+        "NUMPADADD" | "NUMPAD+" => (Code::NumpadAdd, "NumpadAdd", true),
+        "NUMPADSUBTRACT" | "NUMPAD-" => (Code::NumpadSubtract, "NumpadSubtract", true),
+        "NUMPADMULTIPLY" | "NUMPAD*" => (Code::NumpadMultiply, "NumpadMultiply", true),
+        "NUMPADDIVIDE" | "NUMPAD/" => (Code::NumpadDivide, "NumpadDivide", true),
+        "NUMPADDECIMAL" | "NUMPAD." => (Code::NumpadDecimal, "NumpadDecimal", true),
+        "NUMPADENTER" => (Code::NumpadEnter, "NumpadEnter", true),
         "UP" | "ARROWUP" => (Code::ArrowUp, "Up", false),
         "DOWN" | "ARROWDOWN" => (Code::ArrowDown, "Down", false),
         "LEFT" | "ARROWLEFT" => (Code::ArrowLeft, "Left", false),
@@ -435,6 +467,13 @@ pub(crate) fn merged_detected_apps(_state: &AppState) -> Vec<DetectedApp> {
 
 pub(crate) fn build_snapshot(state: &AppState) -> EngineSnapshot {
     let detected = merged_detected_apps(state);
+    build_snapshot_with_detected(state, detected)
+}
+
+pub(crate) fn build_snapshot_with_detected(
+    state: &AppState,
+    detected: Vec<DetectedApp>,
+) -> EngineSnapshot {
     let live = *lock_safe(&state.live);
     let panic_blackout = *lock_safe(&state.panic_blackout);
     let freeze_enabled = *lock_safe(&state.freeze_enabled);
@@ -498,9 +537,11 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
             if !changed {
                 return None;
             }
+            state.frozen_frame_seq.fetch_add(1, Ordering::AcqRel);
             let bgra = Arc::new(frozen.bgra.clone());
             let w = frozen.width;
             let h = frozen.height;
+            drop(guard);
             *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
                 captured_at: Instant::now(),
                 max_width: preview.width,
@@ -655,78 +696,106 @@ pub(crate) fn set_freeze_enabled_inner(
     Ok(enabled)
 }
 
+/// Serialized toggle for Screen Freeze (global shortcut & tray menu) so concurrent presses
+/// cannot race on stale `screen_frozen` reads or overwrite an unfreeze with an in-flight capture.
+pub(crate) fn toggle_screen_freeze_inner(app: &AppHandle, state: &AppState) -> bool {
+    let _guard = lock_safe(&state.freeze_transition_lock);
+    let next = !*lock_safe(&state.screen_frozen);
+    set_screen_freeze_locked(app, state, next)
+}
+
 /// Locks or releases the active frozen frame (triggered by pressing the custom keybind while
 /// `freeze_enabled == true`, or directly via MCP). Does NOT turn off `freeze_enabled`.
 pub(crate) fn set_screen_freeze_inner(app: &AppHandle, state: &AppState, frozen: bool) -> bool {
-    if frozen {
-        let rules = lock_safe(&state.rules).clone();
-        let live = *lock_safe(&state.live);
-        let strategy = *lock_safe(&state.strategy);
-        let cover_style = *lock_safe(&state.cover_style);
-        let hide_notifications = *lock_safe(&state.hide_notifications);
-        let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
-        let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
-            || should_hide_openscreen_from_audience(
-                *lock_safe(&state.capture_bypass_enabled),
-                live,
-                &rules,
-            );
-        let taskbar_rect = win32_apps::get_taskbar_rect();
-        let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
-        let any_taskbar_hide = hide_openscreen_taskbar
-            || strategy == ProtectionStrategy::Allowlist
-            || rules
-                .iter()
-                .any(|r| r.enabled && r.mode == RedactionMode::Hide);
-        let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
-        let detected = win32_apps::enumerate_detected_apps(std::process::id());
-        let mut bg = lock_safe(&state.clean_bg);
-        let req = capture::CaptureRequest {
-            rules: &rules,
-            detected_apps: &detected,
-            safe_screen_visible_rects: &safe_screen_visible,
-            taskbar_rect,
-            taskbar_clock_rect,
-            taskbar_buttons: &taskbar_buttons,
-            hide_openscreen_taskbar,
-            strategy,
-            cover_style,
-            hide_notifications,
-            drop_if_mid_capture_appearance: false,
-            capture_unredacted_local_max_width: 0,
-            live,
-            // Always capture non-blackout scene so uncovering Panic Blackout won't reveal a stuck black freeze!
-            panic_blackout: false,
-            audience_view: true,
-            max_width: 1280,
-        };
-        let captured = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
+    let _guard = lock_safe(&state.freeze_transition_lock);
+    set_screen_freeze_locked(app, state, frozen)
+}
 
-        if let Some((preview, fs)) = captured {
-            let bgra = fs.bgra.clone();
-            let w = fs.width;
-            let h = fs.height;
-            *lock_safe(&state.frozen_state) = Some(fs);
-            *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
-                captured_at: Instant::now(),
+fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> bool {
+    let prev = *lock_safe(&state.screen_frozen);
+    let next = if frozen {
+        let live = *lock_safe(&state.live);
+        if !live {
+            false
+        } else {
+            let rules = lock_safe(&state.rules).clone();
+            let strategy = *lock_safe(&state.strategy);
+            let cover_style = *lock_safe(&state.cover_style);
+            let hide_notifications = *lock_safe(&state.hide_notifications);
+            let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
+            let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
+                || should_hide_openscreen_from_audience(
+                    *lock_safe(&state.capture_bypass_enabled),
+                    live,
+                    &rules,
+                );
+            let taskbar_rect = win32_apps::get_taskbar_rect();
+            let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
+            let any_taskbar_hide = hide_openscreen_taskbar
+                || strategy == ProtectionStrategy::Allowlist
+                || rules
+                    .iter()
+                    .any(|r| r.enabled && r.mode == RedactionMode::Hide);
+            let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
+            let detected = win32_apps::enumerate_detected_apps(std::process::id());
+            let mut bg = lock_safe(&state.clean_bg);
+            let req = capture::CaptureRequest {
+                rules: &rules,
+                detected_apps: &detected,
+                safe_screen_visible_rects: &safe_screen_visible,
+                taskbar_rect,
+                taskbar_clock_rect,
+                taskbar_buttons: &taskbar_buttons,
+                hide_openscreen_taskbar,
+                strategy,
+                cover_style,
+                hide_notifications,
+                drop_if_mid_capture_appearance: false,
+                capture_unredacted_local_max_width: 0,
+                live,
+                // Always capture non-blackout scene so uncovering Panic Blackout won't reveal a stuck black freeze!
+                panic_blackout: false,
+                audience_view: true,
                 max_width: 1280,
-                source_seq: 0,
-                frame: preview,
-            });
-            if !*lock_safe(&state.panic_blackout) {
-                state.safe_screen.push_frame(bgra, w, h);
+            };
+            let captured = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
+
+            if let Some((preview, fs)) = captured {
+                let bgra = fs.bgra.clone();
+                let w = fs.width;
+                let h = fs.height;
+                *lock_safe(&state.frozen_state) = Some(fs);
+                state.frozen_frame_seq.fetch_add(1, Ordering::AcqRel);
+                *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
+                    captured_at: Instant::now(),
+                    max_width: 1280,
+                    source_seq: 0,
+                    frame: preview,
+                });
+                if !*lock_safe(&state.panic_blackout) {
+                    state.safe_screen.push_frame(bgra, w, h);
+                }
+                *lock_safe(&state.screen_frozen) = true;
+                true
+            } else {
+                // Capture failed: do not report Frozen while live stream continues
+                *lock_safe(&state.screen_frozen) = false;
+                *lock_safe(&state.frozen_state) = None;
+                false
             }
         }
-        *lock_safe(&state.screen_frozen) = true;
     } else {
         *lock_safe(&state.screen_frozen) = false;
         *lock_safe(&state.frozen_state) = None;
         state.invalidate_frame_caches();
-    }
+        false
+    };
 
-    let _ = app.emit("openscreen://freeze-changed", frozen);
-    let _ = app.emit("openscreen://state-changed", ());
-    frozen
+    if next != prev || !next {
+        let _ = app.emit("openscreen://freeze-changed", next);
+        let _ = app.emit("openscreen://state-changed", ());
+    }
+    next
 }
 
 pub(crate) fn update_freeze_shortcut_inner(
@@ -736,26 +805,30 @@ pub(crate) fn update_freeze_shortcut_inner(
 ) -> Result<String, String> {
     let (new_sc, canonical) = parse_shortcut_string(shortcut_spec)?;
 
-    let panic_sc = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyP);
-    let bypass_sc = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyB);
-    if new_sc == panic_sc {
-        return Err("Ctrl+Shift+P is reserved for Instant Blackout".into());
-    }
-    if new_sc == bypass_sc {
-        return Err("Ctrl+Shift+B is reserved for Capture Bypass".into());
+    if let Some(reason) = is_reserved_shortcut(new_sc) {
+        return Err(reason.into());
     }
 
     let is_armed = *lock_safe(&state.freeze_enabled);
     let is_recording = *lock_safe(&state.freeze_recording);
     let old_sc = *lock_safe(&state.freeze_shortcut_parsed);
 
-    // Only register immediately if armed AND not currently inside recording mode
-    // (when recording finishes, `set_freeze_recording(false)` registers the updated key once).
-    if is_armed && !is_recording {
-        let _ = app.global_shortcut().unregister(old_sc);
-        if let Err(err) = app.global_shortcut().register(new_sc) {
-            let _ = app.global_shortcut().register(old_sc);
-            return Err(format!("Could not register shortcut {canonical}: {err}"));
+    if is_armed {
+        if !is_recording {
+            let _ = app.global_shortcut().unregister(old_sc);
+            if let Err(err) = app.global_shortcut().register(new_sc) {
+                let _ = app.global_shortcut().register(old_sc);
+                return Err(format!("Could not register shortcut {canonical}: {err}"));
+            }
+        } else {
+            // Test-register immediately even during recording so claimed shortcuts fail fast
+            // and never overwrite the user's existing working keybind.
+            let _ = app.global_shortcut().unregister(new_sc);
+            if let Err(err) = app.global_shortcut().register(new_sc) {
+                return Err(format!("Could not register shortcut {canonical}: {err}"));
+            }
+            // Keep unregistered until `set_freeze_recording(false)` completes
+            let _ = app.global_shortcut().unregister(new_sc);
         }
     }
 
@@ -764,6 +837,49 @@ pub(crate) fn update_freeze_shortcut_inner(
     persist_current_settings(app, state);
     let _ = app.emit("openscreen://state-changed", ());
     Ok(canonical)
+}
+
+pub(crate) fn set_live_inner(app: &AppHandle, state: &AppState, live: bool) -> bool {
+    *lock_safe(&state.live) = live;
+    if live && !state.safe_screen.is_open() {
+        let _ = state.safe_screen.open_background(app.clone());
+    }
+    if !live {
+        lock_safe(&state.fps_tracker).smoothed_fps = 0.0;
+        // Release active freeze cleanly when pausing engine to Standby
+        let _freeze_guard = lock_safe(&state.freeze_transition_lock);
+        if *lock_safe(&state.screen_frozen) {
+            *lock_safe(&state.screen_frozen) = false;
+            *lock_safe(&state.frozen_state) = None;
+            let _ = app.emit("openscreen://freeze-changed", false);
+        }
+    }
+    let _ = sync_main_capture_bypass(app, state);
+    state.invalidate_frame_caches();
+    let _ = app.emit("openscreen://state-changed", ());
+    live
+}
+
+pub(crate) fn set_capture_bypass_inner(
+    app: &AppHandle,
+    state: &AppState,
+    enabled: bool,
+) -> Result<bool, String> {
+    let prev = {
+        let mut guard = lock_safe(&state.capture_bypass_enabled);
+        let p = *guard;
+        *guard = enabled;
+        p
+    };
+    if let Err(err) = sync_main_capture_bypass(app, state) {
+        *lock_safe(&state.capture_bypass_enabled) = prev;
+        return Err(err);
+    }
+    state.invalidate_frame_caches();
+    persist_current_settings(app, state);
+    let _ = app.emit("openscreen://bypass-changed", enabled);
+    let _ = app.emit("openscreen://state-changed", ());
+    Ok(enabled)
 }
 
 pub(crate) fn open_safe_screen_inner(app: &AppHandle) -> Result<bool, String> {
@@ -780,7 +896,7 @@ pub(crate) fn close_safe_screen_inner(app: &AppHandle) -> Result<bool, String> {
 fn get_snapshot(app: AppHandle, state: State<'_, AppState>) -> EngineSnapshot {
     let detected = merged_detected_apps(&state);
     let _ = auto_protect_detected_apps(&app, &state, &detected);
-    build_snapshot(&state)
+    build_snapshot_with_detected(&state, detected)
 }
 
 #[tauri::command]
@@ -794,13 +910,7 @@ fn set_capture_bypass(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
-    *lock_safe(&state.capture_bypass_enabled) = enabled;
-    sync_main_capture_bypass(&app, &state)?;
-    state.invalidate_frame_caches();
-    persist_current_settings(&app, &state);
-    let _ = app.emit("openscreen://bypass-changed", enabled);
-    let _ = app.emit("openscreen://state-changed", ());
-    Ok(enabled)
+    set_capture_bypass_inner(&app, &state, enabled)
 }
 
 #[tauri::command]
@@ -836,6 +946,9 @@ fn set_freeze_recording(app: AppHandle, state: State<'_, AppState>, recording: b
         let _ = app.global_shortcut().unregister(sc);
         if app.global_shortcut().register(sc).is_err() {
             *lock_safe(&state.freeze_enabled) = false;
+            if *lock_safe(&state.screen_frozen) {
+                let _ = set_screen_freeze_inner(&app, &state, false);
+            }
             persist_current_settings(&app, &state);
             let _ = app.emit("openscreen://state-changed", ());
         }
@@ -903,23 +1016,7 @@ fn is_main_window_maximized(app: AppHandle) -> bool {
 
 #[tauri::command]
 fn set_live(app: AppHandle, state: State<'_, AppState>, live: bool) -> bool {
-    *lock_safe(&state.live) = live;
-    if live && !state.safe_screen.is_open() {
-        let _ = state.safe_screen.open_background(app.clone());
-    }
-    if !live {
-        lock_safe(&state.fps_tracker).smoothed_fps = 0.0;
-        // Release active freeze cleanly when pausing engine to Standby
-        if *lock_safe(&state.screen_frozen) {
-            *lock_safe(&state.screen_frozen) = false;
-            *lock_safe(&state.frozen_state) = None;
-            let _ = app.emit("openscreen://freeze-changed", false);
-        }
-    }
-    let _ = sync_main_capture_bypass(&app, &state);
-    state.invalidate_frame_caches();
-    let _ = app.emit("openscreen://state-changed", ());
-    live
+    set_live_inner(&app, &state, live)
 }
 
 #[tauri::command]
@@ -984,7 +1081,11 @@ fn upsert_rule(
     let updated = {
         let mut rules = lock_safe(&state.rules);
         if let Some(existing) = rules.iter_mut().find(|r| {
-            r.id == rule.id || (r.match_process.is_some() && r.match_process == rule.match_process)
+            r.id == rule.id
+                || (r.match_process.is_some()
+                    && r.match_process == rule.match_process
+                    && r.category == rule.category
+                    && r.match_title_contains == rule.match_title_contains)
         }) {
             *existing = rule;
         } else {
@@ -1011,10 +1112,32 @@ async fn capture_safe_frame(
     let screen_frozen = *lock_safe(&state.screen_frozen);
 
     if live && !panic_blackout && screen_frozen && audience_view {
-        let mut guard = lock_safe(&state.frozen_state);
-        if let Some(ref mut frozen) = *guard {
-            let updated = capture::refresh_frozen_frame(frozen);
-            return Ok(Some(updated));
+        let frozen_arc = Arc::clone(&state.frozen_state);
+        let frozen_seq_arc = Arc::clone(&state.frozen_frame_seq);
+        let updated = tauri::async_runtime::spawn_blocking(move || {
+            let snapshot = {
+                let mut guard = lock_safe(&frozen_arc);
+                guard.as_mut().map(|frozen| {
+                    let (_, changed) = capture::refresh_frozen_frame_with_dirty(frozen);
+                    if changed {
+                        frozen_seq_arc.fetch_add(1, Ordering::AcqRel);
+                    }
+                    (
+                        frozen.bgra.clone(),
+                        frozen.width,
+                        frozen.height,
+                        frozen.masked_regions,
+                    )
+                })
+            };
+            snapshot.and_then(|(bgra, w, h, masked)| {
+                capture::encode_bgra_to_preview_scaled(&bgra, w, h, target_w, masked, 0.5)
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(frame) = updated {
+            return Ok(Some(frame));
         }
     }
 
@@ -1204,28 +1327,55 @@ async fn capture_safe_frame_binary(
     let screen_frozen = *lock_safe(&state.screen_frozen);
 
     if live && !panic_blackout && screen_frozen && audience_view {
-        let mut guard = lock_safe(&state.frozen_state);
-        if let Some(ref mut frozen) = *guard {
-            let _ = capture::refresh_frozen_frame_with_dirty(frozen);
-            if let Some(bytes) = capture::encode_bgra_to_binary_preview(
-                &frozen.bgra,
-                frozen.width,
-                frozen.height,
-                target_w,
-                frozen.masked_regions,
-                0.5,
-                0,
-            ) {
-                return Ok(tauri::ipc::Response::new(bytes));
+        let frozen_arc = Arc::clone(&state.frozen_state);
+        let frozen_seq_arc = Arc::clone(&state.frozen_frame_seq);
+        let encoded_opt = tauri::async_runtime::spawn_blocking(move || {
+            let snapshot = {
+                let mut guard = lock_safe(&frozen_arc);
+                guard.as_mut().map(|frozen| {
+                    let (_, changed) = capture::refresh_frozen_frame_with_dirty(frozen);
+                    let seq = if changed {
+                        frozen_seq_arc.fetch_add(1, Ordering::AcqRel) + 1
+                    } else {
+                        frozen_seq_arc.load(Ordering::Acquire)
+                    };
+                    // High bit distinguishes frozen sequence numbers from live stream sequences
+                    let seq_u32 = ((seq as u32) & 0x7FFF_FFFF).max(1) | 0x8000_0000;
+                    if last_seq == Some(seq_u32) {
+                        return (seq_u32, None);
+                    }
+                    (
+                        seq_u32,
+                        Some((
+                            frozen.bgra.clone(),
+                            frozen.width,
+                            frozen.height,
+                            frozen.masked_regions,
+                        )),
+                    )
+                })
+            };
+            match snapshot {
+                Some((_, None)) => Some(Vec::new()),
+                Some((seq_u32, Some((bgra, w, h, masked)))) => {
+                    capture::encode_bgra_to_binary_preview(
+                        &bgra, w, h, target_w, masked, 0.5, seq_u32,
+                    )
+                }
+                None => None,
             }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(bytes) = encoded_opt {
+            return Ok(tauri::ipc::Response::new(bytes));
         }
     }
 
     if !audience_view {
         let needs_wake = {
             let mut req_guard = lock_safe(&state.last_local_preview_request);
-            let was_inactive = req_guard
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(800));
+            let was_inactive = req_guard.is_none_or(|t| t.elapsed() >= Duration::from_millis(800));
             *req_guard = Some(Instant::now());
             was_inactive || lock_safe(&state.latest_local_raw).is_none()
         };
@@ -1446,24 +1596,16 @@ pub fn run() {
                         let _ = app.emit("openscreen://panic-changed", next);
                         let _ = app.emit("openscreen://state-changed", ());
                     } else if shortcut.matches(Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyB) {
-                        let next = {
-                            let mut bypass = lock_safe(&state.capture_bypass_enabled);
-                            *bypass = !*bypass;
-                            *bypass
-                        };
-                        let _ = sync_main_capture_bypass(app, &state);
-                        persist_current_settings(app, &state);
-                        let _ = app.emit("openscreen://bypass-changed", next);
-                        let _ = app.emit("openscreen://state-changed", ());
+                        let next = !*lock_safe(&state.capture_bypass_enabled);
+                        let _ = set_capture_bypass_inner(app, &state, next);
                     } else if *shortcut == freeze_sc
                         && *lock_safe(&state.freeze_enabled)
                         && !*lock_safe(&state.freeze_recording)
                     {
-                        let next = !*lock_safe(&state.screen_frozen);
                         let app_handle = app.clone();
                         std::thread::spawn(move || {
                             let st = app_handle.state::<AppState>();
-                            let _ = set_screen_freeze_inner(&app_handle, &st, next);
+                            let _ = toggle_screen_freeze_inner(&app_handle, &st);
                         });
                     }
                 })
@@ -1493,7 +1635,9 @@ pub fn run() {
             *lock_safe(&state.rules) = cleaned_rules;
 
             let (freeze_sc, canonical_freeze) = parse_shortcut_string(&persisted.freeze_shortcut)
-                .unwrap_or_else(|_| {
+                .ok()
+                .filter(|(sc, _)| is_reserved_shortcut(*sc).is_none())
+                .unwrap_or_else(|| {
                     (
                         Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyF),
                         default_freeze_shortcut(),
@@ -1627,19 +1771,22 @@ pub fn run() {
                         let next_live = !*lock_safe(&st.live);
                         if next_live {
                             resume_from_tray(&st);
+                            if !st.safe_screen.is_open() {
+                                let _ = st.safe_screen.open_background(app_handle.clone());
+                            }
                         } else {
                             enter_pass_through_mode(&st);
+                            let _ = app_handle.emit("openscreen://panic-changed", false);
+                            let _ = app_handle.emit("openscreen://freeze-changed", false);
                         }
                         let _ = sync_main_capture_bypass(app_handle, &st);
                         let _ = app_handle.emit("openscreen://state-changed", ());
                     }
                     "toggle_freeze" => {
-                        let st = app_handle.state::<AppState>();
-                        let next = !*lock_safe(&st.screen_frozen);
                         let handle = app_handle.clone();
                         std::thread::spawn(move || {
                             let st = handle.state::<AppState>();
-                            let _ = set_screen_freeze_inner(&handle, &st, next);
+                            let _ = toggle_screen_freeze_inner(&handle, &st);
                         });
                     }
                     "toggle_blackout" => {
@@ -1786,6 +1933,38 @@ mod tests {
         // Plain letter without modifier must be rejected
         assert!(parse_shortcut_string("F").is_err());
         assert!(parse_shortcut_string("").is_err());
+
+        // Numpad operator shortcuts must round-trip cleanly (including legacy "Numpad+" format)
+        for (input, expected_label, expected_code) in [
+            ("Ctrl+NumpadAdd", "Ctrl+NumpadAdd", Code::NumpadAdd),
+            ("Ctrl+Numpad+", "Ctrl+NumpadAdd", Code::NumpadAdd),
+            (
+                "Ctrl+NumpadSubtract",
+                "Ctrl+NumpadSubtract",
+                Code::NumpadSubtract,
+            ),
+            ("Ctrl+Numpad-", "Ctrl+NumpadSubtract", Code::NumpadSubtract),
+            ("NumpadMultiply", "NumpadMultiply", Code::NumpadMultiply),
+            ("Numpad*", "NumpadMultiply", Code::NumpadMultiply),
+            ("NumpadDivide", "NumpadDivide", Code::NumpadDivide),
+            ("Numpad/", "NumpadDivide", Code::NumpadDivide),
+            ("NumpadDecimal", "NumpadDecimal", Code::NumpadDecimal),
+            ("Numpad.", "NumpadDecimal", Code::NumpadDecimal),
+            ("NumpadEnter", "NumpadEnter", Code::NumpadEnter),
+        ] {
+            let (sc, label) = parse_shortcut_string(input).expect(input);
+            assert_eq!(label, expected_label);
+            assert_eq!(sc.key, expected_code);
+            let (sc_rt, label_rt) = parse_shortcut_string(&label).expect("roundtrip");
+            assert_eq!(sc_rt, sc);
+            assert_eq!(label_rt, label);
+        }
+
+        // Reserved shortcuts check
+        let (panic_sc, _) = parse_shortcut_string("Ctrl+Shift+P").unwrap();
+        let (bypass_sc, _) = parse_shortcut_string("Ctrl+Shift+B").unwrap();
+        assert!(is_reserved_shortcut(panic_sc).is_some());
+        assert!(is_reserved_shortcut(bypass_sc).is_some());
     }
 
     #[test]

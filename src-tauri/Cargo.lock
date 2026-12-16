@@ -2227,7 +2227,6 @@ version = "4.0.0"
 dependencies = [
  "base64 0.22.1",
  "image",
- "regex",
  "serde",
  "serde_json",
  "tauri",

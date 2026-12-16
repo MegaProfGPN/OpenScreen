@@ -632,7 +632,13 @@ fn capture_real_desktop_with_icons_rgba(target_w: u32, target_h: u32) -> Option<
                     &mut bmi,
                     DIB_RGB_COLORS,
                 );
-                let has_content = lines > 0 && buf.iter().step_by(64).any(|&b| b > 4);
+                let has_content = lines > 0
+                    && buf
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .step_by(16)
+                        .any(|px| px[0] > 4 || px[1] > 4 || px[2] > 4);
                 if has_content {
                     for px in buf.as_chunks_mut::<4>().0 {
                         px.swap(0, 2);
@@ -781,24 +787,47 @@ fn resolve_process_exe_name(pid: u32) -> Option<String> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use windows::core::PWSTR;
+    use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    static PID_CACHE: OnceLock<Mutex<HashMap<u32, (String, Instant)>>> = OnceLock::new();
+    type PidCacheMap = HashMap<(u32, u64), (String, Instant)>;
+    static PID_CACHE: OnceLock<Mutex<PidCacheMap>> = OnceLock::new();
     let cache = PID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((name, ts)) = guard.get(&pid) {
-            if ts.elapsed() < Duration::from_secs(15) {
-                return Some(name.clone());
+
+    unsafe {
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let creation_key = if GetProcessTimes(
+            proc_handle,
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+        .is_ok()
+        {
+            ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64)
+        } else {
+            0
+        };
+
+        if creation_key != 0 {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((name, ts)) = guard.get(&(pid, creation_key)) {
+                if ts.elapsed() < Duration::from_secs(15) {
+                    let hit = name.clone();
+                    let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
+                    return Some(hit);
+                }
             }
         }
-    }
 
-    let resolved = unsafe {
-        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut path_buf = [0u16; 512];
         let mut size = path_buf.len() as u32;
         let resolved = if QueryFullProcessImageNameW(
@@ -819,18 +848,17 @@ fn resolve_process_exe_name(pid: u32) -> Option<String> {
             None
         };
         let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
-        resolved
-    };
 
-    if let Some(ref name) = resolved {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() > 256 {
-            let now = Instant::now();
-            guard.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(15));
+        if let (Some(ref name), true) = (&resolved, creation_key != 0) {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() > 256 {
+                let now = Instant::now();
+                guard.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(15));
+            }
+            guard.insert((pid, creation_key), (name.clone(), Instant::now()));
         }
-        guard.insert(pid, (name.clone(), Instant::now()));
+        resolved
     }
-    resolved
 }
 
 /// For Microsoft Store / UWP windows hosted inside `ApplicationFrameHost.exe`, inspects child
@@ -937,10 +965,32 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
         let is_toolwindow = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
         let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
 
-        // Fast-reject untitled minimized/tiny/tool windows before touching DWM or process lookups
-        if title_len <= 0
-            && (is_minimized
-                || is_toolwindow
+        // Minimized untitled windows are never meaningful visible overlays
+        if title_len <= 0 && is_minimized {
+            return BOOL(1);
+        }
+
+        // Resolve executable name before untitled/toolwindow fast-reject so Zoom's compact
+        // untitled floating share toolbar (~460x38px) and collapsed video strip (~220x44px)
+        // reach `should_include_zoom_window` instead of being discarded early.
+        let mut effective_pid = pid;
+        let mut process_name =
+            resolve_process_exe_name(pid).unwrap_or_else(|| String::from("unknown.exe"));
+        if process_name.eq_ignore_ascii_case("applicationframehost.exe") {
+            if let Some(child_pid) = resolve_uwp_child_pid(hwnd, pid) {
+                if let Some(child_exe) = resolve_process_exe_name(child_pid) {
+                    effective_pid = child_pid;
+                    process_name = child_exe;
+                }
+            }
+        }
+
+        let zoom_proc = is_zoom_process(&process_name);
+
+        // Fast-reject non-Zoom untitled tiny/tool windows before touching DWM RPCs
+        if !zoom_proc
+            && title_len <= 0
+            && (is_toolwindow
                 || (raw_rect.right - raw_rect.left) < 200
                 || (raw_rect.bottom - raw_rect.top) < 150)
         {
@@ -961,21 +1011,6 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
         if window_title == "Program Manager" {
             return BOOL(1);
         }
-
-        // Resolve executable name (cached PID->exe) before DWM RPCs
-        let mut effective_pid = pid;
-        let mut process_name =
-            resolve_process_exe_name(pid).unwrap_or_else(|| String::from("unknown.exe"));
-        if process_name.eq_ignore_ascii_case("applicationframehost.exe") {
-            if let Some(child_pid) = resolve_uwp_child_pid(hwnd, pid) {
-                if let Some(child_exe) = resolve_process_exe_name(child_pid) {
-                    effective_pid = child_pid;
-                    process_name = child_exe;
-                }
-            }
-        }
-
-        let zoom_proc = is_zoom_process(&process_name);
 
         if (ex_style & WS_EX_LAYERED.0) != 0 {
             let mut alpha: u8 = 255;
@@ -1313,7 +1348,8 @@ pub fn is_openscreen_taskbar_button(button: &TaskbarAppButton) -> bool {
 pub fn enumerate_taskbar_app_buttons() -> Vec<TaskbarAppButton> {
     use windows::core::{w, VARIANT};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
@@ -1321,12 +1357,21 @@ pub fn enumerate_taskbar_app_buttons() -> Vec<TaskbarAppButton> {
     };
     use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
     let Some(tb_rect) = get_taskbar_rect() else {
         return Vec::new();
     };
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com_guard = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
 
         let Ok(uia) =
             CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)

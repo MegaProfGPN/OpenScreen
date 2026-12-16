@@ -142,12 +142,7 @@ pub fn downsample_bgra_strided_to_rgba(
 
 /// Zero-swizzle RowPitch-aware BGRA copy used when the GPU hardware `ID3D11VideoProcessor`
 /// has already downscaled the desktop texture to `(width, height)`.
-pub fn copy_bgra_strided_to_bgra(
-    src: &[u8],
-    width: u32,
-    height: u32,
-    row_pitch: usize,
-) -> Vec<u8> {
+pub fn copy_bgra_strided_to_bgra(src: &[u8], width: u32, height: u32, row_pitch: usize) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
     let row_bytes = w * 4;
@@ -396,9 +391,9 @@ impl GpuVideoDownscaler {
             pInputSurface: ManuallyDrop::new(Some(in_view)),
             ..Default::default()
         }];
-        let res = self
-            .video_context
-            .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams);
+        let res =
+            self.video_context
+                .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams);
         // Explicitly release the ManuallyDrop COM reference to avoid leaking input views
         let [stream] = streams;
         let _ = ManuallyDrop::into_inner(stream.pInputSurface);
@@ -694,6 +689,10 @@ impl DxgiDesktopCapturer {
         {
             return None;
         }
+        if mapped.pData.is_null() {
+            self.context.Unmap(read_tex, 0);
+            return None;
+        }
         let row_pitch = mapped.RowPitch as usize;
         let total_bytes = row_pitch.saturating_mul(self.staging_h as usize);
         let slice = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes);
@@ -870,8 +869,7 @@ impl DxgiDesktopCapturer {
                 let r_idx = 1 - w_idx;
                 let copied = if let Some(ref write_tex) = self.staging[w_idx] {
                     if use_gpu_scale {
-                        if let Some(scaled) =
-                            self.downscaler.as_ref().and_then(|ds| ds.scale(&tex))
+                        if let Some(scaled) = self.downscaler.as_ref().and_then(|ds| ds.scale(&tex))
                         {
                             self.context.CopyResource(write_tex, scaled);
                             true
@@ -1145,14 +1143,15 @@ impl WgcDesktopCapturer {
 
         let frame_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let sig_clone = Arc::clone(&frame_signal);
-        let handler = TypedEventHandler::new(move |_pool: &Option<Direct3D11CaptureFramePool>, _| {
-            let (lock, cvar) = &*sig_clone;
-            if let Ok(mut ready) = lock.lock() {
-                *ready = true;
-                cvar.notify_one();
-            }
-            Ok(())
-        });
+        let handler =
+            TypedEventHandler::new(move |_pool: &Option<Direct3D11CaptureFramePool>, _| {
+                let (lock, cvar) = &*sig_clone;
+                if let Ok(mut ready) = lock.lock() {
+                    *ready = true;
+                    cvar.notify_one();
+                }
+                Ok(())
+            });
         frame_pool.FrameArrived(&handler).ok()?;
 
         let session = frame_pool.CreateCaptureSession(&item).ok()?;
@@ -1311,6 +1310,10 @@ impl WgcDesktopCapturer {
             .Map(read_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .is_err()
         {
+            return None;
+        }
+        if mapped.pData.is_null() {
+            self.context.Unmap(read_tex, 0);
             return None;
         }
         let row_pitch = mapped.RowPitch as usize;
@@ -1597,10 +1600,12 @@ fn capture_primary_desktop_wgc(
         }
 
         let res = unsafe {
-            st.capturer
-                .as_mut()
-                .unwrap()
-                .capture_bgra(max_width, pre_apps_hint, scene_gen, skip_if_unchanged)
+            st.capturer.as_mut().unwrap().capture_bgra(
+                max_width,
+                pre_apps_hint,
+                scene_gen,
+                skip_if_unchanged,
+            )
         };
         match res {
             Ok(Some(frame)) => (Some(frame), true),
@@ -1654,10 +1659,12 @@ fn capture_primary_desktop_dxgi(
         }
 
         let res = unsafe {
-            st.capturer
-                .as_mut()
-                .unwrap()
-                .capture_bgra(max_width, pre_apps_hint, scene_gen, skip_if_unchanged)
+            st.capturer.as_mut().unwrap().capture_bgra(
+                max_width,
+                pre_apps_hint,
+                scene_gen,
+                skip_if_unchanged,
+            )
         };
         match res {
             Ok(Some(frame)) => (Some(frame), true),
@@ -2198,7 +2205,14 @@ fn capture_occluded_window_bgra(hwnd_raw: isize, tw: i32, th: i32) -> Option<Vec
                     DIB_RGB_COLORS,
                 );
 
-                if lines > 0 && bgra.iter().step_by(64).any(|&b| b > 4) {
+                if lines > 0
+                    && bgra
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .step_by(16)
+                        .any(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
+                {
                     for px in bgra.as_chunks_mut::<4>().0 {
                         px[3] = 255;
                     }
@@ -2279,7 +2293,9 @@ fn composite_window_into_clip_bgra(
                         width: 0,
                         height: 0,
                         bgra: Arc::new(Vec::new()),
-                        captured_at: Instant::now() - Duration::from_secs(1),
+                        captured_at: Instant::now()
+                            .checked_sub(Duration::from_secs(1))
+                            .unwrap_or_else(Instant::now),
                         refreshing: true,
                     },
                 );
@@ -2374,22 +2390,54 @@ unsafe fn render_cursor_sprite(
 ) -> Option<CachedCursorSprite> {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-        ReleaseDC, SelectObject, SetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        GetObjectW, ReleaseDC, SelectObject, SetDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+        BI_RGB, DIB_RGB_COLORS,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         DrawIconEx, GetIconInfo, DI_NORMAL, HICON, ICONINFO,
     };
 
+    let dim = cursor_dim.clamp(16, 48);
     let hicon = HICON(hcursor.0);
     let mut icon_info = ICONINFO::default();
     let (hot_x, hot_y) = if GetIconInfo(hicon, &mut icon_info).is_ok() {
+        let mut native_w = 32i32;
+        let mut native_h = 32i32;
+        let mut bm = BITMAP::default();
+        if !icon_info.hbmColor.is_invalid()
+            && GetObjectW(
+                icon_info.hbmColor,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            ) > 0
+        {
+            if bm.bmWidth > 0 && bm.bmHeight.abs() > 0 {
+                native_w = bm.bmWidth;
+                native_h = bm.bmHeight.abs();
+            }
+        } else if !icon_info.hbmMask.is_invalid()
+            && GetObjectW(
+                icon_info.hbmMask,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            ) > 0
+            && bm.bmWidth > 0
+            && bm.bmHeight.abs() > 0
+        {
+            native_w = bm.bmWidth;
+            // Monochrome cursor masks pack AND+XOR vertically (2x height)
+            native_h = (bm.bmHeight.abs() / 2).max(1);
+        }
         if !icon_info.hbmMask.is_invalid() {
             let _ = DeleteObject(icon_info.hbmMask);
         }
         if !icon_info.hbmColor.is_invalid() {
             let _ = DeleteObject(icon_info.hbmColor);
         }
-        (icon_info.xHotspot as f32, icon_info.yHotspot as f32)
+        (
+            icon_info.xHotspot as f32 * (dim as f32 / native_w.max(1) as f32),
+            icon_info.yHotspot as f32 * (dim as f32 / native_h.max(1) as f32),
+        )
     } else {
         (0.0, 0.0)
     };
@@ -2399,7 +2447,6 @@ unsafe fn render_cursor_sprite(
         return None;
     }
 
-    let dim = cursor_dim.clamp(16, 48);
     let byte_len = (dim * dim * 4) as usize;
     let mem_dc = CreateCompatibleDC(screen_dc);
     let bmp = CreateCompatibleBitmap(screen_dc, dim, dim);
@@ -2470,8 +2517,16 @@ unsafe fn render_cursor_sprite(
     let mut pixels = Vec::with_capacity(count);
     for i in 0..count {
         let o = i * 4;
-        let (bb, bg, br) = (on_black[o] as i32, on_black[o + 1] as i32, on_black[o + 2] as i32);
-        let (wb, wg, wr) = (on_white[o] as i32, on_white[o + 1] as i32, on_white[o + 2] as i32);
+        let (bb, bg, br) = (
+            on_black[o] as i32,
+            on_black[o + 1] as i32,
+            on_black[o + 2] as i32,
+        );
+        let (wb, wg, wr) = (
+            on_white[o] as i32,
+            on_white[o + 1] as i32,
+            on_white[o + 2] as i32,
+        );
 
         // Classic Windows XOR/inverted pixel (e.g. I-beam cursor): on_black is bright, on_white is dark
         if bb > wb + 32 || bg > wg + 32 || br > wr + 32 {
@@ -2556,10 +2611,8 @@ fn overlay_live_cursor_bgra(bgra: &mut [u8], width: u32, height: u32, phys_w: u3
 
             let scale_x = width as f32 / cache.denom_w.max(1.0);
             let scale_y = height as f32 / cache.denom_h.max(1.0);
-            let draw_x = (ci.ptScreenPos.x as f32 * scale_x - sprite.hot_x * icon_scale).round()
-                as i32;
-            let draw_y = (ci.ptScreenPos.y as f32 * scale_y - sprite.hot_y * icon_scale).round()
-                as i32;
+            let draw_x = (ci.ptScreenPos.x as f32 * scale_x - sprite.hot_x).round() as i32;
+            let draw_y = (ci.ptScreenPos.y as f32 * scale_y - sprite.hot_y).round() as i32;
 
             let dim = sprite.dim;
             let fw = width as i32;
@@ -2598,12 +2651,12 @@ fn overlay_live_cursor_bgra(bgra: &mut [u8], width: u32, height: u32, phys_w: u3
                         bgra[d_idx + 3] = 255;
                     } else {
                         let inv_a = (255 - alpha) as u32;
-                        bgra[d_idx] = (px[0] as u32 + ((bgra[d_idx] as u32 * inv_a) >> 8))
-                            .min(255) as u8;
-                        bgra[d_idx + 1] = (px[1] as u32 + ((bgra[d_idx + 1] as u32 * inv_a) >> 8))
-                            .min(255) as u8;
-                        bgra[d_idx + 2] = (px[2] as u32 + ((bgra[d_idx + 2] as u32 * inv_a) >> 8))
-                            .min(255) as u8;
+                        bgra[d_idx] =
+                            (px[0] as u32 + ((bgra[d_idx] as u32 * inv_a) >> 8)).min(255) as u8;
+                        bgra[d_idx + 1] =
+                            (px[1] as u32 + ((bgra[d_idx + 1] as u32 * inv_a) >> 8)).min(255) as u8;
+                        bgra[d_idx + 2] =
+                            (px[2] as u32 + ((bgra[d_idx + 2] as u32 * inv_a) >> 8)).min(255) as u8;
                         bgra[d_idx + 3] = 255;
                     }
                 }
@@ -2825,6 +2878,9 @@ pub fn compact_taskbar_icons(
             let copy_w = bw
                 .min(cluster_w.saturating_sub(src_rel_x))
                 .min((width as usize).saturating_sub(dst_x));
+            if copy_w == 0 {
+                break;
+            }
             for row in 0..band_h {
                 let s_off = (row * cluster_w + src_rel_x) * 4;
                 let d_off = ((fill_y0 + row) * stride + dst_x) * 4;
@@ -3213,7 +3269,10 @@ pub fn merge_bracketed_apps_with_strategy(
         .any(|(hwnd, _)| !pre_prot.iter().any(|(ph, _)| ph == hwnd));
     let protected_transitioned = pre_prot != post_prot;
 
-    let mut merged = post.to_vec();
+    // Prepend any pre-capture protected window whose rect/visibility changed ahead of `post`
+    // so a protected window that was minimized/moved mid-capture can never be occluded by a
+    // lower unprotected window that became topmost in `post` (zero-leak bracketed guarantee).
+    let mut merged = Vec::with_capacity(pre.len() + post.len());
     for pre_app in pre.iter().filter(|a| is_visible_protected(a)) {
         let same_in_post = post_prot
             .iter()
@@ -3222,6 +3281,7 @@ pub fn merge_bracketed_apps_with_strategy(
             merged.push(pre_app.clone());
         }
     }
+    merged.extend(post.iter().cloned());
 
     BracketedApps {
         apps: merged,
@@ -3781,6 +3841,80 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_bracketed_apps_preserves_z_order_when_protected_minimizes_over_fullscreen_app() {
+        let discord_rule = ProtectionRule {
+            id: "app-discord".into(),
+            name: "Discord".into(),
+            short_name: "Discord".into(),
+            source_label: "Discord.exe".into(),
+            match_process: Some("discord".into()),
+            match_title_contains: Some("discord".into()),
+            match_any: true,
+            category: RuleCategory::App,
+            icon_key: "discord".into(),
+            enabled: true,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+        let discord_pre = DetectedApp {
+            hwnd: 500,
+            pid: 50,
+            process_name: "Discord.exe".into(),
+            display_name: "Discord".into(),
+            window_title: "#general - Discord".into(),
+            rect: WindowRect {
+                x: 200,
+                y: 120,
+                width: 800,
+                height: 600,
+            },
+            is_minimized: false,
+            icon_key: "discord".into(),
+        };
+        let vscode_fullscreen = DetectedApp {
+            hwnd: 501,
+            pid: 51,
+            process_name: "Code.exe".into(),
+            display_name: "VS Code".into(),
+            window_title: "main.rs - Visual Studio Code".into(),
+            rect: WindowRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            is_minimized: false,
+            icon_key: "code".into(),
+        };
+
+        let pre = vec![discord_pre.clone(), vscode_fullscreen.clone()];
+        let post = vec![vscode_fullscreen.clone()];
+        let bracketed = merge_bracketed_apps_with_strategy(
+            &pre,
+            &post,
+            &[discord_rule],
+            ProtectionStrategy::Blacklist,
+            true,
+        );
+
+        assert!(bracketed.protected_transitioned);
+        let discord_idx = bracketed
+            .apps
+            .iter()
+            .position(|a| a.hwnd == discord_pre.hwnd)
+            .expect("Discord must stay in merged list");
+        let vscode_idx = bracketed
+            .apps
+            .iter()
+            .position(|a| a.hwnd == vscode_fullscreen.hwnd)
+            .expect("VS Code must stay in merged list");
+        assert!(
+            discord_idx < vscode_idx,
+            "Changed pre-capture protected window must precede post-capture lower window so it is not occluded"
+        );
+    }
+
+    #[test]
     fn test_encode_bgra_to_preview_scaled_downsamples_and_encodes_jpeg() {
         let w = 1280u32;
         let h = 720u32;
@@ -4030,7 +4164,11 @@ mod tests {
         let t0 = Instant::now();
         let apps = crate::win32_apps::enumerate_detected_apps(std::process::id());
         let dt_enum = t0.elapsed().as_secs_f64() * 1000.0;
-        println!("enumerate_detected_apps: {:.3} ms ({} apps)", dt_enum, apps.len());
+        println!(
+            "enumerate_detected_apps: {:.3} ms ({} apps)",
+            dt_enum,
+            apps.len()
+        );
 
         let t0 = Instant::now();
         let mut wgc = unsafe { WgcDesktopCapturer::try_new() };

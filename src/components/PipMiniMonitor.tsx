@@ -42,6 +42,8 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
     let cancelled = false;
     let timerId: number | undefined;
     let rafId: number | undefined;
+    let inFlight = false;
+    let pendingWake = false;
     let windowFocused = document.hasFocus();
     let gotFirstFrame = false;
     let lastSeq = 0;
@@ -49,22 +51,41 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
     const previewWidth =
       isExpanded && isMaximized ? 1280 : isExpanded || isMaximized ? 1024 : 640;
 
+    const clearScheduled = () => {
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+        timerId = undefined;
+      }
+      if (rafId !== undefined) {
+        window.cancelAnimationFrame(rafId);
+        rafId = undefined;
+      }
+    };
+
     const scheduleNext = (delayMs: number) => {
       if (cancelled) return;
+      clearScheduled();
       if (delayMs <= 16 && windowFocused && !screenFrozen) {
-        rafId = window.requestAnimationFrame(() => void tick());
+        rafId = window.requestAnimationFrame(() => {
+          rafId = undefined;
+          void tick();
+        });
       } else {
-        timerId = window.setTimeout(() => void tick(), delayMs);
+        timerId = window.setTimeout(() => {
+          timerId = undefined;
+          void tick();
+        }, delayMs);
       }
     };
 
     const tick = async () => {
-      if (cancelled) return;
+      if (cancelled || inFlight) return;
       if (document.visibilityState !== "visible") {
         scheduleNext(400);
         return;
       }
 
+      inFlight = true;
       const started = performance.now();
       try {
         const packet = await openscreenBridge.captureSafeFrameBinary(
@@ -97,6 +118,15 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
         }
       } catch {
         // Ignore transient decode/IPC errors
+      } finally {
+        inFlight = false;
+      }
+
+      if (cancelled) return;
+      if (pendingWake) {
+        pendingWake = false;
+        scheduleNext(0);
+        return;
       }
 
       // Smooth 60 FPS focused (16ms), 10 FPS unfocused (100ms), 1 FPS frozen
@@ -113,8 +143,11 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
 
     const wakeNow = () => {
       if (document.visibilityState === "visible") {
-        if (timerId !== undefined) window.clearTimeout(timerId);
-        if (rafId !== undefined) window.cancelAnimationFrame(rafId);
+        if (inFlight) {
+          pendingWake = true;
+          return;
+        }
+        clearScheduled();
         void tick();
       }
     };
@@ -134,8 +167,7 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
 
     return () => {
       cancelled = true;
-      if (timerId !== undefined) window.clearTimeout(timerId);
-      if (rafId !== undefined) window.cancelAnimationFrame(rafId);
+      clearScheduled();
       document.removeEventListener("visibilitychange", wakeNow);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
@@ -208,8 +240,8 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
           aria-label={isExpanded ? "Shrink preview" : "Expand preview"}
           title={
             isExpanded
-              ? "Perkecil layar preview (Esc)"
-              : "Perbesar layar preview (Double-click)"
+              ? "Shrink preview (Esc)"
+              : "Expand preview (Double-click)"
           }
           className={cn(
             "absolute right-2.5 bottom-2.5 flex size-8 items-center justify-center rounded-[8px] border border-foreground/15 bg-background/80 text-foreground/90 shadow-sm backdrop-blur-xs transition-all duration-fast hover:scale-105 hover:bg-background hover:text-foreground",

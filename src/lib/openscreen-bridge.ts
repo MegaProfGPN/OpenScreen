@@ -175,6 +175,9 @@ export const openscreenBridge = {
     }
     mockState.live = live;
     mockState.fps = live ? 16 : 0;
+    if (!live) {
+      mockState.screenFrozen = false;
+    }
     return live;
   },
 
@@ -214,7 +217,12 @@ export const openscreenBridge = {
     if (isTauriRuntime()) {
       return invoke<ProtectionRule[]>("toggle_rule", { id });
     }
-    mockState.rules = mockState.rules.filter((r) => r.id !== id);
+    mockState.rules = mockState.rules.flatMap((r) => {
+      if (r.id !== id) return [r];
+      const nextEnabled = !r.enabled;
+      if (!nextEnabled && r.category === "tab") return [];
+      return [{ ...r, enabled: nextEnabled }];
+    });
     return mockState.rules.map((r) => ({ ...r }));
   },
 
@@ -343,6 +351,53 @@ export const openscreenBridge = {
   },
 };
 
+function fnv1a32(input: string): string {
+  let hash = 0x811c9dc5;
+  const bytes = new TextEncoder().encode(input);
+  for (const b of bytes) {
+    hash ^= b;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+function slugifyId(input: string): string {
+  const trimmed = input.trim();
+  const slug = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || `u-${fnv1a32(trimmed)}`;
+}
+
+function processMatchesKeyword(procLower: string, kwLower: string): boolean {
+  const stem = procLower
+    .trim()
+    .replace(/\.root\.exe$/i, "")
+    .replace(/\.exe$/i, "");
+  const kw = kwLower
+    .trim()
+    .replace(/\.root\.exe$/i, "")
+    .replace(/\.exe$/i, "");
+  if (!stem || !kw) return false;
+  if (kw === "zoom") {
+    return (
+      stem === "zoom" ||
+      stem === "cpthost" ||
+      stem.startsWith("zoom.") ||
+      stem.startsWith("zoom_") ||
+      stem.startsWith("zoom-")
+    );
+  }
+  return (
+    stem === kw ||
+    stem.startsWith(`${kw}.`) ||
+    stem.startsWith(`${kw}_`) ||
+    stem.startsWith(`${kw}-`) ||
+    stem.startsWith(`${kw} `)
+  );
+}
+
 export function buildRuleForDetectedApp(
   app: DetectedApp,
   mode: RedactionMode
@@ -360,10 +415,7 @@ export function buildRuleForDetectedApp(
     app.iconKey === "whatsapp" ||
     app.iconKey === "discord" ||
     app.iconKey === "zoom";
-  const slug = (isUwpHost ? app.displayName.toLowerCase() : stem).replace(
-    /[^a-z0-9]+/g,
-    "-"
-  );
+  const slug = slugifyId(isUwpHost ? app.displayName : stem);
   const titleKw = app.displayName.trim().toLowerCase();
 
   return {
@@ -420,7 +472,7 @@ export function buildTabRule(
   mode: RedactionMode = "blur"
 ): ProtectionRule {
   const label = keyword.trim();
-  const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  const slug = slugifyId(label);
   return {
     id: `tab-${slug}`,
     name: label,
@@ -443,36 +495,48 @@ export function findAllMatchingRulesForApp(
 ): ProtectionRule[] {
   const procLower = app.processName.toLowerCase();
   const titleLower = app.windowTitle.toLowerCase();
+  const browser = isBrowserApp(app);
 
-  const candidates = rules.filter((r) => {
-    if (r.category !== "app") return false;
+  const scored: { rule: ProtectionRule; pMatch: boolean }[] = [];
+  for (const r of rules) {
+    if (r.category !== "app") continue;
     const pMatch = r.matchProcess
-      ? (() => {
-          const kw = r.matchProcess.toLowerCase();
-          return kw === "zoom"
-            ? procLower.includes("zoom") || procLower.includes("cpthost")
-            : procLower.includes(kw);
-        })()
+      ? processMatchesKeyword(procLower, r.matchProcess.toLowerCase())
       : null;
+    // Prevent web-tab title matches (e.g. WhatsApp Web / Discord Web / Zoom Web) from
+    // hijacking a browser's own app row in the UI.
+    if (browser && pMatch !== true) continue;
+
     const tMatch = r.matchTitleContains
       ? titleLower.includes(r.matchTitleContains.toLowerCase())
       : null;
-    if (pMatch !== null && tMatch !== null) {
-      return r.matchAny ? pMatch || tMatch : pMatch && tMatch;
-    }
-    if (pMatch !== null) return pMatch;
-    if (tMatch !== null) return tMatch;
-    return false;
-  });
 
-  candidates.sort((a, b) => {
-    const score = (r: ProtectionRule) =>
-      (r.enabled ? 10 : 0) +
-      (r.matchProcess && r.matchTitleContains ? 4 : r.matchTitleContains ? 3 : 1);
+    let matched = false;
+    if (pMatch !== null && tMatch !== null) {
+      matched = r.matchAny ? pMatch || tMatch : pMatch && tMatch;
+    } else if (pMatch !== null) {
+      matched = pMatch;
+    } else if (tMatch !== null) {
+      matched = tMatch;
+    }
+    if (matched) {
+      scored.push({ rule: r, pMatch: pMatch === true });
+    }
+  }
+
+  scored.sort((a, b) => {
+    const score = (item: { rule: ProtectionRule; pMatch: boolean }) =>
+      (item.pMatch ? 20 : 0) +
+      (item.rule.enabled ? 10 : 0) +
+      (item.rule.matchProcess && item.rule.matchTitleContains
+        ? 4
+        : item.rule.matchTitleContains
+          ? 3
+          : 1);
     return score(b) - score(a);
   });
 
-  return candidates;
+  return scored.map((s) => s.rule);
 }
 
 export function findMatchingRuleForApp(

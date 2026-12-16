@@ -85,6 +85,63 @@ pub struct ProtectionRule {
     pub pinned: bool,
 }
 
+fn fnv1a_32(input: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in input.as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+pub(crate) fn slugify_id(input: &str) -> String {
+    let mut slug = String::with_capacity(input.len());
+    let mut prev_dash = false;
+    for c in input.trim().to_ascii_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        format!("u-{:08x}", fnv1a_32(input.trim()))
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn process_matches_keyword(proc_lower: &str, kw_lower: &str) -> bool {
+    let stem = proc_lower
+        .trim()
+        .strip_suffix(".root.exe")
+        .or_else(|| proc_lower.trim().strip_suffix(".exe"))
+        .unwrap_or(proc_lower.trim());
+    let kw = kw_lower
+        .trim()
+        .strip_suffix(".root.exe")
+        .or_else(|| kw_lower.trim().strip_suffix(".exe"))
+        .unwrap_or(kw_lower.trim());
+    if stem.is_empty() || kw.is_empty() {
+        return false;
+    }
+    if kw == "zoom" {
+        return stem == "zoom"
+            || stem == "cpthost"
+            || stem.starts_with("zoom.")
+            || stem.starts_with("zoom_")
+            || stem.starts_with("zoom-");
+    }
+    stem == kw
+        || stem.starts_with(&format!("{kw}."))
+        || stem.starts_with(&format!("{kw}_"))
+        || stem.starts_with(&format!("{kw}-"))
+        || stem.starts_with(&format!("{kw} "))
+}
+
 impl ProtectionRule {
     /// Normalizes multi-process / Microsoft Store `.root` executables (e.g. `WhatsApp.Root.exe`)
     /// so a single rule matches `.Root.exe`, `.exe`, `ApplicationFrameHost.exe` UWP frames, and web tabs.
@@ -156,14 +213,7 @@ impl ProtectionRule {
             .match_process
             .as_ref()
             .filter(|p| !p.trim().is_empty())
-            .map(|p| {
-                let kw = p.to_ascii_lowercase();
-                if kw == "zoom" {
-                    proc_lower.contains("zoom") || proc_lower.contains("cpthost")
-                } else {
-                    proc_lower.contains(&kw)
-                }
-            });
+            .map(|p| process_matches_keyword(&proc_lower, &p.to_ascii_lowercase()));
 
         let title_match = self
             .match_title_contains
@@ -198,14 +248,11 @@ impl ProtectionRule {
         } else {
             stem.to_string()
         };
-        let slug: String = slug_base
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
+        let slug = slugify_id(&slug_base);
         let display_kw = app.display_name.trim().to_ascii_lowercase();
 
         let mut rule = Self {
-            id: format!("app-{}", slug.trim_matches('-')),
+            id: format!("app-{slug}"),
             name: app.display_name.clone(),
             short_name: app.display_name.clone(),
             source_label: app.process_name.clone(),
@@ -515,5 +562,57 @@ mod tests {
             ProtectionStrategy::Allowlist
         ));
         assert_eq!(rules.len(), 1);
+    }
+
+    #[test]
+    fn test_matches_app_identity_avoids_short_substring_false_positives() {
+        let code_rule = ProtectionRule {
+            id: "app-code".into(),
+            name: "VS Code".into(),
+            short_name: "VS Code".into(),
+            source_label: "Code.exe".into(),
+            match_process: Some("code".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: RuleCategory::App,
+            icon_key: "code".into(),
+            enabled: true,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+        let ai_rule = ProtectionRule {
+            id: "app-ai".into(),
+            name: "AI".into(),
+            short_name: "AI".into(),
+            source_label: "ai.exe".into(),
+            match_process: Some("ai".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: RuleCategory::App,
+            icon_key: "appWindow".into(),
+            enabled: true,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+
+        assert!(code_rule.matches_app(&sample_app("Code.exe", "main.rs", false)));
+        assert!(!code_rule.matches_app(&sample_app("codec.exe", "Video Codec", false)));
+        assert!(!ai_rule.matches_app(&sample_app("paint.exe", "Untitled - Paint", false)));
+        assert!(!ai_rule.matches_app(&sample_app("mail.exe", "Inbox", false)));
+        assert!(ai_rule.matches_app(&sample_app("ai.exe", "AI", false)));
+    }
+
+    #[test]
+    fn test_from_detected_app_non_ascii_uwp_ids_do_not_collide() {
+        let mut jp = sample_app("ApplicationFrameHost.exe", "メモ帳", false);
+        jp.display_name = "メモ帳".into();
+        let mut kr = sample_app("ApplicationFrameHost.exe", "메모장", false);
+        kr.display_name = "메모장".into();
+
+        let r_jp = ProtectionRule::from_detected_app(&jp, RedactionMode::Hide);
+        let r_kr = ProtectionRule::from_detected_app(&kr, RedactionMode::Hide);
+        assert_ne!(r_jp.id, "app-");
+        assert_ne!(r_kr.id, "app-");
+        assert_ne!(r_jp.id, r_kr.id);
     }
 }

@@ -240,12 +240,12 @@ export function useShortcut(
     latest.current = handler;
   });
 
-  const key = shortcut ? (typeof shortcut === "string" ? shortcut : shortcut.join("|")) : "";
+  const key = shortcut ? (typeof shortcut === "string" ? shortcut : shortcut.join("\0")) : "";
 
   useEffect(() => {
     if (!enabled || !key) return;
     const parsed = key
-      .split("|")
+      .split("\0")
       .map(parseShortcut)
       .filter((p): p is ParsedShortcut => p !== null);
     if (!parsed.length) return;

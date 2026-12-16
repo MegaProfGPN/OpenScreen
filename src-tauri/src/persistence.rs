@@ -2,6 +2,11 @@ use crate::models::{default_rules, CoverStyle, ProtectionRule, ProtectionStrateg
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+static SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn default_true() -> bool {
     true
@@ -14,6 +19,7 @@ pub fn default_freeze_shortcut() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedSettings {
+    #[serde(default = "default_true")]
     pub capture_bypass_enabled: bool,
     #[serde(default = "default_true")]
     pub always_on_top: bool,
@@ -50,8 +56,17 @@ pub fn load_settings_from_path(path: &Path) -> PersistedSettings {
     let Ok(raw) = fs::read_to_string(path) else {
         return PersistedSettings::default();
     };
-    let Ok(mut parsed) = serde_json::from_str::<PersistedSettings>(&raw) else {
-        return PersistedSettings::default();
+    let mut parsed = match serde_json::from_str::<PersistedSettings>(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!(
+                "[OpenScreen] Failed to parse settings at {}: {err}. Backing up corrupt file.",
+                path.display()
+            );
+            let backup_path = path.with_extension("json.corrupt");
+            let _ = fs::copy(path, &backup_path);
+            return PersistedSettings::default();
+        }
     };
 
     // Strip obsolete OCR and system-toast rules, normalize `.root` UWP rules, and deduplicate
@@ -62,7 +77,11 @@ pub fn load_settings_from_path(path: &Path) -> PersistedSettings {
     for mut rule in parsed.rules {
         rule.normalize();
         if let Some(existing) = deduped.iter_mut().find(|r| {
-            r.id == rule.id || (r.match_process.is_some() && r.match_process == rule.match_process)
+            r.id == rule.id
+                || (r.match_process.is_some()
+                    && r.match_process == rule.match_process
+                    && r.category == rule.category
+                    && r.match_title_contains == rule.match_title_contains)
         }) {
             *existing = rule;
         } else {
@@ -74,19 +93,43 @@ pub fn load_settings_from_path(path: &Path) -> PersistedSettings {
 }
 
 pub fn save_settings_to_path(path: &Path, settings: &PersistedSettings) -> Result<(), String> {
+    let _guard = SAVE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    let tmp_path = path.with_extension("json.tmp");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.json"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
     fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
-    fs::rename(&tmp_path, path).or_else(|_| {
-        let res = fs::copy(&tmp_path, path)
-            .map(|_| ())
-            .map_err(|e| e.to_string());
-        let _ = fs::remove_file(&tmp_path);
-        res
-    })
+
+    // Retry atomic rename briefly in case AV/indexer holds a transient lock on Windows
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "Failed to atomically replace settings file".into()))
 }
 
 #[cfg(test)]
@@ -251,5 +294,69 @@ mod tests {
             Some("whatsapp")
         );
         assert!(loaded.rules[0].match_any);
+    }
+
+    #[test]
+    fn test_load_preserves_distinct_rules_sharing_match_process_and_defaults_bypass() {
+        let dir = std::env::temp_dir().join(format!("openscreen_dedup_{}", std::process::id()));
+        let file_path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &file_path,
+            r#"{
+                "alwaysOnTop": true,
+                "rules": [
+                    {
+                        "id": "app-chrome",
+                        "name": "Chrome",
+                        "shortName": "Chrome",
+                        "sourceLabel": "chrome.exe",
+                        "matchProcess": "chrome",
+                        "matchTitleContains": null,
+                        "matchAny": false,
+                        "category": "app",
+                        "iconKey": "chrome",
+                        "enabled": true,
+                        "mode": "hide",
+                        "pinned": false
+                    },
+                    {
+                        "id": "tab-youtube",
+                        "name": "YouTube",
+                        "shortName": "YouTube",
+                        "sourceLabel": "Browser tab",
+                        "matchProcess": "chrome",
+                        "matchTitleContains": "youtube",
+                        "matchAny": false,
+                        "category": "tab",
+                        "iconKey": "youtube",
+                        "enabled": true,
+                        "mode": "blur",
+                        "pinned": false
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load_settings_from_path(&file_path);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(loaded.capture_bypass_enabled);
+        assert_eq!(loaded.rules.len(), 2);
+    }
+
+    #[test]
+    fn test_load_backs_up_corrupt_settings_file() {
+        let dir = std::env::temp_dir().join(format!("openscreen_corrupt_{}", std::process::id()));
+        let file_path = dir.join("settings.json");
+        let backup_path = dir.join("settings.json.corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file_path, "{ invalid json").unwrap();
+
+        let loaded = load_settings_from_path(&file_path);
+        assert!(loaded.capture_bypass_enabled);
+        assert!(backup_path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

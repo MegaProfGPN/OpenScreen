@@ -192,8 +192,8 @@ mod win32_impl {
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
-        IDXGIFactory2, IDXGIFactory5, IDXGIFactory6, IDXGISwapChain1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory2,
+        IDXGIFactory5, IDXGIFactory6, IDXGISwapChain1, DXGI_ADAPTER_FLAG_SOFTWARE,
         DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
         DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
         DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
@@ -226,6 +226,7 @@ mod win32_impl {
     const WM_APP_FRAME: u32 = WM_APP + 101;
     const WM_APP_RESTORE_ON_SCREEN: u32 = WM_APP + 102;
     const WM_APP_ENSURE_ON_SCREEN_BOTTOM: u32 = WM_APP + 103;
+    const WM_APP_PARK_BACKGROUND: u32 = WM_APP + 104;
     const PRF_NONCLIENT: u32 = 0x0000_0002;
     const PRF_CLIENT: u32 = 0x0000_0004;
     const PRF_ERASEBKGND: u32 = 0x0000_0008;
@@ -359,12 +360,10 @@ mod win32_impl {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
             for idx in 0..8u32 {
-                let Ok(adapter) = factory6
-                    .EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                        idx,
-                        DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-                    )
-                else {
+                let Ok(adapter) = factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    idx,
+                    DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                ) else {
                     break;
                 };
                 if let Ok(desc) = adapter.GetDesc1() {
@@ -716,17 +715,8 @@ mod win32_impl {
                             let _ = ShowWindowAsync(hwnd, SW_SHOW);
                         }
                         if background {
-                            let ((px, py), is_parked) = current_background_origin();
-                            handle.parked.store(is_parked, Ordering::SeqCst);
-                            let _ = SetWindowPos(
-                                hwnd,
-                                HWND_BOTTOM,
-                                px,
-                                py,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE,
-                            );
+                            let _ =
+                                PostMessageW(hwnd, WM_APP_PARK_BACKGROUND, WPARAM(0), LPARAM(0));
                         } else {
                             let _ =
                                 PostMessageW(hwnd, WM_APP_RESTORE_ON_SCREEN, WPARAM(0), LPARAM(0));
@@ -800,16 +790,15 @@ mod win32_impl {
                 }
 
                 let started = std::time::Instant::now();
-                let rendered = if let Some((bgra, w, h)) =
-                    crate::render_native_safe_screen_frame(&prod_app)
-                {
-                    if prod_handle.generation.load(Ordering::SeqCst) == gen {
-                        prod_handle.push_frame_shared(bgra, w, h);
-                    }
-                    true
-                } else {
-                    false
-                };
+                let rendered =
+                    if let Some((bgra, w, h)) = crate::render_native_safe_screen_frame(&prod_app) {
+                        if prod_handle.generation.load(Ordering::SeqCst) == gen {
+                            prod_handle.push_frame_shared(bgra, w, h);
+                        }
+                        true
+                    } else {
+                        false
+                    };
                 let elapsed = started.elapsed();
                 // 120 FPS (8.333ms) pacing with high-res waitable timer so high-refresh monitors
                 // and OBS 120fps stay silky-smooth without oversleeping Windows' 15.6ms default tick!
@@ -916,6 +905,11 @@ mod win32_impl {
                 }
             };
 
+            if handle.generation.load(Ordering::SeqCst) != gen {
+                let _ = DestroyWindow(hwnd);
+                return;
+            }
+
             if background {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetWindowPos(
@@ -971,14 +965,16 @@ mod win32_impl {
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
 
-            if handle.generation.load(Ordering::SeqCst) == gen {
-                handle.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
-                handle.open.store(true, Ordering::SeqCst);
-                let _ = app.emit("openscreen://state-changed", ());
+            if handle.generation.load(Ordering::SeqCst) != gen {
+                let _ = DestroyWindow(hwnd);
+                return;
             }
+            handle.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
+            handle.open.store(true, Ordering::SeqCst);
+            let _ = app.emit("openscreen://state-changed", ());
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).into() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1121,6 +1117,27 @@ mod win32_impl {
         );
     }
 
+    /// Presents `frame` via D3D11 if active. On `ResizeBuffers` failure or DXGI device loss,
+    /// drops the broken presenter and switches cleanly to GDI fallback so Safe Screen never freezes.
+    unsafe fn present_d3d11_or_fallback_gdi(
+        ctx: &mut WindowContext,
+        frame: &NativeFrameBuffer,
+    ) -> bool {
+        if let Some(ref mut presenter) = ctx.presenter {
+            if presenter.present_bgra(frame) {
+                return true;
+            }
+            ctx.presenter = None;
+            ctx.handle.using_d3d11.store(false, Ordering::SeqCst);
+            *ctx.handle
+                .renderer_name
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = "gdi-fallback".into();
+            let _ = ctx.app.emit("openscreen://state-changed", ());
+        }
+        false
+    }
+
     unsafe extern "system" fn safe_screen_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -1143,7 +1160,7 @@ mod win32_impl {
                         if !ctx.parked {
                             let mut rc = RECT::default();
                             if GetWindowRect(hwnd, &mut rc).is_ok() {
-                                ctx.saved_pos = (rc.left.max(0), rc.top.max(0));
+                                ctx.saved_pos = (rc.left, rc.top);
                             }
                         }
                         ctx.parked = is_parked;
@@ -1168,6 +1185,22 @@ mod win32_impl {
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_APP_PARK_BACKGROUND => {
+                let ((px, py), is_parked) = current_background_origin();
+                if !ctx_ptr.is_null() {
+                    let ctx = &mut *ctx_ptr;
+                    if !ctx.parked {
+                        let mut rc = RECT::default();
+                        if GetWindowRect(hwnd, &mut rc).is_ok() {
+                            ctx.saved_pos = (rc.left, rc.top);
+                        }
+                    }
+                    ctx.parked = is_parked;
+                    ctx.handle.parked.store(is_parked, Ordering::SeqCst);
+                }
+                let _ = SetWindowPos(hwnd, HWND_BOTTOM, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                LRESULT(0)
             }
             WM_APP_RESTORE_ON_SCREEN => {
                 if !ctx_ptr.is_null() {
@@ -1222,15 +1255,24 @@ mod win32_impl {
                             let _ = ctx.app.emit("openscreen://state-changed", ());
                         }
                     }
-                    // Immediately re-present on resize when using GPU SwapChain
-                    if let Some(ref mut presenter) = ctx.presenter {
-                        let guard = ctx
-                            .handle
-                            .latest_frame
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if let Some(ref frame) = *guard {
-                            let _ = presenter.present_bgra(frame);
+                    // Immediately re-present on resize when using GPU SwapChain (never hold mutex across Present)
+                    if ctx.presenter.is_some() {
+                        let frame_opt = {
+                            let guard = ctx
+                                .handle
+                                .latest_frame
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard.as_ref().map(|f| NativeFrameBuffer {
+                                bgra: Arc::clone(&f.bgra),
+                                width: f.width,
+                                height: f.height,
+                            })
+                        };
+                        if let Some(ref frame) = frame_opt {
+                            if !present_d3d11_or_fallback_gdi(ctx, frame) {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
                         }
                     }
                 }
@@ -1240,7 +1282,7 @@ mod win32_impl {
                 if !ctx_ptr.is_null() {
                     let ctx = &mut *ctx_ptr;
                     ctx.handle.frame_pending.store(false, Ordering::Release);
-                    if let Some(ref mut presenter) = ctx.presenter {
+                    if ctx.presenter.is_some() {
                         // Clone the Arc cheaply under lock so mutex is never held across GPU Map/Present
                         let frame_opt = {
                             let guard = ctx
@@ -1255,7 +1297,7 @@ mod win32_impl {
                             })
                         };
                         if let Some(ref frame) = frame_opt {
-                            if presenter.present_bgra(frame) {
+                            if present_d3d11_or_fallback_gdi(ctx, frame) {
                                 return LRESULT(0);
                             }
                         }
@@ -1270,18 +1312,28 @@ mod win32_impl {
             WM_PAINT => {
                 if !ctx_ptr.is_null() {
                     let ctx = &mut *ctx_ptr;
-                    if let Some(ref mut presenter) = ctx.presenter {
-                        // Never mix GDI BeginPaint onto a DXGI Flip-Model SwapChain HWND!
-                        let _ = ValidateRect(hwnd, None);
-                        let guard = ctx
-                            .handle
-                            .latest_frame
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if let Some(ref frame) = *guard {
-                            let _ = presenter.present_bgra(frame);
+                    if ctx.presenter.is_some() {
+                        let frame_opt = {
+                            let guard = ctx
+                                .handle
+                                .latest_frame
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard.as_ref().map(|f| NativeFrameBuffer {
+                                bgra: Arc::clone(&f.bgra),
+                                width: f.width,
+                                height: f.height,
+                            })
+                        };
+                        let ok = match frame_opt {
+                            Some(ref frame) => present_d3d11_or_fallback_gdi(ctx, frame),
+                            None => true,
+                        };
+                        if ok && ctx.presenter.is_some() {
+                            // Never mix GDI BeginPaint onto an active DXGI Flip-Model SwapChain HWND!
+                            let _ = ValidateRect(hwnd, None);
+                            return LRESULT(0);
                         }
-                        return LRESULT(0);
                     }
                 }
 
