@@ -151,6 +151,7 @@ impl SafeScreenHandle {
             self.minimized.store(false, Ordering::SeqCst);
             self.parked.store(false, Ordering::SeqCst);
             self.using_d3d11.store(false, Ordering::SeqCst);
+            self.frame_pending.store(false, Ordering::SeqCst);
             self.hwnd.store(0, Ordering::SeqCst);
             *self.renderer_name.lock().unwrap_or_else(|e| e.into_inner()) = "stopped".into();
             if raw != 0 {
@@ -731,6 +732,7 @@ mod win32_impl {
         }
 
         let gen = handle.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        handle.frame_pending.store(false, Ordering::SeqCst);
         handle.open.store(true, Ordering::SeqCst);
         handle.minimized.store(false, Ordering::SeqCst);
 
@@ -965,12 +967,20 @@ mod win32_impl {
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
 
-            if handle.generation.load(Ordering::SeqCst) != gen {
+            let should_destroy = {
+                let _guard = handle.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if handle.generation.load(Ordering::SeqCst) != gen {
+                    true
+                } else {
+                    handle.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
+                    handle.open.store(true, Ordering::SeqCst);
+                    false
+                }
+            };
+            if should_destroy {
                 let _ = DestroyWindow(hwnd);
                 return;
             }
-            handle.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
-            handle.open.store(true, Ordering::SeqCst);
             let _ = app.emit("openscreen://state-changed", ());
 
             let mut msg = MSG::default();
@@ -1408,6 +1418,7 @@ mod win32_impl {
                     if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
                         ctx.handle.open.store(false, Ordering::SeqCst);
                         ctx.handle.minimized.store(false, Ordering::SeqCst);
+                        ctx.handle.frame_pending.store(false, Ordering::SeqCst);
                         ctx.handle.hwnd.store(0, Ordering::SeqCst);
                         *ctx.handle
                             .renderer_name

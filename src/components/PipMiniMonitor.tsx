@@ -172,7 +172,7 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
     };
-  }, [audienceView, screenFrozen, isMaximized, isExpanded]);
+  }, [audienceView, screenFrozen, panicBlackout, live, isMaximized, isExpanded]);
 
   return (
     <div

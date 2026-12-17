@@ -117,7 +117,7 @@ export function useLongPress<T extends Element = Element>(
 
     return {
       onPointerDown(event) {
-        if (disabled || !accepts(event.pointerType)) return;
+        if (disabled || !accepts(event.pointerType) || origin.current !== null) return;
         // only the primary button of a mouse or pen
         if (event.pointerType !== "touch" && event.button !== 0) return;
         clear();
@@ -174,6 +174,7 @@ export function useLongPress<T extends Element = Element>(
       onPointerLeave(event) {
         // touch pointers "leave" when the finger lifts; the up handler already ran
         if (event.pointerType === "touch") return;
+        if (!origin.current || origin.current.id !== event.pointerId) return;
         if (!fired.current) cancel();
       },
       onContextMenu(event) {

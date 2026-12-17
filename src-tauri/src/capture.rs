@@ -1814,12 +1814,12 @@ pub fn capture_primary_desktop_bgra(
 ) -> Option<RawDesktopFrame> {
     let (wgc_frame, wgc_active) =
         capture_primary_desktop_wgc(max_width, pre_apps_hint, scene_gen, skip_if_unchanged);
-    if wgc_active {
+    if wgc_active && (wgc_frame.is_some() || skip_if_unchanged) {
         return wgc_frame;
     }
     let (frame, dxgi_active) =
         capture_primary_desktop_dxgi(max_width, pre_apps_hint, scene_gen, skip_if_unchanged);
-    if dxgi_active {
+    if dxgi_active && (frame.is_some() || skip_if_unchanged) {
         return frame;
     }
     capture_primary_desktop_gdi_bgra(max_width)

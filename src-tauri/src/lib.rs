@@ -92,6 +92,7 @@ pub struct AppState {
     pub last_local_preview_request: Mutex<Option<Instant>>,
     pub frozen_state: Arc<Mutex<Option<FrozenState>>>,
     pub frozen_frame_seq: Arc<std::sync::atomic::AtomicU64>,
+    pub frozen_needs_present: AtomicBool,
     pub freeze_transition_lock: Mutex<()>,
     pub fps_tracker: Arc<Mutex<FpsTracker>>,
     pub last_latency_ms: Arc<Mutex<f32>>,
@@ -104,8 +105,11 @@ pub struct AppState {
 pub(crate) fn enter_pass_through_mode(state: &AppState) {
     *lock_safe(&state.live) = false;
     *lock_safe(&state.panic_blackout) = false;
-    *lock_safe(&state.screen_frozen) = false;
-    *lock_safe(&state.frozen_state) = None;
+    {
+        let _freeze_guard = lock_safe(&state.freeze_transition_lock);
+        *lock_safe(&state.screen_frozen) = false;
+        *lock_safe(&state.frozen_state) = None;
+    }
     lock_safe(&state.fps_tracker).smoothed_fps = 0.0;
     state.invalidate_frame_caches();
 }
@@ -119,6 +123,7 @@ pub(crate) fn resume_from_tray(state: &AppState) {
 impl AppState {
     pub(crate) fn invalidate_frame_caches(&self) {
         self.scene_gen.fetch_add(1, Ordering::AcqRel);
+        self.frozen_needs_present.store(true, Ordering::Release);
         *lock_safe(&self.cached_audience_frame) = None;
         *lock_safe(&self.cached_local_frame) = None;
         *lock_safe(&self.cached_audience_bin) = None;
@@ -162,6 +167,7 @@ impl Default for AppState {
             last_local_preview_request: Mutex::new(None),
             frozen_state: Arc::new(Mutex::new(None)),
             frozen_frame_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            frozen_needs_present: AtomicBool::new(false),
             freeze_transition_lock: Mutex::new(()),
             fps_tracker: Arc::new(Mutex::new(FpsTracker::default())),
             last_latency_ms: Arc::new(Mutex::new(0.0)),
@@ -533,11 +539,14 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
     if live && !panic_blackout && screen_frozen {
         let mut guard = lock_safe(&state.frozen_state);
         if let Some(ref mut frozen) = *guard {
+            let force_present = state.frozen_needs_present.swap(false, Ordering::AcqRel);
             let (preview, changed) = capture::refresh_frozen_frame_with_dirty(frozen);
-            if !changed {
+            if !changed && !force_present {
                 return None;
             }
-            state.frozen_frame_seq.fetch_add(1, Ordering::AcqRel);
+            if changed {
+                state.frozen_frame_seq.fetch_add(1, Ordering::AcqRel);
+            }
             let bgra = Arc::new(frozen.bgra.clone());
             let w = frozen.width;
             let h = frozen.height;
@@ -774,6 +783,9 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                 });
                 if !*lock_safe(&state.panic_blackout) {
                     state.safe_screen.push_frame(bgra, w, h);
+                    state.frozen_needs_present.store(false, Ordering::Release);
+                } else {
+                    state.frozen_needs_present.store(true, Ordering::Release);
                 }
                 *lock_safe(&state.screen_frozen) = true;
                 true
@@ -884,6 +896,7 @@ pub(crate) fn set_capture_bypass_inner(
 
 pub(crate) fn open_safe_screen_inner(app: &AppHandle) -> Result<bool, String> {
     let state = app.state::<AppState>();
+    state.frozen_needs_present.store(true, Ordering::Release);
     state.safe_screen.open(app.clone())
 }
 
@@ -1231,7 +1244,6 @@ async fn capture_safe_frame(
 
     let clean_bg_arc = Arc::clone(&state.clean_bg);
     let taskbar_cache_arc = Arc::clone(&state.taskbar_cache);
-    let frozen_state_arc = Arc::clone(&state.frozen_state);
     let fps_arc = Arc::clone(&state.fps_tracker);
     let latency_arc = Arc::clone(&state.last_latency_ms);
 
@@ -1268,7 +1280,7 @@ async fn capture_safe_frame(
 
         let out = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
 
-        if let Some((f, fs)) = out {
+        if let Some((f, _fs)) = out {
             *lock_safe(&latency_arc) = f.latency_ms;
 
             let now = Instant::now();
@@ -1286,10 +1298,6 @@ async fn capture_safe_frame(
                     }
                 }
                 tracker.last_tick = Some(now);
-            }
-
-            if live && !panic_blackout && screen_frozen && audience_view {
-                *lock_safe(&frozen_state_arc) = Some(fs);
             }
 
             *lock_safe(&cache_arc) = Some(CachedFrame {

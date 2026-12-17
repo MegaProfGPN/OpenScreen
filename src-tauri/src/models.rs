@@ -115,16 +115,13 @@ pub(crate) fn slugify_id(input: &str) -> String {
 }
 
 pub(crate) fn process_matches_keyword(proc_lower: &str, kw_lower: &str) -> bool {
-    let stem = proc_lower
-        .trim()
-        .strip_suffix(".root.exe")
-        .or_else(|| proc_lower.trim().strip_suffix(".exe"))
-        .unwrap_or(proc_lower.trim());
-    let kw = kw_lower
-        .trim()
-        .strip_suffix(".root.exe")
-        .or_else(|| kw_lower.trim().strip_suffix(".exe"))
-        .unwrap_or(kw_lower.trim());
+    fn strip_suffixes(s: &str) -> &str {
+        let t = s.trim();
+        let no_exe = t.strip_suffix(".exe").unwrap_or(t);
+        no_exe.strip_suffix(".root").unwrap_or(no_exe)
+    }
+    let stem = strip_suffixes(proc_lower);
+    let kw = strip_suffixes(kw_lower);
     if stem.is_empty() || kw.is_empty() {
         return false;
     }
@@ -170,13 +167,18 @@ impl ProtectionRule {
             self.icon_key = "zoom".into();
         }
 
-        let is_store_multi = was_root_proc
-            || was_zoom_helper
-            || matches!(
-                self.match_process.as_deref(),
-                Some("whatsapp" | "discord" | "telegram" | "zoom")
-            )
-            || matches!(self.icon_key.as_str(), "whatsapp" | "discord" | "zoom");
+        let is_browser_proc = matches!(
+            self.match_process.as_deref(),
+            Some("chrome" | "msedge" | "brave" | "firefox" | "opera" | "vivaldi")
+        );
+        let is_store_multi = !is_browser_proc
+            && (was_root_proc
+                || was_zoom_helper
+                || matches!(
+                    self.match_process.as_deref(),
+                    Some("whatsapp" | "discord" | "telegram" | "zoom")
+                )
+                || matches!(self.icon_key.as_str(), "whatsapp" | "discord" | "zoom"));
 
         if is_store_multi {
             if self
@@ -614,5 +616,32 @@ mod tests {
         assert_ne!(r_jp.id, "app-");
         assert_ne!(r_kr.id, "app-");
         assert_ne!(r_jp.id, r_kr.id);
+    }
+
+    #[test]
+    fn test_process_matches_keyword_strips_bare_root_and_browser_normalize_does_not_contaminate() {
+        assert!(process_matches_keyword(
+            "whatsapp.root.exe",
+            "whatsapp.root"
+        ));
+        assert!(process_matches_keyword("whatsapp.exe", "whatsapp.root"));
+
+        let mut chrome_rule = ProtectionRule {
+            id: "app-chrome".into(),
+            name: "Chrome".into(),
+            short_name: "Chrome".into(),
+            source_label: "chrome.exe".into(),
+            match_process: Some("chrome".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: RuleCategory::App,
+            icon_key: "whatsapp".into(),
+            enabled: true,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+        chrome_rule.normalize();
+        assert!(!chrome_rule.match_any);
+        assert!(chrome_rule.match_title_contains.is_none());
     }
 }

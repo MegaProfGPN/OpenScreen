@@ -102,7 +102,12 @@ fn init_bridge_token() -> &'static str {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            if let Err(err) = std::fs::write(&path, &token) {
+            let tmp_path = path.with_file_name(format!("bridge.{}.token.tmp", std::process::id()));
+            if let Err(err) = std::fs::write(&tmp_path, &token).and_then(|()| {
+                std::fs::rename(&tmp_path, &path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                })
+            }) {
                 eprintln!(
                     "[OpenScreen] Warning: could not write bridge token to {}: {err}",
                     path.display()
@@ -195,7 +200,6 @@ impl Drop for WorkerGuard {
 /// - `POST /mcp`     -> Direct Streamable HTTP MCP JSON-RPC 2.0 endpoint for Antigravity
 /// - `POST /command` -> Fast internal IPC for `openscreen.exe --mcp` stdio mode & single-instance focus
 pub fn start_bridge_server(app: AppHandle) {
-    let token = init_bridge_token().to_string();
     thread::spawn(move || {
         let listener = match TcpListener::bind(BRIDGE_ADDR) {
             Ok(l) => l,
@@ -204,6 +208,9 @@ pub fn start_bridge_server(app: AppHandle) {
                 return;
             }
         };
+        // Only write bridge.token AFTER bind succeeds so a duplicate instance never clobbers
+        // the live instance's token on disk.
+        let token = init_bridge_token().to_string();
 
         for mut stream in listener.incoming().flatten() {
             if ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel) >= MAX_BRIDGE_WORKERS {
@@ -225,29 +232,37 @@ pub fn start_bridge_server(app: AppHandle) {
     });
 }
 
+fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, ()> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf).map_err(|_| ())?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(());
+    }
+    String::from_utf8(buf).map(Some).map_err(|_| ())
+}
+
 fn read_chunked_body<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Vec<u8>, (&'static str, &'static str)> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|_| ("400 Bad Request", "Failed to read chunk size"))?;
-        if n == 0 || size_line.len() > 256 {
-            return Err(("400 Bad Request", "Invalid chunked encoding"));
-        }
+        let size_line = read_line_limited(reader, 256)
+            .map_err(|_| ("400 Bad Request", "Invalid chunk size line"))?
+            .ok_or(("400 Bad Request", "Unexpected EOF in chunked body"))?;
         let hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(hex, 16)
             .map_err(|_| ("400 Bad Request", "Invalid chunk size"))?;
         if chunk_size == 0 {
             // Drain trailing headers until empty CRLF line
-            let mut trailer = String::new();
             for _ in 0..16 {
-                trailer.clear();
-                if reader.read_line(&mut trailer).unwrap_or(0) == 0 || trailer.trim().is_empty() {
-                    break;
+                match read_line_limited(reader, 1024) {
+                    Ok(Some(t)) if !t.trim().is_empty() => continue,
+                    _ => break,
                 }
             }
             break;
@@ -260,11 +275,14 @@ fn read_chunked_body<R: BufRead>(
         reader
             .read_exact(&mut out[start..])
             .map_err(|_| ("400 Bad Request", "Truncated chunk payload"))?;
-        // Consume CRLF after chunk payload
+        // Consume and verify CRLF after chunk payload
         let mut crlf = [0u8; 2];
         reader
             .read_exact(&mut crlf)
             .map_err(|_| ("400 Bad Request", "Missing CRLF after chunk"))?;
+        if crlf != *b"\r\n" {
+            return Err(("400 Bad Request", "Expected CRLF after chunk payload"));
+        }
     }
     Ok(out)
 }
@@ -278,10 +296,19 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
         Err(_) => return,
     });
 
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() || request_line.len() > 2048 {
+    let Some(request_line) = (match read_line_limited(&mut reader, 2048) {
+        Ok(line) => line,
+        Err(()) => {
+            write_http(
+                &mut stream,
+                "414 URI Too Long",
+                r#"{"ok":false,"error":"Request line exceeds 2048 bytes"}"#,
+            );
+            return;
+        }
+    }) else {
         return;
-    }
+    };
 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -301,15 +328,20 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
     let mut total_header_bytes: usize = 0;
     let mut headers: Vec<(String, String)> = Vec::new();
     loop {
-        let mut header = String::new();
-        let n = match reader.read_line(&mut header) {
-            Ok(n) => n,
-            Err(_) => return,
+        let remaining = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
+        let header = match read_line_limited(&mut reader, remaining) {
+            Ok(Some(h)) => h,
+            Ok(None) => return,
+            Err(()) => {
+                write_http(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    r#"{"ok":false,"error":"HTTP headers exceed size limit"}"#,
+                );
+                return;
+            }
         };
-        if n == 0 {
-            return;
-        }
-        total_header_bytes += n;
+        total_header_bytes += header.len();
         if headers.len() >= MAX_HEADER_COUNT || total_header_bytes > MAX_HEADER_BYTES {
             write_http(
                 &mut stream,
@@ -644,26 +676,46 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                 return err_json("Target app or tab keyword cannot be empty".into());
             }
 
+            let clean_slug = slugify_id(&normalized);
+            let explicit_category = match_type.as_deref().and_then(|m| {
+                if m.eq_ignore_ascii_case("title") {
+                    Some(RuleCategory::Tab)
+                } else if m.eq_ignore_ascii_case("process") {
+                    Some(RuleCategory::App)
+                } else {
+                    None
+                }
+            });
+
             {
                 let mut rules = lock_safe(&state.rules);
                 if let Some(existing) = rules.iter_mut().find(|r| {
-                    r.category != RuleCategory::Ocr
-                        && (r.id.eq_ignore_ascii_case(&normalized)
-                            || r.id.eq_ignore_ascii_case(&format!("app-{normalized}"))
-                            || r.name.eq_ignore_ascii_case(&normalized)
-                            || r.match_process
+                    if r.category == RuleCategory::Ocr {
+                        return false;
+                    }
+                    if let Some(cat) = explicit_category {
+                        if r.category != cat {
+                            return false;
+                        }
+                    }
+                    let id_match = r.id.eq_ignore_ascii_case(&normalized)
+                        || (by_title && r.id.eq_ignore_ascii_case(&format!("tab-{clean_slug}")))
+                        || (!by_title && r.id.eq_ignore_ascii_case(&format!("app-{clean_slug}")));
+                    id_match
+                        || r.name.eq_ignore_ascii_case(&normalized)
+                        || (!by_title
+                            && r.match_process
                                 .as_ref()
-                                .is_some_and(|p| p.eq_ignore_ascii_case(&normalized))
-                            || (by_title
-                                && r.match_title_contains
-                                    .as_ref()
-                                    .is_some_and(|t| t.eq_ignore_ascii_case(&normalized))))
+                                .is_some_and(|p| p.eq_ignore_ascii_case(&normalized)))
+                        || (by_title
+                            && r.match_title_contains
+                                .as_ref()
+                                .is_some_and(|t| t.eq_ignore_ascii_case(&normalized)))
                 }) {
                     existing.mode = mode;
                     existing.enabled = enabled;
                     existing.normalize();
                 } else {
-                    let clean_slug = slugify_id(&normalized);
                     let display = capitalize(&normalized);
                     let source_exe = if trimmed.to_ascii_lowercase().ends_with(".exe") {
                         trimmed.to_string()

@@ -371,14 +371,13 @@ function slugifyId(input: string): string {
 }
 
 function processMatchesKeyword(procLower: string, kwLower: string): boolean {
-  const stem = procLower
-    .trim()
-    .replace(/\.root\.exe$/i, "")
-    .replace(/\.exe$/i, "");
-  const kw = kwLower
-    .trim()
-    .replace(/\.root\.exe$/i, "")
-    .replace(/\.exe$/i, "");
+  const stripSuffixes = (s: string) =>
+    s
+      .trim()
+      .replace(/\.exe$/i, "")
+      .replace(/\.root$/i, "");
+  const stem = stripSuffixes(procLower);
+  const kw = stripSuffixes(kwLower);
   if (!stem || !kw) return false;
   if (kw === "zoom") {
     return (
@@ -398,36 +397,49 @@ function processMatchesKeyword(procLower: string, kwLower: string): boolean {
   );
 }
 
+function canonicalBrowserName(procLower: string): string {
+  if (procLower.includes("chrome")) return "Chrome";
+  if (procLower.includes("msedge")) return "Edge";
+  if (procLower.includes("brave")) return "Brave";
+  if (procLower.includes("firefox")) return "Firefox";
+  if (procLower.includes("opera")) return "Opera";
+  if (procLower.includes("vivaldi")) return "Vivaldi";
+  return "Browser";
+}
+
 export function buildRuleForDetectedApp(
   app: DetectedApp,
   mode: RedactionMode
 ): ProtectionRule {
   const procLower = app.processName.toLowerCase();
-  const isUwpHost = procLower === "applicationframehost.exe";
-  const isRootProc = procLower.endsWith(".root.exe");
+  const browser = isBrowserApp(app);
+  const isUwpHost = !browser && procLower === "applicationframehost.exe";
+  const isRootProc = !browser && procLower.endsWith(".root.exe");
   const rawStem = procLower.replace(/\.root\.exe$/i, "").replace(/\.exe$/i, "");
-  const isZoomProc = rawStem === "zoom" || rawStem === "cpthost";
+  const isZoomProc = !browser && (rawStem === "zoom" || rawStem === "cpthost");
   const stem = isZoomProc ? "zoom" : rawStem;
   const isMultiProcessApp =
-    isUwpHost ||
-    isRootProc ||
-    isZoomProc ||
-    app.iconKey === "whatsapp" ||
-    app.iconKey === "discord" ||
-    app.iconKey === "zoom";
-  const slug = slugifyId(isUwpHost ? app.displayName : stem);
-  const titleKw = app.displayName.trim().toLowerCase();
+    !browser &&
+    (isUwpHost ||
+      isRootProc ||
+      isZoomProc ||
+      app.iconKey === "whatsapp" ||
+      app.iconKey === "discord" ||
+      app.iconKey === "zoom");
+  const displayName = browser ? canonicalBrowserName(procLower) : app.displayName;
+  const slug = slugifyId(isUwpHost ? displayName : stem);
+  const titleKw = displayName.trim().toLowerCase();
 
   return {
     id: `app-${slug}`,
-    name: app.displayName,
-    shortName: app.displayName,
+    name: displayName,
+    shortName: displayName,
     sourceLabel: app.processName,
     matchProcess: isUwpHost ? (titleKw || null) : stem,
     matchTitleContains: isMultiProcessApp ? titleKw || stem : null,
     matchAny: isMultiProcessApp,
     category: "app",
-    iconKey: app.iconKey,
+    iconKey: browser ? "chrome" : app.iconKey,
     enabled: true,
     mode,
     pinned: false,
