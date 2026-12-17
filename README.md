@@ -49,7 +49,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 
 ## Get Started in 30 Seconds
 
-1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_4.0.4_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v4.0.4`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
+1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_5.0.0_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v5.0.0`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
 2. **Share Safe Screen** — In **Discord, Zoom, Google Meet, or OBS**, choose **Share Window / Application → `OpenScreen Safe Screen`**.
 3. **Multitask with Confidence** — Pick **Blur**, **Cover**, or **Hide** per app, click **`+ Tab`** on browsers, or switch to **`Show only`** mode while checking the live **Audience / My screen** monitor.
 
@@ -95,38 +95,42 @@ npm run tauri build
 ```mermaid
 flowchart TB
     subgraph UI["Frontend · React 19 + TypeScript (src/)"]
-        APP["App.tsx<br/>Broadcast Studio & Rules UI"]
-        PIP["PipMiniMonitor.tsx<br/>60 FPS Canvas Binary Preview"]
-        BRIDGE["openscreen-bridge.ts<br/>Tauri IPC & Rule Helpers"]
-        APP --> PIP
-        APP --> BRIDGE
-        PIP --> BRIDGE
+        APP["App.tsx + StudioHeader / StudioFooter"]
+        MON["MonitorPanel.tsx + PipMiniMonitor.tsx<br/>60 FPS Canvas Binary Preview"]
+        LIST["AppRulesList.tsx<br/>Apps & Per-Tab Rules"]
+        HOOK["use-openscreen-state.ts + openscreen-bridge.ts<br/>Tauri IPC, Epoch Sync & Rule Helpers"]
+        APP --> MON
+        APP --> LIST
+        APP --> HOOK
+        MON --> HOOK
     end
 
-    subgraph CORE["Backend · Rust + Tauri v2 (src-tauri/src/)"]
-        LIB["lib.rs<br/>AppState, Tauri Commands, Tray & Global Shortcuts"]
-        WIN32["win32_apps.rs<br/>Window/UWP/Zoom Enum, Taskbar UIA & Display Affinity"]
-        CAP["capture.rs<br/>WGC -> DXGI -> GDI Pipeline & Bracketed Z-Order"]
+    subgraph CORE["Backend · Modular Rust + Tauri v2 (src-tauri/src/)"]
+        ENTRY["lib.rs + commands.rs + tray.rs<br/>24 IPC Commands & System Tray"]
+        STATE["state.rs + shortcuts.rs<br/>AppState, Freeze Lock & Global Hotkeys"]
+        WIN32["win32_apps/<br/>enumerate · affinity · wallpaper · taskbar"]
+        CAP["capture/<br/>wgc · dxgi · gdi · cursor · clock · taskbar · encode · pipeline"]
         RED["redactor.rs<br/>Blur, Cover, Stealth Hide & CleanBackground"]
-        SAFE["safe_screen_window.rs<br/>Native D3D11 Flip-Model / GDI Safe Screen Window"]
+        SAFE["safe_screen_window/<br/>d3d11 · lifecycle · wndproc"]
         MOD["models.rs & persistence.rs<br/>Rule Matching & Atomic settings.json"]
 
-        LIB --> WIN32
-        LIB --> CAP
+        ENTRY --> STATE
+        STATE --> WIN32
+        STATE --> CAP
         CAP --> RED
         CAP --> WIN32
-        LIB --> SAFE
-        LIB --> MOD
+        STATE --> SAFE
+        STATE --> MOD
     end
 
     subgraph MCP["Built-in MCP Server (Single Binary)"]
         STDIO["mcp_server.rs<br/>openscreen.exe --mcp (JSON-RPC 2.0 Stdio)"]
         HTTP["mcp_bridge.rs<br/>127.0.0.1:17420 (/mcp & /command, Token Auth)"]
         STDIO <--> HTTP
-        HTTP <--> LIB
+        HTTP <--> STATE
     end
 
-    BRIDGE <-->|"Tauri IPC + Events"| LIB
+    HOOK <-->|"Tauri IPC + Events"| ENTRY
     SAFE -->|"Share Window"| EXT["Discord / Zoom / Google Meet / OBS"]
 ```
 
@@ -134,17 +138,26 @@ flowchart TB
 
 | Path | Responsibility |
 |---|---|
-| [`src/App.tsx`](./src/App.tsx) | Main Broadcast Studio UI, live app list, mode toggles, Freeze shortcut recorder, and IPC state sync |
+| [`src/App.tsx`](./src/App.tsx) | Slim Broadcast Studio shell wiring header, monitor pane, rules pane, and footer |
+| [`src/hooks/use-openscreen-state.ts`](./src/hooks/use-openscreen-state.ts) | Centralized frontend state, epoch-sequenced IPC polling, event listeners, and shortcut recording |
+| [`src/components/StudioHeader.tsx`](./src/components/StudioHeader.tsx) | Custom titlebar, live FPS/status pill, Protection switch, and window/tray controls |
+| [`src/components/MonitorPanel.tsx`](./src/components/MonitorPanel.tsx) | Audience / My screen switcher, `PipMiniMonitor`, and Freeze / Hide OpenScreen / Blackout cards |
 | [`src/components/PipMiniMonitor.tsx`](./src/components/PipMiniMonitor.tsx) | Isolated 60 FPS `<canvas>` preview fed by zero-Base64 binary JPEG frames (`lastSeq` deduplicated) |
+| [`src/components/AppRulesList.tsx`](./src/components/AppRulesList.tsx) | Hide / Show only focus mode, active browser tab chips, and Open Applications rule list |
+| [`src/components/StudioFooter.tsx`](./src/components/StudioFooter.tsx) | Status bar, Notification Auto-Shield toggle, Cover style cycler, and Safe Screen focus button |
 | [`src/lib/openscreen-bridge.ts`](./src/lib/openscreen-bridge.ts) | Typed Tauri IPC bridge, browser mock fallback, app/tab rule builders, and shortcut key mapping |
 | [`src/types/openscreen.ts`](./src/types/openscreen.ts) | Shared TypeScript types mirroring Rust `models.rs` structs & enums |
-| [`src/hooks/`](./src/hooks/) | Reusable hooks (`use-shortcut.ts`, `use-long-press.ts`, `use-controllable-state.ts`, `use-media-query.ts`) |
+| [`src/hooks/`](./src/hooks/) | Reusable hooks (`use-openscreen-state.ts`, `use-shortcut.ts`, `use-long-press.ts`, `use-controllable-state.ts`, `use-media-query.ts`) |
 | [`src-tauri/src/main.rs`](./src-tauri/src/main.rs) | Unified binary entrypoint (launches `--mcp` stdio server, focuses existing instance, or boots Tauri GUI) |
-| [`src-tauri/src/lib.rs`](./src-tauri/src/lib.rs) | `AppState`, 24 Tauri IPC commands, System Tray quick controls, global shortcuts, and Freeze orchestration |
-| [`src-tauri/src/capture.rs`](./src-tauri/src/capture.rs) | Hardware WGC → DXGI → GDI desktop capture, bracketed Z-order redaction, cursor & live taskbar clock overlay |
+| [`src-tauri/src/lib.rs`](./src-tauri/src/lib.rs) | Slim Tauri builder wiring modules, startup settings load, and window lifecycle |
+| [`src-tauri/src/state.rs`](./src-tauri/src/state.rs) | `AppState`, snapshot builders, Pass-Through / Live transitions, and native Safe Screen frame pump |
+| [`src-tauri/src/commands.rs`](./src-tauri/src/commands.rs) | All 24 `#[tauri::command]` IPC handlers |
+| [`src-tauri/src/shortcuts.rs`](./src-tauri/src/shortcuts.rs) | Shortcut parser, global shortcut plugin handler, and serialized Screen Freeze transitions |
+| [`src-tauri/src/tray.rs`](./src-tauri/src/tray.rs) | Windows System Tray menu & quick-control event handlers |
+| [`src-tauri/src/capture/`](./src-tauri/src/capture/) | Modular desktop capture & redaction pipeline (`wgc.rs`, `dxgi.rs`, `gdi.rs`, `gpu_downscaler.rs`, `cursor.rs`, `clock.rs`, `taskbar.rs`, `encode.rs`, `pipeline.rs`, `tests.rs`) |
 | [`src-tauri/src/redactor.rs`](./src-tauri/src/redactor.rs) | Fast 4× pyramid Blur, Solid/Paused/Frosted Cover, Stealth Hide, and `CleanBackground` snapshot tracker |
-| [`src-tauri/src/safe_screen_window.rs`](./src-tauri/src/safe_screen_window.rs) | Native Win32 `OpenScreen Safe Screen` window with D3D11 Flip-Model presenter, GDI fallback, and smart parking |
-| [`src-tauri/src/win32_apps.rs`](./src-tauri/src/win32_apps.rs) | Win32 top-level/UWP/Zoom window enumeration, `WDA_EXCLUDEFROMCAPTURE`, toast detection, and UIA taskbar icons |
+| [`src-tauri/src/safe_screen_window/`](./src-tauri/src/safe_screen_window/) | Modular native Win32 Safe Screen window (`mod.rs`, `d3d11.rs`, `lifecycle.rs`, `wndproc.rs`) |
+| [`src-tauri/src/win32_apps/`](./src-tauri/src/win32_apps/) | Modular Win32 subsystem (`mod.rs`, `enumerate.rs`, `affinity.rs`, `wallpaper.rs`, `taskbar.rs`, `tests.rs`) |
 | [`src-tauri/src/models.rs`](./src-tauri/src/models.rs) | Core domain models (`ProtectionRule`, `DetectedApp`, `EngineSnapshot`), normalization, and auto-registration |
 | [`src-tauri/src/persistence.rs`](./src-tauri/src/persistence.rs) | Atomic `settings.json` persistence with corruption backup and rule deduplication |
 | [`src-tauri/src/mcp_server.rs`](./src-tauri/src/mcp_server.rs) | MCP JSON-RPC 2.0 router & stdio transport (`openscreen.exe --mcp`, 11 tools) |

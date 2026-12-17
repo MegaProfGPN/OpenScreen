@@ -1,0 +1,220 @@
+use crate::models::{DetectedApp, WindowRect};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Win32Error {
+    #[error("Failed to set window display affinity on HWND {0}")]
+    DisplayAffinityFailed(isize),
+    #[error("Platform operation only supported on Windows")]
+    UnsupportedPlatform,
+}
+
+/// Returns `true` for Zoom desktop processes (`Zoom.exe` and its screen-share/toolbar host `CptHost.exe`).
+pub fn is_zoom_process(process_name: &str) -> bool {
+    let lower = process_name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    stem == "zoom" || stem == "cpthost" || stem.starts_with("zoom_")
+}
+
+/// Returns `true` when a visible top-level window owned by `Zoom.exe` or `CptHost.exe` is an
+/// actual user-visible Zoom surface (meeting window, Zoom Workplace, floating share toolbar,
+/// mini video panel, or Zoom popup) rather than an internal shadow/accessibility/notifier helper.
+pub fn should_include_zoom_window(
+    class_name: &str,
+    _window_title: &str,
+    is_minimized: bool,
+    rect: WindowRect,
+) -> bool {
+    let cls_lower = class_name.trim().to_ascii_lowercase();
+    if cls_lower.is_empty()
+        || cls_lower == "zoomshadowframeclass"
+        || cls_lower == "tooltips_class32"
+        || cls_lower == "gdi+ hook window class"
+        || cls_lower == "cpt message window"
+        || cls_lower == "batterypowermonitorclass"
+        || cls_lower == "annotationbutton"
+        || cls_lower.starts_with("zoom_acc_notify")
+        || cls_lower.starts_with("zoom_pt_acc_notify")
+        || cls_lower.starts_with("zoom_pt_notification_app_bar")
+        || cls_lower.starts_with("cvideocapdevicesnotifier")
+        || cls_lower.starts_with("tasksyncwindow_")
+        || cls_lower.contains("shadow")
+    {
+        return false;
+    }
+
+    if is_minimized {
+        // Keep minimized main/meeting windows in the app list, skip minimized helper overlays
+        return matches!(
+            cls_lower.as_str(),
+            "zpptmainfrmwndclassex"
+                | "confmultitabcontentwndclass"
+                | "zpptenhanceloginmainwindowclassex"
+                | "zpcontentviewwndclass"
+        );
+    }
+
+    // Zoom's floating screen-share toolbar is ~460x38px and collapsed video strip is ~220x44px
+    rect.width >= 120 && rect.height >= 28
+}
+
+/// Fast (< 0.02 ms) check for whether Zoom Workplace / Zoom Meeting is currently running on this PC.
+/// Used by `OpenScreen Safe Screen` so it stays on-screen at `HWND_BOTTOM` (never parked off-screen
+/// where Zoom's Share Window picker & capture engine filter it out).
+#[cfg(windows)]
+pub fn is_zoom_running() -> bool {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+    unsafe {
+        let classes = [
+            w!("ZPPTMainFrmWndClassEx"),
+            w!("ConfMultiTabContentWndClass"),
+            w!("ZPPTEnhanceLoginMainWindowClassEx"),
+            w!("ZPContentViewWndClass"),
+            w!("cpt message window"),
+        ];
+        classes
+            .iter()
+            .any(|cls| FindWindowW(*cls, None).is_ok_and(|h| !h.is_invalid()))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_zoom_running() -> bool {
+    false
+}
+
+/// Normalizes an executable filename (e.g. `WhatsApp.exe` -> `WhatsApp`, `Code.exe` -> `VS Code`)
+/// and picks a matching Tabler icon key.
+pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) {
+    let lower = exe_name.to_ascii_lowercase();
+    let title_lower = window_title.to_ascii_lowercase();
+
+    if title_lower.contains("youtube") {
+        return ("YouTube".into(), "youtube".into());
+    }
+    if lower.contains("whatsapp") || title_lower.contains("whatsapp") {
+        return ("WhatsApp".into(), "whatsapp".into());
+    }
+    if lower.contains("discord") || title_lower.contains("discord") {
+        return ("Discord".into(), "discord".into());
+    }
+    if is_zoom_process(&lower)
+        || title_lower.contains("zoom workplace")
+        || title_lower.contains("zoom meeting")
+    {
+        return ("Zoom".into(), "zoom".into());
+    }
+    if lower.contains("chrome")
+        || lower.contains("msedge")
+        || lower.contains("brave")
+        || lower.contains("firefox")
+    {
+        let base = if lower.contains("chrome") {
+            "Chrome"
+        } else if lower.contains("msedge") {
+            "Edge"
+        } else if lower.contains("brave") {
+            "Brave"
+        } else {
+            "Firefox"
+        };
+        return (base.into(), "chrome".into());
+    }
+    if lower.contains("code") || lower.contains("cursor") || lower.contains("windowsterminal") {
+        return ("VS Code".into(), "code".into());
+    }
+
+    let stripped = exe_name
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .to_string();
+    let friendly = if stripped.is_empty() {
+        "Application".into()
+    } else {
+        let mut chars = stripped.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => stripped,
+        }
+    };
+    (friendly, "appWindow".into())
+}
+
+/// Enumerates visible top-level windows currently running on this Windows device,
+/// excluding cloaked UWP shell hosts and OpenScreen's own process (`exclude_pid`).
+/// Returns `true` when a visible, opaque top-level window with an empty title (e.g. Electron
+/// apps like Discord/WhatsApp during the first ~100-400ms of startup before the window title
+/// loads) should still be tracked for privacy redaction rather than skipped.
+pub fn should_include_untitled_startup_window(
+    process_name: &str,
+    is_minimized: bool,
+    is_toolwindow: bool,
+    rect: WindowRect,
+) -> bool {
+    if is_minimized || is_toolwindow || rect.width < 200 || rect.height < 150 {
+        return false;
+    }
+    let lower = process_name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "unknown.exe" {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "explorer.exe"
+            | "dwm.exe"
+            | "shellexperiencehost.exe"
+            | "searchhost.exe"
+            | "startmenuexperiencehost.exe"
+            | "textinputhost.exe"
+            | "applicationframehost.exe"
+            | "ctfmon.exe"
+            | "nvcontainer.exe"
+            | "systemsettings.exe"
+            | "lockapp.exe"
+            | "widgets.exe"
+    )
+}
+
+/// Returns `true` when `app` is a Windows 10/11 Shell toast notification popup banner
+/// (e.g. incoming WhatsApp, Discord, SMS, or OTP toast in the bottom-right corner) so OpenScreen's
+/// Notification Auto-Shield can automatically hide it from the audience stream without touching
+/// Start Menu or normal applications.
+pub fn is_windows_notification_toast(app: &DetectedApp) -> bool {
+    if app.is_minimized || !app.rect.is_valid() {
+        return false;
+    }
+    let proc_lower = app.process_name.to_ascii_lowercase();
+    if !proc_lower.contains("shellexperiencehost") {
+        return false;
+    }
+    // Real Windows toast banners are compact popups (never full-screen overlays)
+    if app.rect.width > 540 || app.rect.height > 360 {
+        return false;
+    }
+    let title_lower = app.window_title.to_ascii_lowercase();
+    title_lower.contains("notification")
+        || title_lower.contains("toast")
+        || title_lower == "windows shell experience host"
+}
+
+mod affinity;
+mod enumerate;
+mod taskbar;
+mod wallpaper;
+
+pub use affinity::{
+    display_affinity_value, get_window_physical_rect, get_windows_above_hwnd,
+    set_window_capture_bypass,
+};
+pub use enumerate::enumerate_detected_apps;
+pub use taskbar::{
+    enumerate_taskbar_app_buttons, get_taskbar_clock_rect, get_taskbar_rect,
+    is_openscreen_taskbar_button, taskbar_button_matches_rule,
+    taskbar_button_matches_rule_with_apps, TaskbarAppButton,
+};
+pub use wallpaper::{load_desktop_wallpaper_bgra, load_desktop_wallpaper_rgba};
+
+#[cfg(test)]
+mod tests;

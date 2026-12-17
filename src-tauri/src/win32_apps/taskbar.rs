@@ -1,0 +1,519 @@
+use crate::models::{DetectedApp, ProtectionRule, RedactionMode, WindowRect};
+
+#[cfg(windows)]
+pub fn get_taskbar_rect() -> Option<WindowRect> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use windows::core::w;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, IsWindowVisible};
+
+    static CACHE: OnceLock<Mutex<(Option<Instant>, Option<WindowRect>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((None, None)));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ts) = guard.0 {
+            if ts.elapsed() < Duration::from_millis(500) {
+                return guard.1;
+            }
+        }
+    }
+
+    let fresh = unsafe {
+        FindWindowW(w!("Shell_TrayWnd"), None)
+            .ok()
+            .filter(|h| !h.is_invalid() && IsWindowVisible(*h).as_bool())
+            .and_then(|hwnd| {
+                let mut rect = RECT::default();
+                GetWindowRect(hwnd, &mut rect).ok()?;
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                (w > 0 && h > 0).then_some(WindowRect {
+                    x: rect.left,
+                    y: rect.top,
+                    width: w,
+                    height: h,
+                })
+            })
+    };
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = (Some(Instant::now()), fresh);
+    fresh
+}
+
+#[cfg(not(windows))]
+pub fn get_taskbar_rect() -> Option<WindowRect> {
+    None
+}
+
+/// Returns the Windows taskbar clock rectangle (`TrayClockWClass` / rightmost `TrayNotifyWnd`
+/// on Windows 10 & 11) in physical screen coordinates so Freeze Screen can keep ONLY the system
+/// clock updating in real time while the rest of the screen and cursor stay frozen.
+/// Cached for 500ms to avoid redundant Win32 shell queries at 120 FPS.
+#[cfg(windows)]
+pub fn get_taskbar_clock_rect() -> Option<WindowRect> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use windows::core::w;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible,
+    };
+
+    static CACHE: OnceLock<Mutex<(Option<Instant>, Option<WindowRect>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((None, None)));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ts) = guard.0 {
+            if ts.elapsed() < Duration::from_millis(500) {
+                return guard.1;
+            }
+        }
+    }
+
+    let fresh = unsafe {
+        (|| {
+            let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+            if tray.is_invalid() || !IsWindowVisible(tray).as_bool() {
+                return None;
+            }
+            let mut tray_r = RECT::default();
+            GetWindowRect(tray, &mut tray_r).ok()?;
+            let tray_w = tray_r.right - tray_r.left;
+            let tray_h = tray_r.bottom - tray_r.top;
+            if tray_w <= 0 || tray_h <= 0 {
+                return None;
+            }
+
+            if let Ok(notify) = FindWindowExW(tray, None, w!("TrayNotifyWnd"), None) {
+                if !notify.is_invalid() {
+                    if let Ok(clock) = FindWindowExW(notify, None, w!("TrayClockWClass"), None) {
+                        if !clock.is_invalid() {
+                            let mut cr = RECT::default();
+                            if GetWindowRect(clock, &mut cr).is_ok() {
+                                let cw = cr.right - cr.left;
+                                let ch = cr.bottom - cr.top;
+                                if cw >= 32 && ch >= 16 {
+                                    return Some(WindowRect {
+                                        x: cr.left,
+                                        y: cr.top,
+                                        width: cw,
+                                        height: ch,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    // Windows 11 XAML taskbar fallback: rightmost clock + date + notification bell slice
+                    let mut nr = RECT::default();
+                    if GetWindowRect(notify, &mut nr).is_ok() {
+                        let nw = nr.right - nr.left;
+                        let nh = nr.bottom - nr.top;
+                        if nw >= 40 && nh >= 16 {
+                            let slice_w = nw.min(180);
+                            return Some(WindowRect {
+                                x: nr.right - slice_w,
+                                y: nr.top,
+                                width: slice_w,
+                                height: nh,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Universal fallback: rightmost 180px of horizontal taskbar
+            if tray_w > tray_h {
+                let slice_w = tray_w.min(180);
+                Some(WindowRect {
+                    x: tray_r.right - slice_w,
+                    y: tray_r.top,
+                    width: slice_w,
+                    height: tray_h,
+                })
+            } else {
+                let slice_h = tray_h.min(96);
+                Some(WindowRect {
+                    x: tray_r.left,
+                    y: tray_r.bottom - slice_h,
+                    width: tray_w,
+                    height: slice_h,
+                })
+            }
+        })()
+    };
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = (Some(Instant::now()), fresh);
+    fresh
+}
+
+#[cfg(not(windows))]
+pub fn get_taskbar_clock_rect() -> Option<WindowRect> {
+    None
+}
+
+/// Finds the desktop host window (`Progman` or `WorkerW`) that owns `SHELLDLL_DefView`
+
+#[derive(Debug, Clone)]
+pub struct TaskbarAppButton {
+    pub name: String,
+    pub automation_id: String,
+    pub rect: WindowRect,
+    /// `true` for actual app icons (eligible for `Hide`), `false` for structural centered-taskbar
+    /// buttons (`Start`, `Search`, `Task View`) that travel with the cluster during re-centering.
+    pub is_app: bool,
+}
+
+/// Normalizes a taskbar label or process/rule keyword by lowercasing and turning punctuation
+/// separators (`-`, `_`, `.`, `/`, `:`) into single spaces (e.g. `"Bitter-ai"` -> `"bitter ai"`).
+fn normalize_taskbar_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Strips all non-alphanumeric separators so `"bitter-ai"`, `"Bitter AI"`, and `"BitterAI"`
+/// all normalize to `"bitterai"`.
+fn normalize_taskbar_compact(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn taskbar_haystack_matches_keyword(
+    name_lower: &str,
+    id_lower: &str,
+    name_spaces: &str,
+    id_spaces: &str,
+    name_compact: &str,
+    id_compact: &str,
+    keyword: &str,
+) -> bool {
+    let kw = keyword.trim().to_ascii_lowercase();
+    if kw.len() < 2 {
+        return false;
+    }
+    if name_lower.contains(kw.as_str()) || id_lower.contains(kw.as_str()) {
+        return true;
+    }
+    let kw_spaces = normalize_taskbar_spaces(&kw);
+    if kw_spaces.len() >= 3
+        && (name_spaces.contains(kw_spaces.as_str()) || id_spaces.contains(kw_spaces.as_str()))
+    {
+        return true;
+    }
+    let kw_compact = normalize_taskbar_compact(&kw);
+    kw_compact.len() >= 4
+        && (name_compact.contains(kw_compact.as_str()) || id_compact.contains(kw_compact.as_str()))
+}
+
+/// Returns `true` ONLY when `button` on the Windows taskbar belongs to an app actively protected
+/// under **`Hide`** mode. Apps in `Blur` or `Cover` mode keep their taskbar icon visible so only
+/// `Hide` removes the app icon from the taskbar. Structural buttons (`Start`, `Search`, `Task View`)
+/// and disabled rules never match.
+pub fn taskbar_button_matches_rule(button: &TaskbarAppButton, rule: &ProtectionRule) -> bool {
+    taskbar_button_matches_rule_with_apps(button, rule, &[])
+}
+
+/// Extended taskbar matcher that also incorporates live `detected_apps` window titles for
+/// `RuleCategory::App` rules whose executable name differs from their taskbar button label
+/// (e.g. `bitter-ai.exe` -> `"Bitter AI"`, `KOS-PostInstall.exe` -> `"KernelOS Toolbox"`).
+pub fn taskbar_button_matches_rule_with_apps(
+    button: &TaskbarAppButton,
+    rule: &ProtectionRule,
+    detected_apps: &[DetectedApp],
+) -> bool {
+    if !button.is_app || !rule.enabled || rule.mode != RedactionMode::Hide {
+        return false;
+    }
+
+    let name_lower = button.name.to_ascii_lowercase();
+    let id_lower = button.automation_id.to_ascii_lowercase();
+    if name_lower.is_empty() && id_lower.is_empty() {
+        return false;
+    }
+    let name_spaces = normalize_taskbar_spaces(&button.name);
+    let id_spaces = normalize_taskbar_spaces(&button.automation_id);
+    let name_compact = normalize_taskbar_compact(&button.name);
+    let id_compact = normalize_taskbar_compact(&button.automation_id);
+
+    let mut keywords: Vec<String> = Vec::new();
+    if let Some(ref p) = rule.match_process {
+        let stem = p
+            .trim()
+            .to_ascii_lowercase()
+            .trim_end_matches(".exe")
+            .trim_end_matches(".root")
+            .to_string();
+        if stem.len() >= 2 {
+            match stem.as_str() {
+                "code" => keywords.push("visual studio code".into()),
+                "devenv" => keywords.push("visual studio".into()),
+                "msedge" => keywords.push("microsoft edge".into()),
+                "chrome" => keywords.push("google chrome".into()),
+                "explorer" => keywords.push("file explorer".into()),
+                "firefox" => keywords.push("mozilla firefox".into()),
+                "winword" => keywords.push("word".into()),
+                "powerpnt" => keywords.push("powerpoint".into()),
+                "excel" => keywords.push("excel".into()),
+                "obs64" | "obs32" => keywords.push("obs studio".into()),
+                "acrobat" | "acrord32" => keywords.push("adobe acrobat".into()),
+                "soffice" => keywords.push("libreoffice".into()),
+                "windowsterminal" => keywords.push("terminal".into()),
+                "ms-teams" | "teams" => keywords.push("microsoft teams".into()),
+                "zoom" | "cpthost" => {
+                    keywords.push("zoom workplace".into());
+                    keywords.push("zoom".into());
+                }
+                _ => {}
+            }
+            keywords.push(stem);
+        }
+    }
+    if let Some(ref t) = rule.match_title_contains {
+        let kw = t.trim().to_ascii_lowercase();
+        if kw.len() >= 2 {
+            keywords.push(kw);
+        }
+    }
+    let display_kw = rule.name.trim().to_ascii_lowercase();
+    if display_kw.len() >= 2 {
+        keywords.push(display_kw);
+    }
+    let short_kw = rule.short_name.trim().to_ascii_lowercase();
+    if short_kw.len() >= 2 {
+        keywords.push(short_kw);
+    }
+
+    // For App rules, also match against live running/minimized window titles of apps owned by
+    // this rule (catches apps whose exe name differs from their taskbar label, e.g.
+    // `bitter-ai.exe` -> `"Bitter AI"` or `KOS-PostInstall.exe` -> `"KernelOS Toolbox"`).
+    if rule.category == crate::models::RuleCategory::App {
+        for app in detected_apps {
+            if !rule.matches_app_identity(app) {
+                continue;
+            }
+            let title = app.window_title.trim();
+            if title.len() >= 3 {
+                keywords.push(title.to_ascii_lowercase());
+                // Also extract trailing app-name segment from `"Document - App Name"` titles
+                for sep in [" - ", " — ", " – ", " | "] {
+                    if let Some((_, tail)) = title.rsplit_once(sep) {
+                        let tail = tail.trim();
+                        if tail.len() >= 3 {
+                            keywords.push(tail.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            let disp = app.display_name.trim();
+            if disp.len() >= 3 {
+                keywords.push(disp.to_ascii_lowercase());
+            }
+        }
+    }
+
+    keywords.iter().any(|kw| {
+        taskbar_haystack_matches_keyword(
+            &name_lower,
+            &id_lower,
+            &name_spaces,
+            &id_spaces,
+            &name_compact,
+            &id_compact,
+            kw,
+        )
+    })
+}
+
+/// Returns `true` when `button` on the taskbar belongs to OpenScreen itself
+/// (used when `Hide OpenScreen` is ON so OpenScreen leaves no trace on the audience taskbar).
+pub fn is_openscreen_taskbar_button(button: &TaskbarAppButton) -> bool {
+    if !button.is_app {
+        return false;
+    }
+    let name_lower = button.name.to_ascii_lowercase();
+    let id_lower = button.automation_id.to_ascii_lowercase();
+    name_lower.contains("openscreen") || id_lower.contains("openscreen")
+}
+
+/// Queries the Windows 10/11 taskbar (`Shell_TrayWnd`) via UI Automation (`IUIAutomation`) to
+/// obtain the exact physical screen bounding rectangle of each running/pinned app icon button.
+/// Used to erase ONLY the taskbar button(s) of apps set to `Hide` on the audience Safe Screen,
+/// leaving all other taskbar buttons, Start, Search, Tray, and Clock untouched.
+#[cfg(windows)]
+pub fn enumerate_taskbar_app_buttons() -> Vec<TaskbarAppButton> {
+    use windows::core::{w, VARIANT};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
+        UIA_ControlTypePropertyId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let Some(tb_rect) = get_taskbar_rect() else {
+        return Vec::new();
+    };
+
+    unsafe {
+        let _com_guard = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+
+        let Ok(uia) =
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return Vec::new();
+        };
+        let Ok(tray_hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+            return Vec::new();
+        };
+        if tray_hwnd.is_invalid() {
+            return Vec::new();
+        }
+        let Ok(tray_elem) = uia.ElementFromHandle(tray_hwnd) else {
+            return Vec::new();
+        };
+        let Ok(cond) = uia.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_ButtonControlTypeId.0),
+        ) else {
+            return Vec::new();
+        };
+        let Ok(elements) = tray_elem.FindAll(TreeScope_Descendants, &cond) else {
+            return Vec::new();
+        };
+        let count = elements.Length().unwrap_or(0);
+        let mut buttons = Vec::new();
+
+        for i in 0..count {
+            let Ok(elem) = elements.GetElement(i) else {
+                continue;
+            };
+            let Ok(rc) = elem.CurrentBoundingRectangle() else {
+                continue;
+            };
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            if w <= 12 || h <= 12 || w > 340 {
+                continue;
+            }
+            // Must sit inside the taskbar strip
+            let cx = rc.left + w / 2;
+            let cy = rc.top + h / 2;
+            if cx < tb_rect.x
+                || cx > tb_rect.x + tb_rect.width
+                || cy < tb_rect.y
+                || cy > tb_rect.y + tb_rect.height
+            {
+                continue;
+            }
+
+            let name = elem
+                .CurrentName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let auto_id = elem
+                .CurrentAutomationId()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let class_name = elem
+                .CurrentClassName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+
+            let auto_lower = auto_id.to_ascii_lowercase();
+            let name_lower = name.trim().to_ascii_lowercase();
+
+            // Skip far-left Widgets and far-right system tray / clock controls
+            if name_lower.is_empty()
+                || name_lower.contains("widgets")
+                || name_lower.contains("weather")
+                || name_lower.contains("show hidden icons")
+                || name_lower.contains("notification")
+                || name_lower.contains("show desktop")
+                || name_lower.contains("system clock")
+                || name_lower.contains("input indicator")
+                || auto_lower.contains("widgets")
+                || auto_lower.contains("systemtray")
+            {
+                continue;
+            }
+
+            let is_structural_cluster_btn = matches!(
+                name_lower.as_str(),
+                "start" | "search" | "type here to search" | "task view" | "copilot"
+            ) || auto_lower == "startbutton"
+                || auto_lower == "searchbutton"
+                || auto_lower == "taskviewbutton";
+
+            let is_win11_app_btn =
+                auto_lower.starts_with("appid:") || class_name.contains("TaskListButton");
+
+            let is_app = !is_structural_cluster_btn && (is_win11_app_btn || !name_lower.is_empty());
+
+            buttons.push(TaskbarAppButton {
+                name,
+                automation_id: auto_id,
+                rect: WindowRect {
+                    x: rc.left,
+                    y: rc.top,
+                    width: w,
+                    height: h,
+                },
+                is_app,
+            });
+        }
+
+        // Sort left-to-right and deduplicate nested/overlapping UIA child buttons
+        buttons.sort_by_key(|b| (b.rect.x, -b.rect.width));
+        let mut deduped: Vec<TaskbarAppButton> = Vec::with_capacity(buttons.len());
+        for btn in buttons {
+            if let Some(prev) = deduped.last_mut() {
+                let overlap = (prev.rect.x + prev.rect.width).min(btn.rect.x + btn.rect.width)
+                    - prev.rect.x.max(btn.rect.x);
+                let min_w = prev.rect.width.min(btn.rect.width).max(1);
+                if overlap * 2 > min_w {
+                    if btn.is_app && !prev.is_app {
+                        *prev = btn;
+                    }
+                    continue;
+                }
+            }
+            deduped.push(btn);
+        }
+
+        deduped
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_taskbar_app_buttons() -> Vec<TaskbarAppButton> {
+    Vec::new()
+}

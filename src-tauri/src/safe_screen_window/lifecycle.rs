@@ -1,0 +1,401 @@
+use super::d3d11::D3D11Presenter;
+use super::wndproc::{
+    current_background_origin, safe_screen_wnd_proc, WindowContext, WM_APP_ENSURE_ON_SCREEN_BOTTOM,
+    WM_APP_FRAME, WM_APP_PARK_BACKGROUND, WM_APP_RESTORE_ON_SCREEN,
+};
+use super::SafeScreenHandle;
+use crate::win32_apps;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Once};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetDC, GetDeviceCaps, ReleaseDC, DESKTOPHORZRES, DESKTOPVERTRES,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRectEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, IsIconic,
+    IsWindow, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HWND_BOTTOM, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WM_CLOSE, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+};
+
+static CLASS_ONCE: Once = Once::new();
+
+/// without altering global system timer resolution (`timeBeginPeriod`).
+struct HighResSleepTimer {
+    handle: Option<HANDLE>,
+}
+
+impl HighResSleepTimer {
+    fn new() -> Self {
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+            .ok()
+            .filter(|h| !h.is_invalid())
+        };
+        Self { handle }
+    }
+
+    fn sleep(&self, dur: Duration) {
+        if dur.is_zero() {
+            return;
+        }
+        if let Some(h) = self.handle {
+            // Negative relative due time in 100-nanosecond intervals
+            let ticks = -((dur.as_nanos() / 100).max(1) as i64);
+            unsafe {
+                if SetWaitableTimer(h, &ticks, 0, None, None, false).is_ok() {
+                    let _ = WaitForSingleObject(h, INFINITE);
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(dur);
+    }
+}
+
+impl Drop for HighResSleepTimer {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+pub fn notify_frame_ready(hwnd_raw: isize) {
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let _ = PostMessageW(hwnd, WM_APP_FRAME, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn request_close(hwnd_raw: isize) {
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn open_or_focus(
+    handle: Arc<SafeScreenHandle>,
+    app: AppHandle,
+    background: bool,
+) -> Result<bool, String> {
+    let _guard = handle.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if handle.is_open() {
+        let existing = handle.hwnd();
+        if existing != 0 {
+            unsafe {
+                let hwnd = HWND(existing as *mut core::ffi::c_void);
+                if IsWindow(hwnd).as_bool() {
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindowAsync(
+                            hwnd,
+                            if background {
+                                SW_SHOWNOACTIVATE
+                            } else {
+                                SW_RESTORE
+                            },
+                        );
+                        handle.minimized.store(false, Ordering::SeqCst);
+                    } else if !background {
+                        let _ = ShowWindowAsync(hwnd, SW_SHOW);
+                    }
+                    if background {
+                        let _ = PostMessageW(hwnd, WM_APP_PARK_BACKGROUND, WPARAM(0), LPARAM(0));
+                    } else {
+                        let _ = PostMessageW(hwnd, WM_APP_RESTORE_ON_SCREEN, WPARAM(0), LPARAM(0));
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    return Ok(true);
+                }
+            }
+        } else {
+            return Ok(true);
+        }
+    }
+
+    let gen = handle.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    handle.frame_pending.store(false, Ordering::SeqCst);
+    handle.open.store(true, Ordering::SeqCst);
+    handle.minimized.store(false, Ordering::SeqCst);
+
+    let gui_handle = Arc::clone(&handle);
+    let gui_app = app.clone();
+    std::thread::spawn(move || {
+        run_window_thread(gui_handle, gui_app, gen, background);
+    });
+
+    let prod_handle = Arc::clone(&handle);
+    let prod_app = app.clone();
+    std::thread::spawn(move || {
+        for _ in 0..250 {
+            if !prod_handle.is_open() || prod_handle.generation.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            if prod_handle.hwnd() != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let mut last_zoom_check = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or_else(std::time::Instant::now);
+        let timer = HighResSleepTimer::new();
+
+        while prod_handle.is_open()
+            && prod_handle.hwnd() != 0
+            && prod_handle.generation.load(Ordering::SeqCst) == gen
+        {
+            if prod_handle.is_minimized() {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+
+            // If Zoom launches AFTER OpenScreen started while Safe Screen was using D3D11
+            // Flip-Model (which Zoom's GDI PrintWindow reads as blank) or far off-screen,
+            // switch smoothly to GDI redirection + taskbar-corner parking without stealing focus.
+            if prod_handle.using_d3d11.load(Ordering::SeqCst)
+                && last_zoom_check.elapsed() >= Duration::from_secs(2)
+            {
+                last_zoom_check = std::time::Instant::now();
+                if win32_apps::is_zoom_running() {
+                    let raw = prod_handle.hwnd();
+                    if raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(raw as *mut core::ffi::c_void),
+                                WM_APP_ENSURE_ON_SCREEN_BOTTOM,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            }
+
+            let started = std::time::Instant::now();
+            let rendered =
+                if let Some((bgra, w, h)) = crate::render_native_safe_screen_frame(&prod_app) {
+                    if prod_handle.generation.load(Ordering::SeqCst) == gen {
+                        prod_handle.push_frame_shared(bgra, w, h);
+                    }
+                    true
+                } else {
+                    false
+                };
+            let elapsed = started.elapsed();
+            // 120 FPS (8.333ms) pacing with high-res waitable timer so high-refresh monitors
+            // and OBS 120fps stay silky-smooth without oversleeping Windows' 15.6ms default tick!
+            let target = if rendered {
+                Duration::from_micros(8_333)
+            } else {
+                Duration::from_millis(4)
+            };
+            if elapsed < target {
+                timer.sleep(target - elapsed);
+            }
+        }
+    });
+
+    let _ = app.emit("openscreen://state-changed", ());
+    Ok(true)
+}
+
+unsafe fn initial_client_size() -> (i32, i32) {
+    let screen_dc = GetDC(None);
+    if screen_dc.is_invalid() {
+        return (1280, 720);
+    }
+    let pw = GetDeviceCaps(screen_dc, DESKTOPHORZRES);
+    let ph = GetDeviceCaps(screen_dc, DESKTOPVERTRES);
+    let _ = ReleaseDC(None, screen_dc);
+
+    if pw > 0 && ph > 0 {
+        let target_w = 1280i32.min(pw);
+        let target_h = ((ph as f32) * (target_w as f32 / pw as f32))
+            .round()
+            .clamp(480.0, 900.0) as i32;
+        (target_w, target_h)
+    } else {
+        (1280, 720)
+    }
+}
+
+fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, background: bool) {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class_name = w!("OpenScreenSafeScreenWin32");
+
+        CLASS_ONCE.call_once(|| {
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(safe_screen_wnd_proc),
+                hInstance: hinst,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
+
+        // Keep standard `WS_OVERLAPPEDWINDOW` (including clickable Minimize button).
+        // Clicking Minimize (`SC_MINIMIZE`) parks the window smoothly off-screen instead of
+        // truly iconifying it so Discord / OBS / Bandicam capture stays live at full FPS!
+        let style = WS_OVERLAPPEDWINDOW;
+        let (client_w, client_h) = initial_client_size();
+        let mut adj = RECT {
+            left: 0,
+            top: 0,
+            right: client_w,
+            bottom: client_h,
+        };
+        let _ = AdjustWindowRectEx(&mut adj, style, false, WS_EX_APPWINDOW);
+        let outer_w = adj.right - adj.left;
+        let outer_h = adj.bottom - adj.top;
+        let ((init_x, init_y), init_parked) = if background {
+            current_background_origin()
+        } else {
+            ((80, 60), false)
+        };
+        handle.parked.store(init_parked, Ordering::SeqCst);
+
+        let hwnd = match CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class_name,
+            w!("OpenScreen Safe Screen"),
+            style,
+            init_x,
+            init_y,
+            outer_w,
+            outer_h,
+            None,
+            None,
+            hinst,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(_) => {
+                if handle.generation.load(Ordering::SeqCst) == gen {
+                    handle.open.store(false, Ordering::SeqCst);
+                    handle.minimized.store(false, Ordering::SeqCst);
+                    let _ = app.emit("openscreen://state-changed", ());
+                }
+                return;
+            }
+        };
+
+        if handle.generation.load(Ordering::SeqCst) != gen {
+            let _ = DestroyWindow(hwnd);
+            return;
+        }
+
+        if background {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                init_x,
+                init_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+
+        // Explicitly ensure Safe Screen IS capturable by Discord, Zoom, Google Meet, and OBS
+        let _ = win32_apps::set_window_capture_bypass(hwnd.0 as isize, false);
+
+        // When Zoom is running, skip DXGI Flip-Model SwapChain so DWM's GDI redirection
+        // bitmap stays populated for Zoom's `PrintWindow(0)` / `PW_CLIENTONLY` capture while
+        // ALSO serving `PW_RENDERFULLCONTENT` / WGC for Discord, OBS, and Zoom WGC!
+        let zoom_active = win32_apps::is_zoom_running();
+        let presenter = if zoom_active {
+            None
+        } else {
+            D3D11Presenter::new(hwnd, client_w as u32, client_h as u32)
+        };
+        let has_d3d11 = presenter.is_some();
+        let label = if zoom_active {
+            "gdi-zoom-compat"
+        } else {
+            presenter
+                .as_ref()
+                .map(|p| p.backend_label)
+                .unwrap_or("gdi-fallback")
+        };
+
+        let ctx = Box::new(WindowContext {
+            handle: Arc::clone(&handle),
+            app: app.clone(),
+            gen,
+            presenter,
+            parked: init_parked,
+            saved_pos: (80, 60),
+        });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
+
+        let should_destroy = {
+            let _guard = handle.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if handle.generation.load(Ordering::SeqCst) != gen {
+                true
+            } else {
+                handle.using_d3d11.store(has_d3d11, Ordering::SeqCst);
+                *handle
+                    .renderer_name
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = label.to_string();
+                handle.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
+                handle.open.store(true, Ordering::SeqCst);
+                false
+            }
+        };
+        if should_destroy {
+            let _ = DestroyWindow(hwnd);
+            return;
+        }
+        let _ = app.emit("openscreen://state-changed", ());
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if handle.generation.load(Ordering::SeqCst) == gen {
+            handle.hwnd.store(0, Ordering::SeqCst);
+            handle.open.store(false, Ordering::SeqCst);
+            handle.minimized.store(false, Ordering::SeqCst);
+            *handle
+                .renderer_name
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = "stopped".into();
+            *handle
+                .latest_frame
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            let _ = app.emit("openscreen://state-changed", ());
+        }
+    }
+}
