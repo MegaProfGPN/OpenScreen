@@ -76,6 +76,7 @@ export function useLongPress<T extends Element = Element>(
   const firedResetTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const origin = useRef<{ x: number; y: number; id: number } | null>(null);
   const fired = useRef(false);
+  const cleanupWindowListenersRef = useRef<(() => void) | null>(null);
 
   const clear = useCallback(() => {
     clearTimeout(timer.current);
@@ -87,20 +88,27 @@ export function useLongPress<T extends Element = Element>(
     firedResetTimer.current = undefined;
   }, []);
 
+  const detachWindowListeners = useCallback(() => {
+    cleanupWindowListenersRef.current?.();
+    cleanupWindowListenersRef.current = null;
+  }, []);
+
   useEffect(() => {
     return () => {
       clear();
       clearFiredReset();
+      detachWindowListeners();
     };
-  }, [clear, clearFiredReset]);
+  }, [clear, clearFiredReset, detachWindowListeners]);
 
   const cancel = useCallback(() => {
     if (!origin.current) return;
     const wasPending = timer.current !== undefined;
     clear();
+    detachWindowListeners();
     origin.current = null;
     if (wasPending) callbacks.current.onCancel?.();
-  }, [clear]);
+  }, [clear, detachWindowListeners]);
 
   useEffect(() => {
     if (disabled) {
@@ -115,6 +123,27 @@ export function useLongPress<T extends Element = Element>(
   return useMemo<LongPressHandlers<T>>(() => {
     const accepts = (pointerType: string) => types.split(",").includes(pointerType);
 
+    const finishUp = (pointerId: number, cancelled: boolean) => {
+      if (!origin.current || origin.current.id !== pointerId) return;
+      detachWindowListeners();
+      if (fired.current) {
+        origin.current = null;
+        callbacks.current.onFinish?.();
+        clearFiredReset();
+        if (cancelled) {
+          fired.current = false;
+        } else {
+          // Clear `fired` if no trailing click event arrives (e.g., pointer released off-element)
+          firedResetTimer.current = setTimeout(() => {
+            firedResetTimer.current = undefined;
+            fired.current = false;
+          }, 400);
+        }
+      } else {
+        cancel();
+      }
+    };
+
     return {
       onPointerDown(event) {
         if (disabled || !accepts(event.pointerType) || origin.current !== null) return;
@@ -122,8 +151,20 @@ export function useLongPress<T extends Element = Element>(
         if (event.pointerType !== "touch" && event.button !== 0) return;
         clear();
         clearFiredReset();
+        detachWindowListeners();
         fired.current = false;
-        origin.current = { x: event.clientX, y: event.clientY, id: event.pointerId };
+        const pid = event.pointerId;
+        origin.current = { x: event.clientX, y: event.clientY, id: pid };
+
+        const onWinUp = (e: globalThis.PointerEvent) => finishUp(e.pointerId, false);
+        const onWinCancel = (e: globalThis.PointerEvent) => finishUp(e.pointerId, true);
+        window.addEventListener("pointerup", onWinUp, true);
+        window.addEventListener("pointercancel", onWinCancel, true);
+        cleanupWindowListenersRef.current = () => {
+          window.removeEventListener("pointerup", onWinUp, true);
+          window.removeEventListener("pointercancel", onWinCancel, true);
+        };
+
         const info: LongPressEvent<T> = {
           target: event.currentTarget,
           clientX: event.clientX,
@@ -150,26 +191,10 @@ export function useLongPress<T extends Element = Element>(
         if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > slop) cancel();
       },
       onPointerUp(event) {
-        if (!origin.current || origin.current.id !== event.pointerId) return;
-        if (fired.current) {
-          origin.current = null;
-          callbacks.current.onFinish?.();
-          // Clear `fired` if no trailing click event arrives (e.g., pointer released off-element)
-          clearFiredReset();
-          firedResetTimer.current = setTimeout(() => {
-            firedResetTimer.current = undefined;
-            fired.current = false;
-          }, 400);
-        } else cancel();
+        finishUp(event.pointerId, false);
       },
       onPointerCancel(event) {
-        if (!origin.current || origin.current.id !== event.pointerId) return;
-        if (fired.current) {
-          origin.current = null;
-          clearFiredReset();
-          fired.current = false;
-          callbacks.current.onFinish?.();
-        } else cancel();
+        finishUp(event.pointerId, true);
       },
       onPointerLeave(event) {
         // touch pointers "leave" when the finger lifts; the up handler already ran
@@ -191,5 +216,5 @@ export function useLongPress<T extends Element = Element>(
         event.stopPropagation();
       },
     };
-  }, [disabled, types, delay, slop, haptics, clear, clearFiredReset, cancel]);
+  }, [disabled, types, delay, slop, haptics, clear, clearFiredReset, detachWindowListeners, cancel]);
 }

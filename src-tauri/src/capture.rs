@@ -681,6 +681,7 @@ impl DxgiDesktopCapturer {
         use windows::Win32::Graphics::Direct3D11::{D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ};
 
         let read_tex = self.staging[slot_idx].as_ref()?;
+        self.staging_ready[slot_idx] = false;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         if self
             .context
@@ -898,7 +899,7 @@ impl DxgiDesktopCapturer {
                 self.last_post_apps = post_apps;
                 self.last_post_at = Some(Instant::now());
 
-                let map_idx = if self.staging_ready[r_idx] {
+                let map_idx = if skip_if_unchanged && self.staging_ready[r_idx] {
                     self.pending_flush_slot = Some(w_idx);
                     r_idx
                 } else {
@@ -1304,6 +1305,7 @@ impl WgcDesktopCapturer {
         use windows::Win32::Graphics::Direct3D11::{D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ};
 
         let read_tex = self.staging[slot_idx].as_ref()?;
+        self.staging_ready[slot_idx] = false;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         if self
             .context
@@ -1548,7 +1550,7 @@ impl WgcDesktopCapturer {
         self.last_post_apps = post_apps;
         self.last_post_at = Some(Instant::now());
 
-        let map_idx = if self.staging_ready[r_idx] {
+        let map_idx = if skip_if_unchanged && self.staging_ready[r_idx] {
             self.pending_flush_slot = Some(w_idx);
             r_idx
         } else {

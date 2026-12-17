@@ -103,11 +103,23 @@ fn init_bridge_token() -> &'static str {
                 let _ = std::fs::create_dir_all(parent);
             }
             let tmp_path = path.with_file_name(format!("bridge.{}.token.tmp", std::process::id()));
-            if let Err(err) = std::fs::write(&tmp_path, &token).and_then(|()| {
-                std::fs::rename(&tmp_path, &path).inspect_err(|_| {
-                    let _ = std::fs::remove_file(&tmp_path);
-                })
-            }) {
+            let write_res = std::fs::write(&tmp_path, &token).and_then(|()| {
+                let mut last_err = None;
+                for attempt in 0..3 {
+                    match std::fs::rename(&tmp_path, &path) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            last_err = Some(e);
+                            if attempt < 2 {
+                                std::thread::sleep(std::time::Duration::from_millis(15));
+                            }
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+            });
+            if let Err(err) = write_res {
                 eprintln!(
                     "[OpenScreen] Warning: could not write bridge token to {}: {err}",
                     path.display()
@@ -232,17 +244,29 @@ pub fn start_bridge_server(app: AppHandle) {
     });
 }
 
-fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, ()> {
+enum ReadLineError {
+    TooLong,
+    Io,
+}
+
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, ReadLineError> {
     let mut buf = Vec::new();
     let mut limited = reader.take((max_bytes + 1) as u64);
-    let n = limited.read_until(b'\n', &mut buf).map_err(|_| ())?;
+    let n = limited
+        .read_until(b'\n', &mut buf)
+        .map_err(|_| ReadLineError::Io)?;
     if n == 0 {
         return Ok(None);
     }
     if buf.len() > max_bytes {
-        return Err(());
+        return Err(ReadLineError::TooLong);
     }
-    String::from_utf8(buf).map(Some).map_err(|_| ())
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| ReadLineError::Io)
 }
 
 fn read_chunked_body<R: BufRead>(
@@ -298,7 +322,7 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
 
     let Some(request_line) = (match read_line_limited(&mut reader, 2048) {
         Ok(line) => line,
-        Err(()) => {
+        Err(ReadLineError::TooLong) => {
             write_http(
                 &mut stream,
                 "414 URI Too Long",
@@ -306,6 +330,7 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
             );
             return;
         }
+        Err(ReadLineError::Io) => return,
     }) else {
         return;
     };
@@ -331,8 +356,8 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
         let remaining = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
         let header = match read_line_limited(&mut reader, remaining) {
             Ok(Some(h)) => h,
-            Ok(None) => return,
-            Err(()) => {
+            Ok(None) | Err(ReadLineError::Io) => return,
+            Err(ReadLineError::TooLong) => {
                 write_http(
                     &mut stream,
                     "431 Request Header Fields Too Large",
@@ -698,16 +723,18 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                             return false;
                         }
                     }
+                    let check_tab = explicit_category != Some(RuleCategory::App);
+                    let check_app = explicit_category != Some(RuleCategory::Tab);
                     let id_match = r.id.eq_ignore_ascii_case(&normalized)
-                        || (by_title && r.id.eq_ignore_ascii_case(&format!("tab-{clean_slug}")))
-                        || (!by_title && r.id.eq_ignore_ascii_case(&format!("app-{clean_slug}")));
+                        || (check_tab && r.id.eq_ignore_ascii_case(&format!("tab-{clean_slug}")))
+                        || (check_app && r.id.eq_ignore_ascii_case(&format!("app-{clean_slug}")));
                     id_match
                         || r.name.eq_ignore_ascii_case(&normalized)
-                        || (!by_title
+                        || (check_app
                             && r.match_process
                                 .as_ref()
                                 .is_some_and(|p| p.eq_ignore_ascii_case(&normalized)))
-                        || (by_title
+                        || (check_tab
                             && r.match_title_contains
                                 .as_ref()
                                 .is_some_and(|t| t.eq_ignore_ascii_case(&normalized)))

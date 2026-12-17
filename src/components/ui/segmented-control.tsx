@@ -425,7 +425,12 @@ export function SegmentedControl(segmentedControlProps: SegmentedControlProps) {
     const state = drag.current;
     if (state && state.id !== event.pointerId) return;
     // the click after a drag lands on the item the drag began on; it must not undo the move
-    if (state?.active) swallowClick.current = true;
+    if (state?.active) {
+      swallowClick.current = true;
+      window.setTimeout(() => {
+        swallowClick.current = false;
+      }, 400);
+    }
     endPress();
   };
 

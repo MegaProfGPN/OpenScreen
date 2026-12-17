@@ -745,7 +745,7 @@ mod win32_impl {
         let prod_handle = Arc::clone(&handle);
         let prod_app = app.clone();
         std::thread::spawn(move || {
-            for _ in 0..60 {
+            for _ in 0..250 {
                 if !prod_handle.is_open() || prod_handle.generation.load(Ordering::SeqCst) != gen {
                     return;
                 }
@@ -940,9 +940,7 @@ mod win32_impl {
             } else {
                 D3D11Presenter::new(hwnd, client_w as u32, client_h as u32)
             };
-            handle
-                .using_d3d11
-                .store(presenter.is_some(), Ordering::SeqCst);
+            let has_d3d11 = presenter.is_some();
             let label = if zoom_active {
                 "gdi-zoom-compat"
             } else {
@@ -951,11 +949,6 @@ mod win32_impl {
                     .map(|p| p.backend_label)
                     .unwrap_or("gdi-fallback")
             };
-
-            *handle
-                .renderer_name
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = label.to_string();
 
             let ctx = Box::new(WindowContext {
                 handle: Arc::clone(&handle),
@@ -972,6 +965,11 @@ mod win32_impl {
                 if handle.generation.load(Ordering::SeqCst) != gen {
                     true
                 } else {
+                    handle.using_d3d11.store(has_d3d11, Ordering::SeqCst);
+                    *handle
+                        .renderer_name
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = label.to_string();
                     handle.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
                     handle.open.store(true, Ordering::SeqCst);
                     false

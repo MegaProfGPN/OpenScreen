@@ -92,7 +92,7 @@ pub struct AppState {
     pub last_local_preview_request: Mutex<Option<Instant>>,
     pub frozen_state: Arc<Mutex<Option<FrozenState>>>,
     pub frozen_frame_seq: Arc<std::sync::atomic::AtomicU64>,
-    pub frozen_needs_present: AtomicBool,
+    pub frozen_needs_present: Arc<AtomicBool>,
     pub freeze_transition_lock: Mutex<()>,
     pub fps_tracker: Arc<Mutex<FpsTracker>>,
     pub last_latency_ms: Arc<Mutex<f32>>,
@@ -167,7 +167,7 @@ impl Default for AppState {
             last_local_preview_request: Mutex::new(None),
             frozen_state: Arc::new(Mutex::new(None)),
             frozen_frame_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            frozen_needs_present: AtomicBool::new(false),
+            frozen_needs_present: Arc::new(AtomicBool::new(false)),
             freeze_transition_lock: Mutex::new(()),
             fps_tracker: Arc::new(Mutex::new(FpsTracker::default())),
             last_latency_ms: Arc::new(Mutex::new(0.0)),
@@ -669,6 +669,16 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         });
     }
 
+    // Re-check freeze & blackout state before returning this in-flight live frame so a
+    // concurrent Freeze or Panic Blackout activation is never clobbered on Safe Screen!
+    if *lock_safe(&state.screen_frozen) {
+        state.frozen_needs_present.store(true, Ordering::Release);
+        return None;
+    }
+    if !panic_blackout && *lock_safe(&state.panic_blackout) {
+        return None;
+    }
+
     Some((bgra, w, h))
 }
 
@@ -695,9 +705,7 @@ pub(crate) fn set_freeze_enabled_inner(
     } else {
         let _ = app.global_shortcut().unregister(sc);
         *lock_safe(&state.freeze_enabled) = false;
-        if *lock_safe(&state.screen_frozen) {
-            let _ = set_screen_freeze_inner(app, state, false);
-        }
+        let _ = set_screen_freeze_inner(app, state, false);
     }
 
     persist_current_settings(app, state);
@@ -707,9 +715,16 @@ pub(crate) fn set_freeze_enabled_inner(
 
 /// Serialized toggle for Screen Freeze (global shortcut & tray menu) so concurrent presses
 /// cannot race on stale `screen_frozen` reads or overwrite an unfreeze with an in-flight capture.
-pub(crate) fn toggle_screen_freeze_inner(app: &AppHandle, state: &AppState) -> bool {
+pub(crate) fn toggle_screen_freeze_inner(
+    app: &AppHandle,
+    state: &AppState,
+    require_armed: bool,
+) -> bool {
     let _guard = lock_safe(&state.freeze_transition_lock);
     let next = !*lock_safe(&state.screen_frozen);
+    if next && require_armed && !*lock_safe(&state.freeze_enabled) {
+        return false;
+    }
     set_screen_freeze_locked(app, state, next)
 }
 
@@ -774,6 +789,7 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                 let w = fs.width;
                 let h = fs.height;
                 *lock_safe(&state.frozen_state) = Some(fs);
+                *lock_safe(&state.latest_local_raw) = None;
                 state.frozen_frame_seq.fetch_add(1, Ordering::AcqRel);
                 *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
                     captured_at: Instant::now(),
@@ -959,9 +975,7 @@ fn set_freeze_recording(app: AppHandle, state: State<'_, AppState>, recording: b
         let _ = app.global_shortcut().unregister(sc);
         if app.global_shortcut().register(sc).is_err() {
             *lock_safe(&state.freeze_enabled) = false;
-            if *lock_safe(&state.screen_frozen) {
-                let _ = set_screen_freeze_inner(&app, &state, false);
-            }
+            let _ = set_screen_freeze_inner(&app, &state, false);
             persist_current_settings(&app, &state);
             let _ = app.emit("openscreen://state-changed", ());
         }
@@ -1127,6 +1141,7 @@ async fn capture_safe_frame(
     if live && !panic_blackout && screen_frozen && audience_view {
         let frozen_arc = Arc::clone(&state.frozen_state);
         let frozen_seq_arc = Arc::clone(&state.frozen_frame_seq);
+        let frozen_present_arc = Arc::clone(&state.frozen_needs_present);
         let updated = tauri::async_runtime::spawn_blocking(move || {
             let snapshot = {
                 let mut guard = lock_safe(&frozen_arc);
@@ -1134,6 +1149,7 @@ async fn capture_safe_frame(
                     let (_, changed) = capture::refresh_frozen_frame_with_dirty(frozen);
                     if changed {
                         frozen_seq_arc.fetch_add(1, Ordering::AcqRel);
+                        frozen_present_arc.store(true, Ordering::Release);
                     }
                     (
                         frozen.bgra.clone(),
@@ -1337,12 +1353,14 @@ async fn capture_safe_frame_binary(
     if live && !panic_blackout && screen_frozen && audience_view {
         let frozen_arc = Arc::clone(&state.frozen_state);
         let frozen_seq_arc = Arc::clone(&state.frozen_frame_seq);
+        let frozen_present_arc = Arc::clone(&state.frozen_needs_present);
         let encoded_opt = tauri::async_runtime::spawn_blocking(move || {
             let snapshot = {
                 let mut guard = lock_safe(&frozen_arc);
                 guard.as_mut().map(|frozen| {
                     let (_, changed) = capture::refresh_frozen_frame_with_dirty(frozen);
                     let seq = if changed {
+                        frozen_present_arc.store(true, Ordering::Release);
                         frozen_seq_arc.fetch_add(1, Ordering::AcqRel) + 1
                     } else {
                         frozen_seq_arc.load(Ordering::Acquire)
@@ -1405,13 +1423,16 @@ async fn capture_safe_frame_binary(
     };
 
     let safe_screen_open = state.safe_screen.is_open();
+    let producer_active_live = safe_screen_open
+        && !state.safe_screen.is_minimized()
+        && !(live && !panic_blackout && screen_frozen);
     let shared = {
         let guard = lock_safe(&raw_source_arc);
         guard.as_ref().and_then(|raw| {
-            // When Safe Screen is open, WGC is event-driven and intentionally skips identical
-            // static desktop frames — so any non-invalidated buffer is still current.
+            // When Safe Screen is actively streaming live frames, WGC is event-driven and skips
+            // identical static desktop frames — so any non-invalidated buffer is still current.
             let is_fresh =
-                safe_screen_open || raw.captured_at.elapsed() < Duration::from_millis(2000);
+                producer_active_live || raw.captured_at.elapsed() < Duration::from_millis(2000);
             is_fresh.then(|| {
                 (
                     raw.seq,
@@ -1613,7 +1634,7 @@ pub fn run() {
                         let app_handle = app.clone();
                         std::thread::spawn(move || {
                             let st = app_handle.state::<AppState>();
-                            let _ = toggle_screen_freeze_inner(&app_handle, &st);
+                            let _ = toggle_screen_freeze_inner(&app_handle, &st, true);
                         });
                     }
                 })
@@ -1794,7 +1815,7 @@ pub fn run() {
                         let handle = app_handle.clone();
                         std::thread::spawn(move || {
                             let st = handle.state::<AppState>();
-                            let _ = toggle_screen_freeze_inner(&handle, &st);
+                            let _ = toggle_screen_freeze_inner(&handle, &st, false);
                         });
                     }
                     "toggle_blackout" => {

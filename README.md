@@ -49,7 +49,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 
 ## Get Started in 30 Seconds
 
-1. **Install & Launch** — Grab the Windows installer (`OpenScreen_0.1.0_x64-setup.exe` or `.msi`) from [GitHub Releases](https://github.com/MegaProfGPN/OpenScreen/releases) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
+1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_4.0.4_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v4.0.4`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
 2. **Share Safe Screen** — In **Discord, Zoom, Google Meet, or OBS**, choose **Share Window / Application → `OpenScreen Safe Screen`**.
 3. **Multitask with Confidence** — Pick **Blur**, **Cover**, or **Hide** per app, click **`+ Tab`** on browsers, or switch to **`Show only`** mode while checking the live **Audience / My screen** monitor.
 
@@ -77,7 +77,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 # Install frontend dependencies
 npm install
 
-# Run Rust linter & unit tests (56 tests)
+# Run Rust linter & unit tests (57 tests)
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 
@@ -140,7 +140,7 @@ flowchart TB
 | [`src/types/openscreen.ts`](./src/types/openscreen.ts) | Shared TypeScript types mirroring Rust `models.rs` structs & enums |
 | [`src/hooks/`](./src/hooks/) | Reusable hooks (`use-shortcut.ts`, `use-long-press.ts`, `use-controllable-state.ts`, `use-media-query.ts`) |
 | [`src-tauri/src/main.rs`](./src-tauri/src/main.rs) | Unified binary entrypoint (launches `--mcp` stdio server, focuses existing instance, or boots Tauri GUI) |
-| [`src-tauri/src/lib.rs`](./src-tauri/src/lib.rs) | `AppState`, 23 Tauri IPC commands, System Tray quick controls, global shortcuts, and Freeze orchestration |
+| [`src-tauri/src/lib.rs`](./src-tauri/src/lib.rs) | `AppState`, 24 Tauri IPC commands, System Tray quick controls, global shortcuts, and Freeze orchestration |
 | [`src-tauri/src/capture.rs`](./src-tauri/src/capture.rs) | Hardware WGC → DXGI → GDI desktop capture, bracketed Z-order redaction, cursor & live taskbar clock overlay |
 | [`src-tauri/src/redactor.rs`](./src-tauri/src/redactor.rs) | Fast 4× pyramid Blur, Solid/Paused/Frosted Cover, Stealth Hide, and `CleanBackground` snapshot tracker |
 | [`src-tauri/src/safe_screen_window.rs`](./src-tauri/src/safe_screen_window.rs) | Native Win32 `OpenScreen Safe Screen` window with D3D11 Flip-Model presenter, GDI fallback, and smart parking |

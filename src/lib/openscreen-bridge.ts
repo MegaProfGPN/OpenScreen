@@ -397,13 +397,14 @@ function processMatchesKeyword(procLower: string, kwLower: string): boolean {
   );
 }
 
-function canonicalBrowserName(procLower: string): string {
-  if (procLower.includes("chrome")) return "Chrome";
-  if (procLower.includes("msedge")) return "Edge";
-  if (procLower.includes("brave")) return "Brave";
-  if (procLower.includes("firefox")) return "Firefox";
-  if (procLower.includes("opera")) return "Opera";
-  if (procLower.includes("vivaldi")) return "Vivaldi";
+export function canonicalBrowserName(procLower: string): string {
+  const stem = procLower.trim().replace(/\.exe$/i, "");
+  if (stem === "chrome") return "Chrome";
+  if (stem === "msedge") return "Edge";
+  if (stem === "brave") return "Brave";
+  if (stem === "firefox") return "Firefox";
+  if (stem === "opera") return "Opera";
+  if (stem === "vivaldi") return "Vivaldi";
   return "Browser";
 }
 
@@ -423,9 +424,10 @@ export function buildRuleForDetectedApp(
     (isUwpHost ||
       isRootProc ||
       isZoomProc ||
-      app.iconKey === "whatsapp" ||
-      app.iconKey === "discord" ||
-      app.iconKey === "zoom");
+      stem === "whatsapp" ||
+      stem === "discord" ||
+      stem === "telegram" ||
+      stem === "zoom");
   const displayName = browser ? canonicalBrowserName(procLower) : app.displayName;
   const slug = slugifyId(isUwpHost ? displayName : stem);
   const titleKw = displayName.trim().toLowerCase();
@@ -446,16 +448,18 @@ export function buildRuleForDetectedApp(
   };
 }
 
+const BROWSER_PROCESS_STEMS = new Set([
+  "chrome",
+  "brave",
+  "msedge",
+  "firefox",
+  "opera",
+  "vivaldi",
+]);
+
 export function isBrowserApp(app: DetectedApp): boolean {
-  const proc = app.processName.toLowerCase();
-  return (
-    proc.includes("chrome") ||
-    proc.includes("brave") ||
-    proc.includes("msedge") ||
-    proc.includes("firefox") ||
-    proc.includes("opera") ||
-    proc.includes("vivaldi")
-  );
+  const stem = app.processName.trim().toLowerCase().replace(/\.exe$/i, "");
+  return BROWSER_PROCESS_STEMS.has(stem);
 }
 
 const BROWSER_SUFFIX_RE =

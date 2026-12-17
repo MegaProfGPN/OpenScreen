@@ -11,6 +11,7 @@ import { Switch } from "@/components/ui/switch";
 import {
   buildRuleForDetectedApp,
   buildTabRule,
+  canonicalBrowserName,
   extractTabKeyword,
   findAllMatchingRulesForApp,
   findMatchingRuleForApp,
@@ -70,14 +71,15 @@ function appIdentityKey(app: DetectedApp): string {
   if (isBrowserApp(app)) {
     return `proc:${proc}`;
   }
+  const stem = proc.replace(/\.exe$/i, "");
   if (
     proc === "applicationframehost.exe" ||
-    proc === "cpthost.exe" ||
-    app.iconKey === "whatsapp" ||
-    app.iconKey === "discord" ||
-    app.iconKey === "zoom"
+    stem === "cpthost" ||
+    stem === "zoom" ||
+    stem === "whatsapp" ||
+    stem === "discord"
   ) {
-    return `app:${app.displayName.toLowerCase()}`;
+    return `app:${stem === "cpthost" ? "zoom" : stem === "applicationframehost" ? app.displayName.toLowerCase() : stem}`;
   }
   return `proc:${proc}`;
 }
@@ -287,9 +289,22 @@ export function App() {
         });
     };
 
+    const cancelRecording = () => {
+      setRecordingFreezeKey(false);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") {
+        setRecordingFreezeKey(false);
+      }
+    };
+
     window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", cancelRecording);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", cancelRecording);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       void openscreenBridge.setFreezeRecording(false).catch(() => {});
     };
   }, [recordingFreezeKey]);
@@ -1035,7 +1050,12 @@ export function App() {
                 const subtitle = app.isMinimized
                   ? `Minimized · ${rawTitle}`
                   : rawTitle;
-                const tabKeyword = isBrowserApp(app)
+                const browser = isBrowserApp(app);
+                const rowDisplayName = browser
+                  ? canonicalBrowserName(app.processName.toLowerCase())
+                  : app.displayName;
+                const rowIconKey = browser ? "chrome" : app.iconKey;
+                const tabKeyword = browser
                   ? extractTabKeyword(app.windowTitle)
                   : null;
                 const tabAlreadyProtected =
@@ -1059,7 +1079,7 @@ export function App() {
                     <div className="flex items-center justify-between gap-2.5">
                       <div className="flex min-w-0 flex-1 items-center gap-2.5">
                         <TablerIcon
-                          name={app.iconKey}
+                          name={rowIconKey}
                           size={16}
                           className={cn(
                             "shrink-0 transition-colors duration-fast",
@@ -1071,7 +1091,7 @@ export function App() {
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             <span className="truncate text-[13px] font-medium text-foreground">
-                              {app.displayName}
+                              {rowDisplayName}
                             </span>
                             {isAllowlist && (
                               <span
@@ -1112,8 +1132,8 @@ export function App() {
                           }
                           aria-label={
                             isAllowlist
-                              ? `Allow ${app.displayName}`
-                              : `Protect ${app.displayName}`
+                              ? `Allow ${rowDisplayName}`
+                              : `Protect ${rowDisplayName}`
                           }
                         />
                       </div>
@@ -1183,7 +1203,7 @@ export function App() {
           <button
             type="button"
             onClick={() => void handleCycleCoverStyle()}
-            title="Cycle Cover style: Frosted / Solid / Paused"
+            title="Cycle Cover style: Black / Paused / Frosted"
             className="rounded-[6px] px-2 py-1 text-[11px] text-secondary-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
           >
             Cover: {COVER_STYLE_LABEL[snapshot.coverStyle]}

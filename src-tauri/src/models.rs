@@ -167,18 +167,16 @@ impl ProtectionRule {
             self.icon_key = "zoom".into();
         }
 
-        let is_browser_proc = matches!(
-            self.match_process.as_deref(),
-            Some("chrome" | "msedge" | "brave" | "firefox" | "opera" | "vivaldi")
-        );
-        let is_store_multi = !is_browser_proc
-            && (was_root_proc
-                || was_zoom_helper
-                || matches!(
-                    self.match_process.as_deref(),
-                    Some("whatsapp" | "discord" | "telegram" | "zoom")
-                )
-                || matches!(self.icon_key.as_str(), "whatsapp" | "discord" | "zoom"));
+        let is_uwp_or_unscoped = self.match_process.is_none()
+            || self.match_process.as_deref() == Some("applicationframehost");
+        let is_store_multi = was_root_proc
+            || was_zoom_helper
+            || matches!(
+                self.match_process.as_deref(),
+                Some("whatsapp" | "discord" | "telegram" | "zoom")
+            )
+            || (is_uwp_or_unscoped
+                && matches!(self.icon_key.as_str(), "whatsapp" | "discord" | "zoom"));
 
         if is_store_multi {
             if self
@@ -245,18 +243,23 @@ impl ProtectionRule {
             .strip_suffix(".root.exe")
             .or_else(|| proc_lower.strip_suffix(".exe"))
             .unwrap_or(&proc_lower);
+        let (rule_name, rule_icon) = if is_uwp_host {
+            (app.display_name.clone(), app.icon_key.clone())
+        } else {
+            crate::win32_apps::classify_process(&app.process_name, "")
+        };
         let slug_base = if is_uwp_host {
-            app.display_name.trim().to_ascii_lowercase()
+            rule_name.trim().to_ascii_lowercase()
         } else {
             stem.to_string()
         };
         let slug = slugify_id(&slug_base);
-        let display_kw = app.display_name.trim().to_ascii_lowercase();
+        let display_kw = rule_name.trim().to_ascii_lowercase();
 
         let mut rule = Self {
             id: format!("app-{slug}"),
-            name: app.display_name.clone(),
-            short_name: app.display_name.clone(),
+            name: rule_name.clone(),
+            short_name: rule_name,
             source_label: app.process_name.clone(),
             match_process: if is_uwp_host {
                 (!display_kw.is_empty()).then_some(display_kw.clone())
@@ -270,7 +273,7 @@ impl ProtectionRule {
             },
             match_any: is_uwp_host,
             category: RuleCategory::App,
-            icon_key: app.icon_key.clone(),
+            icon_key: rule_icon,
             enabled: true,
             mode,
             pinned: false,
@@ -643,5 +646,16 @@ mod tests {
         chrome_rule.normalize();
         assert!(!chrome_rule.match_any);
         assert!(chrome_rule.match_title_contains.is_none());
+
+        // Non-browser app (e.g. VS Code editing whatsapp-bot.ts) must NOT cross-contaminate
+        let mut vscode_app = sample_app("Code.exe", "whatsapp-bot.ts - Visual Studio Code", false);
+        vscode_app.display_name = "WhatsApp".into();
+        vscode_app.icon_key = "whatsapp".into();
+        let vscode_rule = ProtectionRule::from_detected_app(&vscode_app, RedactionMode::Hide);
+        assert_eq!(vscode_rule.id, "app-code");
+        assert_eq!(vscode_rule.name, "VS Code");
+        assert_eq!(vscode_rule.icon_key, "code");
+        assert!(!vscode_rule.match_any);
+        assert!(vscode_rule.match_title_contains.is_none());
     }
 }
