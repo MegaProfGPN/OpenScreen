@@ -19,6 +19,7 @@ pub(crate) fn lock_safe<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct CachedFrame {
+    pub scene_gen: u64,
     pub captured_at: Instant,
     pub max_width: u32,
     pub source_seq: u64,
@@ -44,7 +45,7 @@ pub struct FpsTracker {
     pub smoothed_fps: f32,
 }
 
-pub type BinaryPreviewCache = Arc<Mutex<Option<(u64, u32, Vec<u8>)>>>;
+pub type BinaryPreviewCache = Arc<Mutex<Option<(u64, u64, u32, Vec<u8>)>>>;
 
 pub struct AppState {
     pub live: Mutex<bool>,
@@ -66,6 +67,7 @@ pub struct AppState {
     pub rules: Mutex<Vec<ProtectionRule>>,
     pub safe_screen: Arc<SafeScreenHandle>,
     pub clean_bg: Arc<Mutex<CleanBackground>>,
+    pub clean_bg_dirty: Arc<AtomicBool>,
     pub taskbar_cache: Arc<Mutex<TaskbarButtonCache>>,
     pub cached_audience_frame: Arc<Mutex<Option<CachedFrame>>>,
     pub cached_local_frame: Arc<Mutex<Option<CachedFrame>>>,
@@ -166,7 +168,7 @@ impl AppState {
     }
 
     pub(crate) fn invalidate_clean_background(&self) {
-        lock_safe(&self.clean_bg).reset();
+        self.clean_bg_dirty.store(true, Ordering::Release);
     }
 }
 
@@ -191,6 +193,7 @@ impl Default for AppState {
             rules: Mutex::new(initial_rules),
             safe_screen: SafeScreenHandle::new(),
             clean_bg: Arc::new(Mutex::new(CleanBackground::new_bgra())),
+            clean_bg_dirty: Arc::new(AtomicBool::new(false)),
             taskbar_cache: Arc::new(Mutex::new(TaskbarButtonCache::default())),
             cached_audience_frame: Arc::new(Mutex::new(None)),
             cached_local_frame: Arc::new(Mutex::new(None)),
@@ -455,6 +458,7 @@ pub(crate) fn render_native_safe_screen_frame(
                 return None;
             }
             *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
+                scene_gen: state.scene_gen.load(Ordering::Acquire),
                 captured_at: Instant::now(),
                 max_width: preview.width,
                 source_seq: 0,
@@ -521,6 +525,9 @@ pub(crate) fn render_native_safe_screen_frame(
 
     let mut raw = {
         let mut bg = lock_safe(&state.clean_bg);
+        if state.clean_bg_dirty.swap(false, Ordering::AcqRel) {
+            bg.reset();
+        }
         let req = capture::CaptureRequest {
             rules: &rules,
             detected_apps: &detected,

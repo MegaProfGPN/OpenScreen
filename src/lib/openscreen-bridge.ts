@@ -566,20 +566,27 @@ const BROWSER_NAMES_PATTERN =
   "(?:google chrome|chrome|brave|microsoft edge|edge|mozilla firefox|firefox|opera|vivaldi|arc|zen(?: browser)?|waterfox|librewolf|floorp|chromium|thorium|yandex(?: browser)?|whale|internet explorer)";
 
 const PRIVATE_MODE_PATTERN =
-  "(?:\\s*\\((?:incognito|inprivate|private(?:\\s+browsing)?|profile\\s+\\d+)\\)|\\s*[-–—]\\s*(?:incognito|inprivate|private(?:\\s+browsing)?)|\\s+private\\s+browsing)?";
+  "(?:\\s*\\((?:incognito|inprivate|private(?:\\s+browsing)?|profile\\s+\\d+)\\)|\\s*[-–—]\\s*(?:incognito|inprivate|private(?:\\s+browsing)?)|\\s+private\\s+browsing)";
 
 const PROFILE_OR_MODE_PATTERN =
   "(?:work|personal|guest|inprivate|incognito|private(?:\\s+browsing)?|profile\\s+\\d+)";
 
-const TRAILING_MORE_PAGES_PATTERN = "(?:\\s+and\\s+\\d+\\s+more\\s+pages?)?";
-
-const BROWSER_SUFFIX_RE = new RegExp(
-  `${TRAILING_MORE_PAGES_PATTERN}(?:\\s*[-–—]\\s*${PROFILE_OR_MODE_PATTERN})?\\s*[-–—]\\s*${BROWSER_NAMES_PATTERN}${PRIVATE_MODE_PATTERN}${TRAILING_MORE_PAGES_PATTERN}\\s*$`,
+const TRAILING_MORE_PAGES_END_RE = /\s+and\s+\d+\s+more\s+pages?\s*$/i;
+const TRAILING_PROFILE_END_RE = new RegExp(
+  `\\s*[-–—]\\s*${PROFILE_OR_MODE_PATTERN}\\s*$`,
+  "i"
+);
+const MODE_OR_MORE_PAGES_END_RE = new RegExp(
+  `(?:${PRIVATE_MODE_PATTERN}|\\s+and\\s+\\d+\\s+more\\s+pages?)+$`,
+  "i"
+);
+const BROWSER_END_RE = new RegExp(
+  `\\s*[-–—]\\s*(${BROWSER_NAMES_PATTERN})(?:\\s+and\\s+\\d+\\s+more\\s+pages?)?(?:${PRIVATE_MODE_PATTERN})?(?:\\s+and\\s+\\d+\\s+more\\s+pages?)?\\s*$`,
   "i"
 );
 
 const BARE_BROWSER_NAME_RE = new RegExp(
-  `^${BROWSER_NAMES_PATTERN}${PRIVATE_MODE_PATTERN}${TRAILING_MORE_PAGES_PATTERN}$`,
+  `^${BROWSER_NAMES_PATTERN}(?:${PRIVATE_MODE_PATTERN})?(?:\\s+and\\s+\\d+\\s+more\\s+pages?)?$`,
   "i"
 );
 
@@ -589,34 +596,56 @@ const FULL_BROWSER_NAME_RE =
 const GENERIC_TAB_SEGMENT_RE =
   /^(?:new tab|new incognito tab|new inprivate tab|new private tab|private browsing|inprivate|incognito|private|guest|untitled|about:blank|work|personal|profile \d+)$/i;
 
+function stripModeSuffix(seg: string): string {
+  return seg.replace(MODE_OR_MORE_PAGES_END_RE, "").trim();
+}
+
 export function extractTabKeyword(windowTitle: string): string | null {
-  const withoutZwsp = windowTitle.replace(/\u200B/g, "");
-  const suffixMatch = withoutZwsp.match(BROWSER_SUFFIX_RE);
-  const cleaned = withoutZwsp
-    .replace(BROWSER_SUFFIX_RE, "")
-    .replace(/^\(\d+\)\s*/, "")
+  // Collapse whitespace first so suffix regexes run in O(n) with zero backtracking spikes.
+  const normalized = windowTitle
+    .replace(/\u200B/g, "")
+    .replace(/\s+/g, " ")
     .trim();
-  if (
-    cleaned.length < 2 ||
-    BARE_BROWSER_NAME_RE.test(cleaned) ||
-    GENERIC_TAB_SEGMENT_RE.test(cleaned)
-  ) {
-    return null;
+  if (normalized.length < 2) return null;
+
+  let hostBrowser = "";
+  let cleaned = normalized;
+  const endMatch = normalized.match(BROWSER_END_RE);
+  if (endMatch) {
+    hostBrowser = endMatch[1].toLowerCase();
+    cleaned = normalized.slice(0, endMatch.index).trim();
+    cleaned = cleaned.replace(TRAILING_PROFILE_END_RE, "").trim();
+    cleaned = cleaned.replace(TRAILING_MORE_PAGES_END_RE, "").trim();
   }
+  cleaned = cleaned.replace(/^\(\d+\)\s*/, "").trim();
 
   // Only treat a bare browser word inside the body as browser chrome if it matches the host
-  // browser suffix (so e.g. `"Edge - Wikipedia - Google Chrome"` keeps `"Edge"` intact!).
-  const hostSuffix = suffixMatch ? suffixMatch[0].toLowerCase() : "";
+  // browser (so e.g. `"Edge - Google Chrome"` keeps `"Edge"` while `"Edge (Profile 2) - Microsoft Edge"`
+  // strips `"Edge (Profile 2)"`).
   const isHostBrowserSegment = (seg: string): boolean => {
     const s = seg.toLowerCase();
-    if (FULL_BROWSER_NAME_RE.test(s) || GENERIC_TAB_SEGMENT_RE.test(s)) {
+    const base = stripModeSuffix(s);
+    if (
+      FULL_BROWSER_NAME_RE.test(base) ||
+      GENERIC_TAB_SEGMENT_RE.test(s) ||
+      GENERIC_TAB_SEGMENT_RE.test(base)
+    ) {
       return true;
     }
-    if (hostSuffix && BARE_BROWSER_NAME_RE.test(s)) {
-      return hostSuffix.includes(s);
+    if (hostBrowser && BARE_BROWSER_NAME_RE.test(s)) {
+      return hostBrowser.includes(base);
     }
     return false;
   };
+
+  if (
+    cleaned.length < 2 ||
+    (!hostBrowser && BARE_BROWSER_NAME_RE.test(cleaned)) ||
+    GENERIC_TAB_SEGMENT_RE.test(cleaned) ||
+    isHostBrowserSegment(cleaned)
+  ) {
+    return null;
+  }
 
   // Prefer recognizable site/app suffix after " - " or " | " (e.g. "Lofi - YouTube" -> "YouTube")
   const segments = cleaned

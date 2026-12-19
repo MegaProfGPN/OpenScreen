@@ -309,6 +309,9 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
             let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
             let captured = {
                 let mut bg = lock_safe(&state.clean_bg);
+                if state.clean_bg_dirty.swap(false, Ordering::AcqRel) {
+                    bg.reset();
+                }
                 let req = capture::CaptureRequest {
                     rules: &rules,
                     detected_apps: &detected,
@@ -352,6 +355,7 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                     *lock_safe(&state.screen_frozen) = true;
                     if !*lock_safe(&state.panic_blackout) {
                         *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
+                            scene_gen: state.scene_gen.load(Ordering::Acquire),
                             captured_at: Instant::now(),
                             max_width: 1280,
                             source_seq: 0,

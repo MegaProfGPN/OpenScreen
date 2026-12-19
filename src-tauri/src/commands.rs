@@ -312,7 +312,13 @@ pub(crate) async fn capture_safe_frame(
         .await
         .map_err(|e| e.to_string())?;
         if let Some(frame) = updated {
-            return Ok(Some(frame));
+            if !*lock_safe(&state.panic_blackout)
+                && *lock_safe(&state.live)
+                && *lock_safe(&state.screen_frozen)
+            {
+                return Ok(Some(frame));
+            }
+            return Ok(None);
         }
     }
 
@@ -323,9 +329,13 @@ pub(crate) async fn capture_safe_frame(
     };
 
     {
+        let current_gen = state.scene_gen.load(Ordering::Acquire);
         let cache = lock_safe(&cache_arc);
         if let Some(ref c) = *cache {
-            if c.max_width >= target_w && c.captured_at.elapsed() < Duration::from_millis(25) {
+            if c.scene_gen == current_gen
+                && c.max_width >= target_w
+                && c.captured_at.elapsed() < Duration::from_millis(25)
+            {
                 return Ok(Some(c.frame.clone()));
             }
         }
@@ -364,7 +374,8 @@ pub(crate) async fn capture_safe_frame(
             {
                 let cache = lock_safe(&cache_arc);
                 if let Some(ref c) = *cache {
-                    if c.source_seq == seq && c.max_width >= target_w {
+                    if c.scene_gen == captured_gen && c.source_seq == seq && c.max_width >= target_w
+                    {
                         return Ok(Some(c.frame.clone()));
                     }
                 }
@@ -382,6 +393,7 @@ pub(crate) async fn capture_safe_frame(
                 )?;
                 if scene_gen_arc.load(Ordering::Acquire) == captured_gen {
                     *lock_safe(&cache_clone) = Some(CachedFrame {
+                        scene_gen: captured_gen,
                         captured_at: Instant::now(),
                         max_width: target_w,
                         source_seq: seq,
@@ -394,7 +406,10 @@ pub(crate) async fn capture_safe_frame(
             .map_err(|e| e.to_string())?;
             return Ok(encoded.filter(|_| {
                 !audience_view
-                    || (!*lock_safe(&state.panic_blackout) && *lock_safe(&state.live) == live)
+                    || (state.scene_gen.load(Ordering::Acquire) == captured_gen
+                        && *lock_safe(&state.panic_blackout) == panic_blackout
+                        && *lock_safe(&state.live) == live
+                        && *lock_safe(&state.screen_frozen) == screen_frozen)
             }));
         }
     }
@@ -435,6 +450,7 @@ pub(crate) async fn capture_safe_frame(
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
 
     let clean_bg_arc = Arc::clone(&state.clean_bg);
+    let clean_bg_dirty_arc = Arc::clone(&state.clean_bg_dirty);
     let taskbar_cache_arc = Arc::clone(&state.taskbar_cache);
     let fps_arc = Arc::clone(&state.fps_tracker);
     let latency_arc = Arc::clone(&state.last_latency_ms);
@@ -453,6 +469,9 @@ pub(crate) async fn capture_safe_frame(
         let detected = win32_apps::enumerate_detected_apps(std::process::id());
         let out = {
             let mut bg = lock_safe(&clean_bg_arc);
+            if clean_bg_dirty_arc.swap(false, Ordering::AcqRel) {
+                bg.reset();
+            }
             let req = capture::CaptureRequest {
                 rules: &rules,
                 detected_apps: &detected,
@@ -496,6 +515,7 @@ pub(crate) async fn capture_safe_frame(
 
             if scene_gen_arc.load(Ordering::Acquire) == captured_gen {
                 *lock_safe(&cache_arc) = Some(CachedFrame {
+                    scene_gen: captured_gen,
                     captured_at: now,
                     max_width: target_w,
                     source_seq: 0,
@@ -585,7 +605,13 @@ pub(crate) async fn capture_safe_frame_binary(
         .await
         .map_err(|e| e.to_string())?;
         if let Some(bytes) = encoded_opt {
-            return Ok(tauri::ipc::Response::new(bytes));
+            if !*lock_safe(&state.panic_blackout)
+                && *lock_safe(&state.live)
+                && *lock_safe(&state.screen_frozen)
+            {
+                return Ok(tauri::ipc::Response::new(bytes));
+            }
+            return Ok(tauri::ipc::Response::new(Vec::new()));
         }
     }
 
@@ -649,8 +675,8 @@ pub(crate) async fn capture_safe_frame_binary(
         }
         {
             let cache = lock_safe(&bin_cache_arc);
-            if let Some((c_seq, c_w, ref bytes)) = *cache {
-                if c_seq == seq && c_w == target_w {
+            if let Some((c_gen, c_seq, c_w, ref bytes)) = *cache {
+                if c_gen == captured_gen && c_seq == seq && c_w == target_w {
                     return Ok(tauri::ipc::Response::new(bytes.clone()));
                 }
             }
@@ -668,13 +694,21 @@ pub(crate) async fn capture_safe_frame_binary(
                 seq_u32,
             )?;
             if scene_gen_arc.load(Ordering::Acquire) == captured_gen {
-                *lock_safe(&cache_clone) = Some((seq, target_w, encoded.clone()));
+                *lock_safe(&cache_clone) = Some((captured_gen, seq, target_w, encoded.clone()));
             }
             Some(encoded)
         })
         .await
         .map_err(|e| e.to_string())?;
         if let Some(b) = bytes {
+            if audience_view
+                && (state.scene_gen.load(Ordering::Acquire) != captured_gen
+                    || *lock_safe(&state.panic_blackout) != panic_blackout
+                    || *lock_safe(&state.live) != live
+                    || *lock_safe(&state.screen_frozen) != screen_frozen)
+            {
+                return Ok(tauri::ipc::Response::new(Vec::new()));
+            }
             return Ok(tauri::ipc::Response::new(b));
         }
     }
@@ -718,6 +752,7 @@ pub(crate) async fn capture_safe_frame_binary(
         );
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
     let clean_bg_arc = Arc::clone(&state.clean_bg);
+    let clean_bg_dirty_arc = Arc::clone(&state.clean_bg_dirty);
     let taskbar_cache_arc = Arc::clone(&state.taskbar_cache);
 
     let fallback = tauri::async_runtime::spawn_blocking(move || {
@@ -732,6 +767,9 @@ pub(crate) async fn capture_safe_frame_binary(
         let taskbar_buttons = lock_safe(&taskbar_cache_arc).get_or_refresh(any_taskbar_hide);
         let detected = win32_apps::enumerate_detected_apps(std::process::id());
         let mut bg = lock_safe(&clean_bg_arc);
+        if clean_bg_dirty_arc.swap(false, Ordering::AcqRel) {
+            bg.reset();
+        }
         let req = capture::CaptureRequest {
             rules: &rules,
             detected_apps: &detected,

@@ -586,7 +586,14 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
 
     // Streamable HTTP MCP endpoint (`POST /mcp`)
     if is_mcp_path(&path) {
-        let text = String::from_utf8_lossy(&body);
+        let Ok(text) = std::str::from_utf8(&body) else {
+            write_http(
+                &mut stream,
+                "400 Bad Request",
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: invalid UTF-8 body"}}"#,
+            );
+            return;
+        };
         match handle_jsonrpc_with(text.trim(), |name, args| {
             dispatch_mcp_tool_in_process(name, args, app)
         }) {
@@ -754,7 +761,10 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
         }
         BridgeCommand::ListDetectedApps => {
             let apps = merged_detected_apps(&state);
-            ok_json(apps)
+            ok_json(json!({
+                "guiRunning": true,
+                "apps": apps
+            }))
         }
         BridgeCommand::SetLive { live } => {
             let _ = set_live_inner(app, &state, live);
@@ -876,11 +886,7 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                     }
                 } else if !by_title || enabled {
                     let display = capitalize(&normalized);
-                    let source_exe = if trimmed.to_lowercase().ends_with(".exe") {
-                        trimmed.to_string()
-                    } else {
-                        format!("{normalized}.exe")
-                    };
+                    let source_exe = format!("{normalized}.exe");
                     let icon_key = crate::win32_apps::classify_process(&source_exe, "").1;
                     let is_allowlist_app = !by_title && strategy == ProtectionStrategy::Allowlist;
 

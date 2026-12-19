@@ -23,8 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, IsIconic,
     IsWindow, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HWND_BOTTOM, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WM_CLOSE, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    GWLP_USERDATA, HWND_BOTTOM, HWND_TOP, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 static CLASS_ONCE: Once = Once::new();
@@ -135,6 +135,9 @@ pub fn open_or_focus(
                     (current_gen, Some(existing))
                 } else {
                     let g = handle.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                    handle.hwnd.store(0, Ordering::SeqCst);
+                    handle.parked.store(false, Ordering::SeqCst);
+                    handle.using_d3d11.store(false, Ordering::SeqCst);
                     handle.frame_pending.store(false, Ordering::SeqCst);
                     handle.pending_foreground.store(false, Ordering::SeqCst);
                     handle.open.store(true, Ordering::SeqCst);
@@ -151,6 +154,9 @@ pub fn open_or_focus(
             }
         } else {
             let g = handle.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            handle.hwnd.store(0, Ordering::SeqCst);
+            handle.parked.store(false, Ordering::SeqCst);
+            handle.using_d3d11.store(false, Ordering::SeqCst);
             handle.frame_pending.store(false, Ordering::SeqCst);
             handle.pending_foreground.store(false, Ordering::SeqCst);
             handle.open.store(true, Ordering::SeqCst);
@@ -324,9 +330,20 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
         ) {
             Ok(h) => h,
             Err(_) => {
-                if handle.generation.load(Ordering::SeqCst) == gen {
-                    handle.open.store(false, Ordering::SeqCst);
-                    handle.minimized.store(false, Ordering::SeqCst);
+                let should_emit = {
+                    let _guard = handle.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if handle.generation.load(Ordering::SeqCst) == gen {
+                        handle.open.store(false, Ordering::SeqCst);
+                        handle.minimized.store(false, Ordering::SeqCst);
+                        handle.parked.store(false, Ordering::SeqCst);
+                        handle.using_d3d11.store(false, Ordering::SeqCst);
+                        handle.hwnd.store(0, Ordering::SeqCst);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_emit {
                     let _ = app.emit("openscreen://state-changed", ());
                 }
                 return;
@@ -360,6 +377,10 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
                 .unwrap_or("gdi-fallback")
         };
 
+        let open_foreground =
+            !background || handle.pending_foreground.swap(false, Ordering::SeqCst);
+        let initial_parked = init_parked && !open_foreground;
+
         // Attach WindowContext BEFORE ShowWindow so the very first synchronous WM_PAINT
         // cleanly fills solid black with zero white flash!
         let ctx = Box::new(WindowContext {
@@ -367,14 +388,16 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
             app: app.clone(),
             gen,
             presenter,
-            parked: init_parked,
+            parked: initial_parked,
             saved_pos: (80, 60),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
 
-        let open_foreground =
-            !background || handle.pending_foreground.swap(false, Ordering::SeqCst);
         if open_foreground {
+            if background {
+                // Move explicitly on-screen even if Windows foreground lock denies SetForegroundWindow
+                let _ = SetWindowPos(hwnd, HWND_TOP, 80, 60, 0, 0, SWP_NOSIZE);
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         } else {
@@ -397,10 +420,10 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
             } else {
                 // Re-check `pending_foreground` inside `open_lock` so an `open()` arriving
                 // between initial `ShowWindow` and `hwnd` publish is never lost.
-                let promote_fg = handle.pending_foreground.swap(false, Ordering::SeqCst);
-                handle
-                    .parked
-                    .store(init_parked && !promote_fg, Ordering::SeqCst);
+                let late_fg =
+                    !open_foreground && handle.pending_foreground.swap(false, Ordering::SeqCst);
+                let is_fg = open_foreground || late_fg;
+                handle.parked.store(init_parked && !is_fg, Ordering::SeqCst);
                 handle.using_d3d11.store(has_d3d11, Ordering::SeqCst);
                 *handle
                     .renderer_name
@@ -408,14 +431,15 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
                     .unwrap_or_else(|e| e.into_inner()) = label.to_string();
                 handle.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
                 handle.open.store(true, Ordering::SeqCst);
-                (false, promote_fg)
+                (false, late_fg)
             }
         };
         if should_destroy {
             let _ = DestroyWindow(hwnd);
             return;
         }
-        if late_foreground {
+        if late_foreground && handle.generation.load(Ordering::SeqCst) == gen {
+            let _ = PostMessageW(hwnd, WM_APP_RESTORE_ON_SCREEN, WPARAM(0), LPARAM(0));
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }

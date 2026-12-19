@@ -240,16 +240,26 @@ impl ProtectionRule {
                     ))));
 
         if is_store_multi {
+            let icon_kw = matches!(
+                icon_lower.as_str(),
+                "whatsapp" | "discord" | "telegram" | "zoom"
+            )
+            .then(|| icon_lower.clone());
+            let title_kw = self
+                .match_title_contains
+                .as_deref()
+                .filter(|t| matches!(*t, "whatsapp" | "discord" | "telegram" | "zoom"))
+                .map(str::to_string);
+            if self.match_process.is_none() {
+                if let Some(proc_kw) = icon_kw.clone().or(title_kw) {
+                    self.match_process = Some(proc_kw);
+                }
+            }
             if self.match_title_contains.is_none() {
                 let proc_kw = self
                     .match_process
                     .clone()
                     .filter(|s| !s.is_empty() && s != "applicationframehost");
-                let icon_kw = matches!(
-                    icon_lower.as_str(),
-                    "whatsapp" | "discord" | "telegram" | "zoom"
-                )
-                .then(|| icon_lower.clone());
                 let kw = proc_kw
                     .or(icon_kw)
                     .unwrap_or_else(|| self.name.trim().to_lowercase());
@@ -1030,6 +1040,25 @@ mod tests {
         assert!(unscoped.matches_app_identity(&sample_app(
             "chrome.exe",
             "Telegram Web - Google Chrome",
+            false
+        )));
+
+        // Calling normalize() on unscoped multi-surface App rule backfills `match_process`
+        // so native `Telegram.exe` remains matched and never goes permanently unredacted.
+        let mut normalized_unscoped = unscoped;
+        normalized_unscoped.normalize();
+        assert_eq!(
+            normalized_unscoped.match_process.as_deref(),
+            Some("telegram")
+        );
+        assert!(normalized_unscoped.matches_app_identity(&sample_app(
+            "Telegram.exe",
+            "Telegram",
+            false
+        )));
+        assert!(!normalized_unscoped.matches_app_identity(&sample_app(
+            "Code.exe",
+            "telegram-bot.ts - Visual Studio Code",
             false
         )));
     }

@@ -801,3 +801,101 @@ fn test_browser_window_title_tail_does_not_match_other_app_taskbar_button() {
         &[notepad_open]
     ));
 }
+
+#[test]
+fn test_taskbar_stopwords_and_title_do_not_match_appid_or_unrelated_apps() {
+    let notepad_rule = ProtectionRule {
+        id: "app-notepad".into(),
+        name: "Notepad".into(),
+        short_name: "Notepad".into(),
+        source_label: "notepad.exe".into(),
+        match_process: Some("notepad".into()),
+        match_title_contains: None,
+        match_any: false,
+        category: crate::models::RuleCategory::App,
+        icon_key: "appWindow".into(),
+        enabled: true,
+        allowlisted: false,
+        mode: RedactionMode::Hide,
+        pinned: false,
+    };
+    let spotify_btn = TaskbarAppButton {
+        name: "Spotify - 1 running window".into(),
+        automation_id: "Appid: SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into(),
+        rect: WindowRect {
+            x: 700,
+            y: 1152,
+            width: 44,
+            height: 48,
+        },
+        is_app: true,
+    };
+    for title in [
+        "My Project - App",
+        "Task - Run",
+        "Editor - Window",
+        "Cfg - Com",
+    ] {
+        let app = DetectedApp {
+            hwnd: 201,
+            pid: 3001,
+            process_name: "notepad.exe".into(),
+            display_name: "Notepad".into(),
+            window_title: title.into(),
+            rect: WindowRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            is_minimized: false,
+            icon_key: "appWindow".into(),
+            is_semi_transparent: false,
+        };
+        assert!(
+            !taskbar_button_matches_rule_with_apps(&spotify_btn, &notepad_rule, &[app]),
+            "Title {title:?} must not match Spotify taskbar button"
+        );
+    }
+
+    // `WINWORD.EXE` alias must be `"microsoft word"` (not bare `"word"`) so 1Password / Bitwarden stay visible
+    let word_rule = ProtectionRule {
+        id: "app-winword".into(),
+        name: "Winword".into(),
+        short_name: "Winword".into(),
+        source_label: "WINWORD.EXE".into(),
+        match_process: Some("winword".into()),
+        match_title_contains: None,
+        match_any: false,
+        category: crate::models::RuleCategory::App,
+        icon_key: "appWindow".into(),
+        enabled: true,
+        allowlisted: false,
+        mode: RedactionMode::Hide,
+        pinned: false,
+    };
+    let onepass_btn = TaskbarAppButton {
+        name: "1Password - 1 running window".into(),
+        automation_id: "Appid: AgileBits.1Password".into(),
+        rect: WindowRect {
+            x: 750,
+            y: 1152,
+            width: 44,
+            height: 48,
+        },
+        is_app: true,
+    };
+    let bitwarden_btn = TaskbarAppButton {
+        name: "Bitwarden - 1 running window".into(),
+        automation_id: "Appid: 8bitSolutions.Bitwarden".into(),
+        rect: WindowRect {
+            x: 800,
+            y: 1152,
+            width: 44,
+            height: 48,
+        },
+        is_app: true,
+    };
+    assert!(!taskbar_button_matches_rule(&onepass_btn, &word_rule));
+    assert!(!taskbar_button_matches_rule(&bitwarden_btn, &word_rule));
+}

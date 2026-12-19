@@ -10,7 +10,7 @@ use std::time::Duration;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "openscreen";
-pub const SERVER_VERSION: &str = "5.0.27";
+pub const SERVER_VERSION: &str = "5.0.28";
 
 #[derive(Debug, Serialize)]
 pub struct JsonRpcResponse {
@@ -329,11 +329,7 @@ where
         }
         None => return None,
     };
-    if obj
-        .get("jsonrpc")
-        .and_then(Value::as_str)
-        .is_some_and(|v| v != "2.0")
-    {
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(JsonRpcResponse {
             jsonrpc: "2.0",
             id,
@@ -429,17 +425,33 @@ where
     }
 }
 
-fn call_local_gui_bridge(payload: Value) -> Result<Value, String> {
-    let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+enum BridgeCallError {
+    NotRunning(String),
+    Failed(String),
+}
+
+impl BridgeCallError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotRunning(msg) | Self::Failed(msg) => msg,
+        }
+    }
+}
+
+fn call_local_gui_bridge(payload: Value) -> Result<Value, BridgeCallError> {
+    let body =
+        serde_json::to_string(&payload).map_err(|e| BridgeCallError::Failed(e.to_string()))?;
     let mut stream = TcpStream::connect_timeout(
         &BRIDGE_ADDR
             .parse()
-            .map_err(|e: std::net::AddrParseError| e.to_string())?,
+            .map_err(|e: std::net::AddrParseError| BridgeCallError::Failed(e.to_string()))?,
         Duration::from_millis(600),
     )
     .map_err(|_| {
-        "OpenScreen GUI is not running. Call `openscreen_launch` first or open openscreen.exe."
-            .to_string()
+        BridgeCallError::NotRunning(
+            "OpenScreen GUI is not running. Call `openscreen_launch` first or open openscreen.exe."
+                .to_string(),
+        )
     })?;
 
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
@@ -455,15 +467,20 @@ fn call_local_gui_bridge(payload: Value) -> Result<Value, String> {
     );
     stream
         .write_all(req.as_bytes())
-        .map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
+        .map_err(|e| BridgeCallError::Failed(e.to_string()))?;
+    stream
+        .flush()
+        .map_err(|e| BridgeCallError::Failed(e.to_string()))?;
 
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| BridgeCallError::Failed(e.to_string()))?;
     let json_body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
 
-    let parsed: Value = serde_json::from_str(json_body)
-        .map_err(|e| format!("Invalid response from OpenScreen bridge: {e}"))?;
+    let parsed: Value = serde_json::from_str(json_body).map_err(|e| {
+        BridgeCallError::Failed(format!("Invalid response from OpenScreen bridge: {e}"))
+    })?;
 
     if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(parsed.get("data").cloned().unwrap_or(Value::Null))
@@ -472,7 +489,7 @@ fn call_local_gui_bridge(payload: Value) -> Result<Value, String> {
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("Unknown OpenScreen bridge error");
-        Err(msg.to_string())
+        Err(BridgeCallError::Failed(msg.to_string()))
     }
 }
 
@@ -534,7 +551,7 @@ fn execute_stdio_tool(name: &str, args: &Value) -> Result<Value, String> {
     if name == "openscreen_list_detected_apps" {
         return match call_local_gui_bridge(json!({ "action": "list_detected_apps" })) {
             Ok(data) => Ok(data),
-            Err(_) => {
+            Err(BridgeCallError::NotRunning(_)) => {
                 let apps: Vec<_> = enumerate_detected_apps(std::process::id())
                     .into_iter()
                     .filter(|app| {
@@ -547,12 +564,13 @@ fn execute_stdio_tool(name: &str, args: &Value) -> Result<Value, String> {
                     "apps": apps
                 }))
             }
+            Err(BridgeCallError::Failed(msg)) => Err(msg),
         };
     }
 
     let cmd = parse_mcp_tool_command(name, args)?;
     let payload = serde_json::to_value(cmd).map_err(|e| e.to_string())?;
-    call_local_gui_bridge(payload)
+    call_local_gui_bridge(payload).map_err(BridgeCallError::into_message)
 }
 
 /// If an OpenScreen GUI instance is already listening on localhost, brings it to the foreground

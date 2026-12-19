@@ -95,6 +95,7 @@ export function useOpenScreenState() {
   >({});
   const snapshotEpochRef = useRef(0);
   const hasSnapshotRef = useRef(false);
+  const initialInFlightRef = useRef(true);
   const pendingFlagsRef = useRef<{
     panicBlackout?: { value: boolean; seq: number };
     captureBypassEnabled?: { value: boolean; seq: number };
@@ -176,6 +177,7 @@ export function useOpenScreenState() {
 
   useEffect(() => {
     let active = true;
+    initialInFlightRef.current = true;
     const initialEpoch = ++snapshotEpochRef.current;
     const initialFlagSeq = flagSeqRef.current;
     openscreenBridge
@@ -185,7 +187,10 @@ export function useOpenScreenState() {
           applySnapshotWithPendingFlags(data, initialFlagSeq);
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        initialInFlightRef.current = false;
+      });
 
     const unlistenPromises = [
       openscreenBridge.onPanicChanged((enabled) => {
@@ -271,7 +276,7 @@ export function useOpenScreenState() {
       if (
         document.visibilityState !== "visible" ||
         pollInFlightRef.current ||
-        !hasSnapshotRef.current
+        initialInFlightRef.current
       )
         return;
       pollInFlightRef.current = true;
@@ -408,6 +413,10 @@ export function useOpenScreenState() {
     try {
       const applied = await openscreenBridge.setLive(next);
       if (snapshotEpochRef.current === epoch) {
+        if (!applied) {
+          delete pendingFlagsRef.current.screenFrozen;
+          flagSeqRef.current += 1;
+        }
         setSnapshot((prev) =>
           prev
             ? {
@@ -541,6 +550,10 @@ export function useOpenScreenState() {
       const armed = await openscreenBridge.setFreezeEnabled(next);
       setFreezeError(null);
       if (snapshotEpochRef.current === epoch) {
+        if (!armed) {
+          delete pendingFlagsRef.current.screenFrozen;
+          flagSeqRef.current += 1;
+        }
         setSnapshot((prev) =>
           prev
             ? {
@@ -567,6 +580,8 @@ export function useOpenScreenState() {
     try {
       const applied = await openscreenBridge.setCaptureBypass(next);
       if (snapshotEpochRef.current === epoch) {
+        delete pendingFlagsRef.current.captureBypassEnabled;
+        flagSeqRef.current += 1;
         setSnapshot((prev) =>
           prev ? { ...prev, captureBypassEnabled: applied } : prev
         );
@@ -581,6 +596,8 @@ export function useOpenScreenState() {
     try {
       const applied = await openscreenBridge.setPanicBlackout(next);
       if (snapshotEpochRef.current === epoch) {
+        delete pendingFlagsRef.current.panicBlackout;
+        flagSeqRef.current += 1;
         setSnapshot((prev) =>
           prev ? { ...prev, panicBlackout: applied } : prev
         );

@@ -128,6 +128,7 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
       }
 
       inFlight = true;
+      let nullCtxBackoff = false;
       const started = performance.now();
       try {
         const packet = await openscreenBridge.captureSafeFrameBinary(
@@ -141,12 +142,12 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
           try {
             const canvas = canvasRef.current;
             if (!cancelled && canvas) {
-              if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-                canvas.width = bitmap.width;
-                canvas.height = bitmap.height;
-              }
               const ctx = canvas.getContext("2d", { alpha: false });
               if (ctx) {
+                if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+                  canvas.width = bitmap.width;
+                  canvas.height = bitmap.height;
+                }
                 ctx.drawImage(bitmap, 0, 0);
                 lastSeq = packet.seq;
                 gotFirstFrame = true;
@@ -160,6 +161,8 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
                 setMaskedRegions((prev) =>
                   prev === packet.maskedRegions ? prev : packet.maskedRegions
                 );
+              } else {
+                nullCtxBackoff = true;
               }
             }
           } finally {
@@ -180,14 +183,16 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
         return;
       }
 
-      // Smooth 60 FPS focused (16ms), 10 FPS unfocused (100ms), 1 FPS frozen
-      const targetMs = !gotFirstFrame
-        ? 32
-        : screenFrozen && audienceView
-          ? 950
-          : windowFocused
-            ? 16
-            : 100;
+      // Smooth 60 FPS focused (16ms), 10 FPS unfocused (100ms), 1 FPS frozen/backoff
+      const targetMs = nullCtxBackoff
+        ? 1000
+        : !gotFirstFrame
+          ? 32
+          : screenFrozen && audienceView
+            ? 950
+            : windowFocused
+              ? 16
+              : 100;
       const elapsed = performance.now() - started;
       scheduleNext(Math.max(8, targetMs - elapsed));
     };

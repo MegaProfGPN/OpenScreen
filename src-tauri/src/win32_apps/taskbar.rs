@@ -198,6 +198,53 @@ fn normalize_taskbar_compact(s: &str) -> String {
         .collect()
 }
 
+fn strip_taskbar_running_suffix(name: &str) -> &str {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [" running windows", " running window"] {
+        if let Some(before_suffix) = lower.strip_suffix(suffix) {
+            if let Some(dash_idx) = before_suffix.rfind(" - ") {
+                let count_part = before_suffix[dash_idx + 3..].trim();
+                if !count_part.is_empty() && count_part.bytes().all(|b| b.is_ascii_digit()) {
+                    return trimmed[..dash_idx].trim();
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+fn is_generic_taskbar_stopword(s: &str) -> bool {
+    matches!(
+        s,
+        "app"
+            | "apps"
+            | "pid"
+            | "win"
+            | "run"
+            | "running"
+            | "window"
+            | "windows"
+            | "com"
+            | "microsoft"
+            | "exe"
+            | "client"
+            | "system"
+            | "host"
+            | "main"
+            | "home"
+            | "new"
+            | "tab"
+            | "file"
+            | "files"
+            | "edit"
+            | "view"
+            | "help"
+            | "settings"
+            | "untitled"
+    )
+}
+
 fn taskbar_haystack_matches_keyword(
     name_lower: &str,
     id_lower: &str,
@@ -208,20 +255,20 @@ fn taskbar_haystack_matches_keyword(
     keyword: &str,
 ) -> bool {
     let kw = keyword.trim().to_lowercase();
-    if kw.len() < 2 {
+    if kw.chars().count() < 2 {
         return false;
     }
     if name_lower.contains(kw.as_str()) || id_lower.contains(kw.as_str()) {
         return true;
     }
     let kw_spaces = normalize_taskbar_spaces(&kw);
-    if kw_spaces.len() >= 3
+    if kw_spaces.chars().count() >= 3
         && (name_spaces.contains(kw_spaces.as_str()) || id_spaces.contains(kw_spaces.as_str()))
     {
         return true;
     }
     let kw_compact = normalize_taskbar_compact(&kw);
-    kw_compact.len() >= 4
+    kw_compact.chars().count() >= 4
         && (name_compact.contains(kw_compact.as_str()) || id_compact.contains(kw_compact.as_str()))
 }
 
@@ -244,7 +291,7 @@ fn taskbar_aliases_for_stem(stem: &str) -> &'static [&'static str] {
         "chrome" => &["google chrome"],
         "explorer" => &["file explorer"],
         "firefox" => &["mozilla firefox"],
-        "winword" => &["word"],
+        "winword" => &["microsoft word"],
         "powerpnt" => &["powerpoint"],
         "excel" => &["excel"],
         "obs64" | "obs32" => &["obs studio"],
@@ -276,55 +323,62 @@ pub fn taskbar_button_matches_rule_with_apps(
         return false;
     }
 
-    let name_lower = button.name.to_lowercase();
+    let clean_name = strip_taskbar_running_suffix(&button.name);
+    let name_lower = clean_name.to_lowercase();
     let id_lower = button.automation_id.to_lowercase();
     if name_lower.is_empty() && id_lower.is_empty() {
         return false;
     }
-    let name_spaces = normalize_taskbar_spaces(&button.name);
+    let name_spaces = normalize_taskbar_spaces(clean_name);
     let id_spaces = normalize_taskbar_spaces(&button.automation_id);
-    let name_compact = normalize_taskbar_compact(&button.name);
+    let name_compact = normalize_taskbar_compact(clean_name);
     let id_compact = normalize_taskbar_compact(&button.automation_id);
 
-    let mut keywords: Vec<String> = Vec::new();
+    let mut proc_keywords: Vec<String> = Vec::new();
+    let mut title_keywords: Vec<String> = Vec::new();
     if let Some(ref p) = rule.match_process {
         let stem = stem_from_process(p);
-        if stem.len() >= 2 {
+        if stem.chars().count() >= 2 {
             for alias in taskbar_aliases_for_stem(&stem) {
-                keywords.push((*alias).into());
+                proc_keywords.push((*alias).into());
             }
-            keywords.push(stem);
+            proc_keywords.push(stem);
         }
     }
     if let Some(ref t) = rule.match_title_contains {
         let kw = t.trim().to_lowercase();
-        if kw.len() >= 2 {
-            keywords.push(kw);
+        if kw.chars().count() >= 2 {
+            proc_keywords.push(kw);
         }
     }
     let display_kw = rule.name.trim().to_lowercase();
-    if display_kw.len() >= 2 {
-        keywords.push(display_kw);
+    if display_kw.chars().count() >= 2 {
+        proc_keywords.push(display_kw);
     }
     let short_kw = rule.short_name.trim().to_lowercase();
-    if short_kw.len() >= 2 {
-        keywords.push(short_kw);
+    if short_kw.chars().count() >= 2 {
+        proc_keywords.push(short_kw);
     }
 
     // For App rules, also match against live running/minimized window titles of apps owned by
     // this rule (catches apps whose exe name differs from their taskbar label, e.g.
     // `bitter-ai.exe` -> `"Bitter AI"` or `KOS-PostInstall.exe` -> `"KernelOS Toolbox"`).
+    // Title-derived keywords match `button.name` ONLY (never `automation_id` `"Appid: ..."`)
+    // and skip generic stopwords so arbitrary titles can never wipe/leak all taskbar icons.
     if rule.category == crate::models::RuleCategory::App {
         for app in detected_apps {
             if !rule.matches_app_identity(app) {
                 continue;
             }
             let title = app.window_title.trim();
-            if !crate::models::is_browser_process(&app.process_name) && title.len() >= 3 {
-                keywords.push(title.to_lowercase());
+            if !crate::models::is_browser_process(&app.process_name) && title.chars().count() >= 3 {
+                let title_lower = title.to_lowercase();
+                if !is_generic_taskbar_stopword(&title_lower) {
+                    title_keywords.push(title_lower);
+                }
                 // Only extract the single rightmost trailing segment for non-browser apps when it
-                // cannot collide (exact, substring, space-normalized, or compact) with OpenScreen
-                // or another distinct app's stem, display name, or known taskbar alias.
+                // is not a generic stopword and cannot collide with OpenScreen or another distinct
+                // app's stem, display name, window title, or known taskbar alias.
                 let rightmost_tail = [" - ", " — ", " – ", " | "]
                     .iter()
                     .filter_map(|sep| {
@@ -334,47 +388,53 @@ pub fn taskbar_button_matches_rule_with_apps(
                     })
                     .max_by_key(|(pos, _)| *pos)
                     .map(|(_, tail)| tail);
-                if let Some(tail) = rightmost_tail.filter(|t| t.len() >= 3) {
+                if let Some(tail) = rightmost_tail.filter(|t| t.chars().count() >= 3) {
                     let tail_lower = tail.to_lowercase();
-                    let matches_haystack = |cand: &str| {
-                        let c_lower = cand.to_lowercase();
-                        let c_spaces = normalize_taskbar_spaces(&c_lower);
-                        let c_compact = normalize_taskbar_compact(&c_lower);
-                        taskbar_haystack_matches_keyword(
-                            &c_lower,
-                            "",
-                            &c_spaces,
-                            "",
-                            &c_compact,
-                            "",
-                            &tail_lower,
-                        )
-                    };
-                    let collides_with_other = matches_haystack("openscreen")
-                        || detected_apps.iter().any(|other| {
-                            if other.hwnd == app.hwnd || rule.matches_app_identity(other) {
-                                return false;
-                            }
-                            let o_stem = stem_from_process(&other.process_name);
-                            matches_haystack(&o_stem)
-                                || matches_haystack(other.display_name.trim())
-                                || taskbar_aliases_for_stem(&o_stem)
-                                    .iter()
-                                    .any(|alias| matches_haystack(alias))
-                        });
-                    if !collides_with_other {
-                        keywords.push(tail_lower);
+                    if !is_generic_taskbar_stopword(&tail_lower) {
+                        let matches_haystack = |cand: &str| {
+                            let c_lower = cand.to_lowercase();
+                            let c_spaces = normalize_taskbar_spaces(&c_lower);
+                            let c_compact = normalize_taskbar_compact(&c_lower);
+                            taskbar_haystack_matches_keyword(
+                                &c_lower,
+                                "",
+                                &c_spaces,
+                                "",
+                                &c_compact,
+                                "",
+                                &tail_lower,
+                            )
+                        };
+                        let collides_with_other = matches_haystack("openscreen")
+                            || detected_apps.iter().any(|other| {
+                                if other.hwnd == app.hwnd || rule.matches_app_identity(other) {
+                                    return false;
+                                }
+                                let o_stem = stem_from_process(&other.process_name);
+                                matches_haystack(&o_stem)
+                                    || matches_haystack(other.display_name.trim())
+                                    || matches_haystack(other.window_title.trim())
+                                    || taskbar_aliases_for_stem(&o_stem)
+                                        .iter()
+                                        .any(|alias| matches_haystack(alias))
+                            });
+                        if !collides_with_other {
+                            title_keywords.push(tail_lower);
+                        }
                     }
                 }
             }
             let disp = app.display_name.trim();
-            if disp.len() >= 3 && !crate::models::is_browser_process(&app.process_name) {
-                keywords.push(disp.to_lowercase());
+            if disp.chars().count() >= 3 && !crate::models::is_browser_process(&app.process_name) {
+                let disp_lower = disp.to_lowercase();
+                if !is_generic_taskbar_stopword(&disp_lower) {
+                    title_keywords.push(disp_lower);
+                }
             }
         }
     }
 
-    keywords.iter().any(|kw| {
+    proc_keywords.iter().any(|kw| {
         taskbar_haystack_matches_keyword(
             &name_lower,
             &id_lower,
@@ -384,6 +444,8 @@ pub fn taskbar_button_matches_rule_with_apps(
             &id_compact,
             kw,
         )
+    }) || title_keywords.iter().any(|kw| {
+        taskbar_haystack_matches_keyword(&name_lower, "", &name_spaces, "", &name_compact, "", kw)
     })
 }
 
