@@ -10,7 +10,7 @@ use std::time::Duration;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "openscreen";
-pub const SERVER_VERSION: &str = "5.0.28";
+pub const SERVER_VERSION: &str = "5.0.30";
 
 #[derive(Debug, Serialize)]
 pub struct JsonRpcResponse {
@@ -312,6 +312,23 @@ where
         });
     };
 
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        let id = obj
+            .get("id")
+            .filter(|v| v.is_string() || v.is_number() || v.is_null())
+            .cloned()
+            .unwrap_or(Value::Null);
+        return Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32600,
+                message: "Invalid Request: 'jsonrpc' must be '2.0'".into(),
+            }),
+        });
+    }
+
     // Per JSON-RPC 2.0: absence of `id` indicates a notification (no response);
     // explicit `"id": null` is a request and MUST receive a response with `"id": null`.
     let id = match obj.get("id") {
@@ -329,17 +346,6 @@ where
         }
         None => return None,
     };
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(JsonRpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: None,
-            error: Some(JsonRpcError {
-                code: -32600,
-                message: "Invalid Request: 'jsonrpc' must be '2.0'".into(),
-            }),
-        });
-    }
 
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
         return Some(JsonRpcResponse {
@@ -651,5 +657,14 @@ mod tests {
         let resp = handle_jsonrpc_with(req, |_, _| Ok(json!({}))).expect("null id must respond");
         assert_eq!(resp.id, Value::Null);
         assert!(resp.error.is_none());
+    }
+
+    #[test]
+    fn test_missing_jsonrpc_without_id_returns_invalid_request() {
+        let req = r#"{"method":"ping"}"#;
+        let resp =
+            handle_jsonrpc_with(req, |_, _| Ok(json!({}))).expect("invalid jsonrpc must respond");
+        assert_eq!(resp.id, Value::Null);
+        assert_eq!(resp.error.expect("error").code, -32600);
     }
 }

@@ -189,7 +189,9 @@ export function useOpenScreenState() {
       })
       .catch(() => {})
       .finally(() => {
-        initialInFlightRef.current = false;
+        if (active) {
+          initialInFlightRef.current = false;
+        }
       });
 
     const unlistenPromises = [

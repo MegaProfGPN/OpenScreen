@@ -285,6 +285,7 @@ pub(crate) async fn capture_safe_frame(
     let screen_frozen = *lock_safe(&state.screen_frozen);
 
     if live && !panic_blackout && screen_frozen && audience_view {
+        let frozen_scene_gen = state.scene_gen.load(Ordering::Acquire);
         let frozen_arc = Arc::clone(&state.frozen_state);
         let frozen_seq_arc = Arc::clone(&state.frozen_frame_seq);
         let frozen_present_arc = Arc::clone(&state.frozen_needs_present);
@@ -293,11 +294,16 @@ pub(crate) async fn capture_safe_frame(
                 let mut guard = lock_safe(&frozen_arc);
                 guard.as_mut().map(|frozen| {
                     let (_, changed) = capture::refresh_frozen_frame_with_dirty(frozen);
-                    if changed {
-                        frozen_seq_arc.fetch_add(1, Ordering::AcqRel);
+                    let seq = if changed {
                         frozen_present_arc.store(true, Ordering::Release);
-                    }
+                        frozen_seq_arc
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1)
+                    } else {
+                        frozen_seq_arc.load(Ordering::Acquire)
+                    };
                     (
+                        seq,
                         frozen.bgra.clone(),
                         frozen.width,
                         frozen.height,
@@ -305,14 +311,17 @@ pub(crate) async fn capture_safe_frame(
                     )
                 })
             };
-            snapshot.and_then(|(bgra, w, h, masked)| {
+            snapshot.and_then(|(seq, bgra, w, h, masked)| {
                 capture::encode_bgra_to_preview_scaled(&bgra, w, h, target_w, masked, 0.5)
+                    .map(|frame| (seq, frame))
             })
         })
         .await
         .map_err(|e| e.to_string())?;
-        if let Some(frame) = updated {
-            if !*lock_safe(&state.panic_blackout)
+        if let Some((captured_frozen_seq, frame)) = updated {
+            if state.scene_gen.load(Ordering::Acquire) == frozen_scene_gen
+                && state.frozen_frame_seq.load(Ordering::Acquire) == captured_frozen_seq
+                && !*lock_safe(&state.panic_blackout)
                 && *lock_safe(&state.live)
                 && *lock_safe(&state.screen_frozen)
             {
@@ -355,6 +364,9 @@ pub(crate) async fn capture_safe_frame(
     };
     {
         let captured_gen = state.scene_gen.load(Ordering::Acquire);
+        let live = *lock_safe(&state.live);
+        let panic_blackout = *lock_safe(&state.panic_blackout);
+        let screen_frozen = *lock_safe(&state.screen_frozen);
         let shared = {
             let guard = lock_safe(&raw_source_arc);
             guard.as_ref().and_then(|raw| {
@@ -469,29 +481,39 @@ pub(crate) async fn capture_safe_frame(
         let detected = win32_apps::enumerate_detected_apps(std::process::id());
         let out = {
             let mut bg = lock_safe(&clean_bg_arc);
-            if clean_bg_dirty_arc.swap(false, Ordering::AcqRel) {
-                bg.reset();
+            if scene_gen_arc.load(Ordering::Acquire) != captured_gen {
+                None
+            } else {
+                if clean_bg_dirty_arc.swap(false, Ordering::AcqRel) {
+                    bg.reset();
+                }
+                let req = capture::CaptureRequest {
+                    rules: &rules,
+                    detected_apps: &detected,
+                    safe_screen_visible_rects: &safe_screen_visible,
+                    taskbar_rect,
+                    taskbar_clock_rect,
+                    taskbar_buttons: &taskbar_buttons,
+                    hide_openscreen_taskbar,
+                    strategy,
+                    cover_style,
+                    hide_notifications,
+                    drop_if_mid_capture_appearance: false,
+                    capture_unredacted_local_max_width: 0,
+                    live,
+                    panic_blackout,
+                    audience_view,
+                    // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
+                    max_width: if audience_view { 1280 } else { target_w },
+                };
+                let res = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
+                if scene_gen_arc.load(Ordering::Acquire) != captured_gen {
+                    bg.reset();
+                    None
+                } else {
+                    res
+                }
             }
-            let req = capture::CaptureRequest {
-                rules: &rules,
-                detected_apps: &detected,
-                safe_screen_visible_rects: &safe_screen_visible,
-                taskbar_rect,
-                taskbar_clock_rect,
-                taskbar_buttons: &taskbar_buttons,
-                hide_openscreen_taskbar,
-                strategy,
-                cover_style,
-                hide_notifications,
-                drop_if_mid_capture_appearance: false,
-                capture_unredacted_local_max_width: 0,
-                live,
-                panic_blackout,
-                audience_view,
-                // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
-                max_width: if audience_view { 1280 } else { target_w },
-            };
-            capture::capture_and_redact_with_frozen_state(&req, &mut bg)
         };
 
         if let Some((f, _fs)) = out {
@@ -560,6 +582,7 @@ pub(crate) async fn capture_safe_frame_binary(
     let screen_frozen = *lock_safe(&state.screen_frozen);
 
     if live && !panic_blackout && screen_frozen && audience_view {
+        let frozen_scene_gen = state.scene_gen.load(Ordering::Acquire);
         let frozen_arc = Arc::clone(&state.frozen_state);
         let frozen_seq_arc = Arc::clone(&state.frozen_frame_seq);
         let frozen_present_arc = Arc::clone(&state.frozen_needs_present);
@@ -579,9 +602,10 @@ pub(crate) async fn capture_safe_frame_binary(
                     // High bit distinguishes frozen sequence numbers from live stream sequences
                     let seq_u32 = ((seq as u32) & 0x7FFF_FFFF).max(1) | 0x8000_0000;
                     if last_seq == Some(seq_u32) {
-                        return (seq_u32, None);
+                        return (seq, seq_u32, None);
                     }
                     (
+                        seq,
                         seq_u32,
                         Some((
                             frozen.bgra.clone(),
@@ -593,19 +617,22 @@ pub(crate) async fn capture_safe_frame_binary(
                 })
             };
             match snapshot {
-                Some((_, None)) => Some(Vec::new()),
-                Some((seq_u32, Some((bgra, w, h, masked)))) => {
+                Some((seq, _, None)) => Some((seq, Vec::new())),
+                Some((seq, seq_u32, Some((bgra, w, h, masked)))) => {
                     capture::encode_bgra_to_binary_preview(
                         &bgra, w, h, target_w, masked, 0.5, seq_u32,
                     )
+                    .map(|bytes| (seq, bytes))
                 }
                 None => None,
             }
         })
         .await
         .map_err(|e| e.to_string())?;
-        if let Some(bytes) = encoded_opt {
-            if !*lock_safe(&state.panic_blackout)
+        if let Some((captured_frozen_seq, bytes)) = encoded_opt {
+            if state.scene_gen.load(Ordering::Acquire) == frozen_scene_gen
+                && state.frozen_frame_seq.load(Ordering::Acquire) == captured_frozen_seq
+                && !*lock_safe(&state.panic_blackout)
                 && *lock_safe(&state.live)
                 && *lock_safe(&state.screen_frozen)
             {
@@ -642,11 +669,14 @@ pub(crate) async fn capture_safe_frame_binary(
         Arc::clone(&state.cached_local_bin)
     };
 
+    let captured_gen = state.scene_gen.load(Ordering::Acquire);
+    let live = *lock_safe(&state.live);
+    let panic_blackout = *lock_safe(&state.panic_blackout);
+    let screen_frozen = *lock_safe(&state.screen_frozen);
     let safe_screen_open = state.safe_screen.is_open();
     let producer_active_live = safe_screen_open
         && !state.safe_screen.is_minimized()
         && !(live && !panic_blackout && screen_frozen);
-    let captured_gen = state.scene_gen.load(Ordering::Acquire);
     let shared = {
         let guard = lock_safe(&raw_source_arc);
         guard.as_ref().and_then(|raw| {
@@ -753,6 +783,7 @@ pub(crate) async fn capture_safe_frame_binary(
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
     let clean_bg_arc = Arc::clone(&state.clean_bg);
     let clean_bg_dirty_arc = Arc::clone(&state.clean_bg_dirty);
+    let scene_gen_arc = Arc::clone(&state.scene_gen);
     let taskbar_cache_arc = Arc::clone(&state.taskbar_cache);
 
     let fallback = tauri::async_runtime::spawn_blocking(move || {
@@ -766,30 +797,40 @@ pub(crate) async fn capture_safe_frame_binary(
                     .any(|r| r.enabled && r.mode == RedactionMode::Hide));
         let taskbar_buttons = lock_safe(&taskbar_cache_arc).get_or_refresh(any_taskbar_hide);
         let detected = win32_apps::enumerate_detected_apps(std::process::id());
-        let mut bg = lock_safe(&clean_bg_arc);
-        if clean_bg_dirty_arc.swap(false, Ordering::AcqRel) {
-            bg.reset();
-        }
-        let req = capture::CaptureRequest {
-            rules: &rules,
-            detected_apps: &detected,
-            safe_screen_visible_rects: &safe_screen_visible,
-            taskbar_rect,
-            taskbar_clock_rect,
-            taskbar_buttons: &taskbar_buttons,
-            hide_openscreen_taskbar,
-            strategy,
-            cover_style,
-            hide_notifications,
-            drop_if_mid_capture_appearance: false,
-            capture_unredacted_local_max_width: 0,
-            live,
-            panic_blackout,
-            audience_view,
-            // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
-            max_width: if audience_view { 1280 } else { target_w },
+        let raw = {
+            let mut bg = lock_safe(&clean_bg_arc);
+            if scene_gen_arc.load(Ordering::Acquire) != fallback_scene_gen {
+                return None;
+            }
+            if clean_bg_dirty_arc.swap(false, Ordering::AcqRel) {
+                bg.reset();
+            }
+            let req = capture::CaptureRequest {
+                rules: &rules,
+                detected_apps: &detected,
+                safe_screen_visible_rects: &safe_screen_visible,
+                taskbar_rect,
+                taskbar_clock_rect,
+                taskbar_buttons: &taskbar_buttons,
+                hide_openscreen_taskbar,
+                strategy,
+                cover_style,
+                hide_notifications,
+                drop_if_mid_capture_appearance: false,
+                capture_unredacted_local_max_width: 0,
+                live,
+                panic_blackout,
+                audience_view,
+                // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
+                max_width: if audience_view { 1280 } else { target_w },
+            };
+            let out = capture::capture_and_redact_raw(&req, &mut bg);
+            if scene_gen_arc.load(Ordering::Acquire) != fallback_scene_gen {
+                bg.reset();
+                return None;
+            }
+            out?
         };
-        let raw = capture::capture_and_redact_raw(&req, &mut bg)?;
         capture::encode_bgra_to_binary_preview(
             &raw.bgra,
             raw.width,

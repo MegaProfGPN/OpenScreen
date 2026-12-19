@@ -20,11 +20,12 @@ use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, IsIconic,
-    IsWindow, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HWND_BOTTOM, HWND_TOP, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    AdjustWindowRectEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, IsIconic, IsWindow, LoadCursorW, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_BOTTOM, HWND_TOP, IDC_ARROW, MSG,
+    SWP_NOACTIVATE, SWP_NOSIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE, WNDCLASSW,
+    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 static CLASS_ONCE: Once = Once::new();
@@ -337,7 +338,17 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
                         handle.minimized.store(false, Ordering::SeqCst);
                         handle.parked.store(false, Ordering::SeqCst);
                         handle.using_d3d11.store(false, Ordering::SeqCst);
+                        handle.frame_pending.store(false, Ordering::SeqCst);
+                        handle.pending_foreground.store(false, Ordering::SeqCst);
                         handle.hwnd.store(0, Ordering::SeqCst);
+                        *handle
+                            .renderer_name
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = "stopped".into();
+                        *handle
+                            .latest_frame
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                         true
                     } else {
                         false
@@ -413,6 +424,15 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
             );
         }
 
+        // Read live `ctx.parked` on the window thread so a synchronous `WM_ACTIVATE` during
+        // `ShowWindow`/`SetWindowPos` that unparked the window is never clobbered back to `true`.
+        let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowContext;
+        let ctx_parked = if !ctx_ptr.is_null() {
+            (*ctx_ptr).parked
+        } else {
+            initial_parked
+        };
+
         let (should_destroy, late_foreground) = {
             let _guard = handle.open_lock.lock().unwrap_or_else(|e| e.into_inner());
             if handle.generation.load(Ordering::SeqCst) != gen {
@@ -422,8 +442,9 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
                 // between initial `ShowWindow` and `hwnd` publish is never lost.
                 let late_fg =
                     !open_foreground && handle.pending_foreground.swap(false, Ordering::SeqCst);
-                let is_fg = open_foreground || late_fg;
-                handle.parked.store(init_parked && !is_fg, Ordering::SeqCst);
+                handle
+                    .parked
+                    .store(ctx_parked && !late_fg, Ordering::SeqCst);
                 handle.using_d3d11.store(has_d3d11, Ordering::SeqCst);
                 *handle
                     .renderer_name
@@ -439,7 +460,10 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
             return;
         }
         if late_foreground && handle.generation.load(Ordering::SeqCst) == gen {
-            let _ = PostMessageW(hwnd, WM_APP_RESTORE_ON_SCREEN, WPARAM(0), LPARAM(0));
+            if !ctx_ptr.is_null() {
+                (*ctx_ptr).parked = false;
+            }
+            let _ = SetWindowPos(hwnd, HWND_TOP, 80, 60, 0, 0, SWP_NOSIZE);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }

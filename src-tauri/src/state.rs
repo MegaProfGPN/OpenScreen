@@ -525,6 +525,9 @@ pub(crate) fn render_native_safe_screen_frame(
 
     let mut raw = {
         let mut bg = lock_safe(&state.clean_bg);
+        if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen {
+            return None;
+        }
         if state.clean_bg_dirty.swap(false, Ordering::AcqRel) {
             bg.reset();
         }
@@ -546,7 +549,12 @@ pub(crate) fn render_native_safe_screen_frame(
             audience_view: true,
             max_width: 1280,
         };
-        capture::redact_raw_bgra_frame(raw_desktop, &req, &mut bg, started)?
+        let out = capture::redact_raw_bgra_frame(raw_desktop, &req, &mut bg, started);
+        if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen {
+            bg.reset();
+            return None;
+        }
+        out?
     };
     let w = raw.width;
     let h = raw.height;

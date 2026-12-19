@@ -899,3 +899,120 @@ fn test_taskbar_stopwords_and_title_do_not_match_appid_or_unrelated_apps() {
     assert!(!taskbar_button_matches_rule(&onepass_btn, &word_rule));
     assert!(!taskbar_button_matches_rule(&bitwarden_btn, &word_rule));
 }
+
+#[test]
+fn test_strict_taskbar_match_ignores_title_heuristics_and_browser_titles_do_not_suppress_hide() {
+    let notepad_rule = ProtectionRule {
+        id: "app-notepad".into(),
+        name: "Notepad".into(),
+        short_name: "Notepad".into(),
+        source_label: "notepad.exe".into(),
+        match_process: Some("notepad".into()),
+        match_title_contains: None,
+        match_any: false,
+        category: crate::models::RuleCategory::App,
+        icon_key: "appWindow".into(),
+        enabled: true,
+        allowlisted: false,
+        mode: RedactionMode::Hide,
+        pinned: false,
+    };
+    let vscode_btn = TaskbarAppButton {
+        name: "Visual Studio Code".into(),
+        automation_id: "Appid: Microsoft.VisualStudioCode".into(),
+        rect: WindowRect {
+            x: 700,
+            y: 1152,
+            width: 44,
+            height: 48,
+        },
+        is_app: true,
+    };
+    // In Allowlist mode, strict matching must NOT expose a pinned VS Code icon just because
+    // an allowlisted Notepad window happens to be titled "notes - Code".
+    assert!(!taskbar_button_matches_rule_strict(
+        &vscode_btn,
+        &notepad_rule
+    ));
+    let notepad_btn = TaskbarAppButton {
+        name: "Notepad - 1 running window".into(),
+        automation_id: "Appid: Microsoft.WindowsNotepad".into(),
+        rect: WindowRect {
+            x: 748,
+            y: 1152,
+            width: 44,
+            height: 48,
+        },
+        is_app: true,
+    };
+    assert!(taskbar_button_matches_rule_strict(
+        &notepad_btn,
+        &notepad_rule
+    ));
+
+    // In Blacklist mode, a browser tab mentioning "KernelOS Toolbox" must NOT suppress hiding
+    // KOS-PostInstall.exe's taskbar button.
+    let kos_rule = ProtectionRule {
+        id: "app-kos-postinstall".into(),
+        name: "KOS-PostInstall".into(),
+        short_name: "KOS-PostInstall".into(),
+        source_label: "KOS-PostInstall.exe".into(),
+        match_process: Some("kos-postinstall".into()),
+        match_title_contains: None,
+        match_any: false,
+        category: crate::models::RuleCategory::App,
+        icon_key: "appWindow".into(),
+        enabled: true,
+        allowlisted: false,
+        mode: RedactionMode::Hide,
+        pinned: false,
+    };
+    let kos_app = DetectedApp {
+        hwnd: 401,
+        pid: 4001,
+        process_name: "KOS-PostInstall.exe".into(),
+        display_name: "KernelOS Toolbox".into(),
+        window_title: "KernelOS Toolbox".into(),
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width: 900,
+            height: 600,
+        },
+        is_minimized: false,
+        icon_key: "appWindow".into(),
+        is_semi_transparent: false,
+    };
+    let chrome_app = DetectedApp {
+        hwnd: 402,
+        pid: 4002,
+        process_name: "chrome.exe".into(),
+        display_name: "Chrome".into(),
+        window_title: "Docs - KernelOS Toolbox - Google Chrome".into(),
+        rect: WindowRect {
+            x: 100,
+            y: 100,
+            width: 1200,
+            height: 800,
+        },
+        is_minimized: false,
+        icon_key: "chrome".into(),
+        is_semi_transparent: false,
+    };
+    let kos_btn = TaskbarAppButton {
+        name: "KernelOS Toolbox - 1 running window".into(),
+        automation_id: "Appid: KOS.PostInstall".into(),
+        rect: WindowRect {
+            x: 800,
+            y: 1152,
+            width: 44,
+            height: 48,
+        },
+        is_app: true,
+    };
+    assert!(taskbar_button_matches_rule_with_apps(
+        &kos_btn,
+        &kos_rule,
+        &[kos_app, chrome_app]
+    ));
+}

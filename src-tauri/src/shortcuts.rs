@@ -309,29 +309,39 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
             let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
             let captured = {
                 let mut bg = lock_safe(&state.clean_bg);
-                if state.clean_bg_dirty.swap(false, Ordering::AcqRel) {
-                    bg.reset();
+                if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen {
+                    None
+                } else {
+                    if state.clean_bg_dirty.swap(false, Ordering::AcqRel) {
+                        bg.reset();
+                    }
+                    let req = capture::CaptureRequest {
+                        rules: &rules,
+                        detected_apps: &detected,
+                        safe_screen_visible_rects: &safe_screen_visible,
+                        taskbar_rect,
+                        taskbar_clock_rect,
+                        taskbar_buttons: &taskbar_buttons,
+                        hide_openscreen_taskbar,
+                        strategy,
+                        cover_style,
+                        hide_notifications,
+                        drop_if_mid_capture_appearance: false,
+                        capture_unredacted_local_max_width: 0,
+                        live,
+                        // Always capture non-blackout scene so uncovering Panic Blackout won't reveal a stuck black freeze!
+                        panic_blackout: false,
+                        audience_view: true,
+                        max_width: 1280,
+                    };
+                    let out = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
+                    if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen {
+                        bg.reset();
+                        None
+                    } else {
+                        out
+                    }
                 }
-                let req = capture::CaptureRequest {
-                    rules: &rules,
-                    detected_apps: &detected,
-                    safe_screen_visible_rects: &safe_screen_visible,
-                    taskbar_rect,
-                    taskbar_clock_rect,
-                    taskbar_buttons: &taskbar_buttons,
-                    hide_openscreen_taskbar,
-                    strategy,
-                    cover_style,
-                    hide_notifications,
-                    drop_if_mid_capture_appearance: false,
-                    capture_unredacted_local_max_width: 0,
-                    live,
-                    // Always capture non-blackout scene so uncovering Panic Blackout won't reveal a stuck black freeze!
-                    panic_blackout: false,
-                    audience_view: true,
-                    max_width: 1280,
-                };
-                capture::capture_and_redact_with_frozen_state(&req, &mut bg)
             };
 
             if let Some((preview, fs)) = captured {

@@ -260,7 +260,7 @@ pub use affinity::{
 pub use enumerate::{enumerate_detected_apps, is_rect_occluded_by_popup_or_window};
 pub use taskbar::{
     enumerate_taskbar_app_buttons, get_taskbar_clock_rect, get_taskbar_rect,
-    is_openscreen_taskbar_button, taskbar_button_matches_rule,
+    is_openscreen_taskbar_button, taskbar_button_matches_rule, taskbar_button_matches_rule_strict,
     taskbar_button_matches_rule_with_apps, TaskbarAppButton,
 };
 pub use wallpaper::{load_desktop_wallpaper_bgra, load_desktop_wallpaper_rgba};

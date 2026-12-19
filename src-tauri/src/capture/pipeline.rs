@@ -14,7 +14,7 @@ use crate::redactor::{
 };
 use crate::win32_apps::{
     is_openscreen_taskbar_button, is_windows_notification_toast,
-    taskbar_button_matches_rule_with_apps, TaskbarAppButton,
+    taskbar_button_matches_rule_strict, taskbar_button_matches_rule_with_apps, TaskbarAppButton,
 };
 use std::time::Instant;
 
@@ -416,11 +416,7 @@ pub fn redact_raw_bgra_frame(
                                     let mut probe = r.clone();
                                     probe.enabled = true;
                                     probe.mode = RedactionMode::Hide;
-                                    taskbar_button_matches_rule_with_apps(
-                                        btn,
-                                        &probe,
-                                        &effective_apps,
-                                    )
+                                    taskbar_button_matches_rule_strict(btn, &probe)
                                 })
                         }
                     };

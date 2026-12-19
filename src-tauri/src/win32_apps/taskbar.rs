@@ -314,10 +314,29 @@ fn stem_from_process(proc_name: &str) -> String {
     stripped.trim().to_string()
 }
 
+/// Strict taskbar matcher using rule/process/alias keywords only (no heuristic window-title
+/// tails). Used in `Allowlist` mode so allowlisted apps like Notepad titled `"notes - Code"`
+/// never falsely expose a pinned VS Code taskbar icon.
+pub fn taskbar_button_matches_rule_strict(
+    button: &TaskbarAppButton,
+    rule: &ProtectionRule,
+) -> bool {
+    taskbar_button_matches_rule_inner(button, rule, &[], false)
+}
+
 pub fn taskbar_button_matches_rule_with_apps(
     button: &TaskbarAppButton,
     rule: &ProtectionRule,
     detected_apps: &[DetectedApp],
+) -> bool {
+    taskbar_button_matches_rule_inner(button, rule, detected_apps, true)
+}
+
+fn taskbar_button_matches_rule_inner(
+    button: &TaskbarAppButton,
+    rule: &ProtectionRule,
+    detected_apps: &[DetectedApp],
+    allow_title_heuristics: bool,
 ) -> bool {
     if !button.is_app || !rule.enabled || rule.mode != RedactionMode::Hide {
         return false;
@@ -365,7 +384,7 @@ pub fn taskbar_button_matches_rule_with_apps(
     // `bitter-ai.exe` -> `"Bitter AI"` or `KOS-PostInstall.exe` -> `"KernelOS Toolbox"`).
     // Title-derived keywords match `button.name` ONLY (never `automation_id` `"Appid: ..."`)
     // and skip generic stopwords so arbitrary titles can never wipe/leak all taskbar icons.
-    if rule.category == crate::models::RuleCategory::App {
+    if allow_title_heuristics && rule.category == crate::models::RuleCategory::App {
         for app in detected_apps {
             if !rule.matches_app_identity(app) {
                 continue;
@@ -413,7 +432,8 @@ pub fn taskbar_button_matches_rule_with_apps(
                                 let o_stem = stem_from_process(&other.process_name);
                                 matches_haystack(&o_stem)
                                     || matches_haystack(other.display_name.trim())
-                                    || matches_haystack(other.window_title.trim())
+                                    || (!crate::models::is_browser_process(&other.process_name)
+                                        && matches_haystack(other.window_title.trim()))
                                     || taskbar_aliases_for_stem(&o_stem)
                                         .iter()
                                         .any(|alias| matches_haystack(alias))

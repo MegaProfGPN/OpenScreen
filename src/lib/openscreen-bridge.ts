@@ -576,8 +576,8 @@ const TRAILING_PROFILE_END_RE = new RegExp(
   `\\s*[-–—]\\s*${PROFILE_OR_MODE_PATTERN}\\s*$`,
   "i"
 );
-const MODE_OR_MORE_PAGES_END_RE = new RegExp(
-  `(?:${PRIVATE_MODE_PATTERN}|\\s+and\\s+\\d+\\s+more\\s+pages?)+$`,
+const SINGLE_MODE_END_RE = new RegExp(
+  `(?:${PRIVATE_MODE_PATTERN}|\\s+and\\s+\\d+\\s+more\\s+pages?)$`,
   "i"
 );
 const BROWSER_END_RE = new RegExp(
@@ -597,7 +597,11 @@ const GENERIC_TAB_SEGMENT_RE =
   /^(?:new tab|new incognito tab|new inprivate tab|new private tab|private browsing|inprivate|incognito|private|guest|untitled|about:blank|work|personal|profile \d+)$/i;
 
 function stripModeSuffix(seg: string): string {
-  return seg.replace(MODE_OR_MORE_PAGES_END_RE, "").trim();
+  let out = seg;
+  while (SINGLE_MODE_END_RE.test(out)) {
+    out = out.replace(SINGLE_MODE_END_RE, "").trimEnd();
+  }
+  return out;
 }
 
 export function extractTabKeyword(windowTitle: string): string | null {
