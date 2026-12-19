@@ -283,7 +283,16 @@ fn capture_occluded_window_bgra(hwnd_raw: isize, tw: i32, th: i32) -> Option<Vec
         }
 
         let src_dc = CreateCompatibleDC(screen_dc);
+        if src_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let src_bmp = CreateCompatibleBitmap(screen_dc, raw_w, raw_h);
+        if src_bmp.is_invalid() {
+            let _ = DeleteDC(src_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let old_src = SelectObject(src_dc, src_bmp);
 
         let ok = PrintWindow(hwnd, src_dc, PRINT_WINDOW_FLAGS(2)).as_bool()
@@ -292,58 +301,60 @@ fn capture_occluded_window_bgra(hwnd_raw: isize, tw: i32, th: i32) -> Option<Vec
         let mut result = None;
         if ok {
             let scaled_dc = CreateCompatibleDC(screen_dc);
-            let scaled_bmp = CreateCompatibleBitmap(screen_dc, tw, th);
-            let old_scaled = SelectObject(scaled_dc, scaled_bmp);
+            let scaled_bmp = if scaled_dc.is_invalid() {
+                windows::Win32::Graphics::Gdi::HBITMAP::default()
+            } else {
+                CreateCompatibleBitmap(screen_dc, tw, th)
+            };
+            if !scaled_dc.is_invalid() && !scaled_bmp.is_invalid() {
+                let old_scaled = SelectObject(scaled_dc, scaled_bmp);
 
-            let _ = SetStretchBltMode(scaled_dc, COLORONCOLOR);
-            let blt = StretchBlt(
-                scaled_dc, 0, 0, tw, th, src_dc, crop_x, crop_y, crop_w, crop_h, SRCCOPY,
-            )
-            .as_bool();
-            // Win32 GetDIBits requires the bitmap NOT to be selected into any DC.
-            SelectObject(scaled_dc, old_scaled);
+                let _ = SetStretchBltMode(scaled_dc, COLORONCOLOR);
+                let blt = StretchBlt(
+                    scaled_dc, 0, 0, tw, th, src_dc, crop_x, crop_y, crop_w, crop_h, SRCCOPY,
+                )
+                .as_bool();
+                // Win32 GetDIBits requires the bitmap NOT to be selected into any DC.
+                SelectObject(scaled_dc, old_scaled);
 
-            if blt {
-                let mut bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: tw,
-                        biHeight: -th,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
+                if blt {
+                    let mut bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: tw,
+                            biHeight: -th,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut bgra = vec![0u8; (tw * th * 4) as usize];
-                let lines = GetDIBits(
-                    scaled_dc,
-                    scaled_bmp,
-                    0,
-                    th as u32,
-                    Some(bgra.as_mut_ptr().cast()),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                );
+                    };
+                    let mut bgra = vec![0u8; (tw as usize) * (th as usize) * 4];
+                    let lines = GetDIBits(
+                        scaled_dc,
+                        scaled_bmp,
+                        0,
+                        th as u32,
+                        Some(bgra.as_mut_ptr().cast()),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    );
 
-                if lines == th
-                    && bgra
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .step_by(16)
-                        .any(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
-                {
-                    for px in bgra.as_chunks_mut::<4>().0 {
-                        px[3] = 255;
+                    if lines == th {
+                        for px in bgra.as_chunks_mut::<4>().0 {
+                            px[3] = 255;
+                        }
+                        result = Some(bgra);
                     }
-                    result = Some(bgra);
                 }
             }
-
-            let _ = DeleteObject(scaled_bmp);
-            let _ = DeleteDC(scaled_dc);
+            if !scaled_bmp.is_invalid() {
+                let _ = DeleteObject(scaled_bmp);
+            }
+            if !scaled_dc.is_invalid() {
+                let _ = DeleteDC(scaled_dc);
+            }
         }
 
         SelectObject(src_dc, old_src);

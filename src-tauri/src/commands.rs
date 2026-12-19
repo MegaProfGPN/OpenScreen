@@ -9,8 +9,8 @@ use crate::shortcuts::{
 use crate::state::{
     auto_protect_detected_apps, build_snapshot_with_detected, close_safe_screen_inner, lock_safe,
     merged_detected_apps, open_safe_screen_inner, persist_current_settings,
-    set_capture_bypass_inner, set_live_inner, should_hide_openscreen_from_audience,
-    sync_main_capture_bypass, AppState, CachedFrame,
+    set_capture_bypass_inner, set_live_inner, set_panic_blackout_inner,
+    should_hide_openscreen_from_audience, sync_main_capture_bypass, AppState, CachedFrame,
 };
 use crate::win32_apps;
 use std::sync::atomic::Ordering;
@@ -51,6 +51,7 @@ pub(crate) fn set_freeze_enabled(
 
 #[tauri::command]
 pub(crate) fn set_freeze_recording(app: AppHandle, state: State<'_, AppState>, recording: bool) {
+    let _cfg_guard = lock_safe(&state.shortcut_config_lock);
     let prev = {
         let mut rec = lock_safe(&state.freeze_recording);
         let p = *rec;
@@ -73,6 +74,7 @@ pub(crate) fn set_freeze_recording(app: AppHandle, state: State<'_, AppState>, r
         let _ = app.global_shortcut().unregister(sc);
         if app.global_shortcut().register(sc).is_err() {
             *lock_safe(&state.freeze_enabled) = false;
+            drop(_cfg_guard);
             let _ = set_screen_freeze_inner(&app, &state, false);
             persist_current_settings(&app, &state);
             let _ = app.emit("openscreen://state-changed", ());
@@ -150,11 +152,7 @@ pub(crate) fn set_panic_blackout(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> bool {
-    *lock_safe(&state.panic_blackout) = enabled;
-    state.invalidate_frame_caches();
-    let _ = app.emit("openscreen://panic-changed", enabled);
-    let _ = app.emit("openscreen://state-changed", ());
-    enabled
+    set_panic_blackout_inner(&app, &state, enabled)
 }
 
 #[tauri::command]
@@ -224,6 +222,12 @@ pub(crate) fn upsert_rule(
     mut rule: ProtectionRule,
 ) -> Vec<ProtectionRule> {
     rule.normalize();
+    if matches!(rule.category, RuleCategory::Ocr | RuleCategory::System)
+        || (rule.match_process.is_none() && rule.match_title_contains.is_none())
+    {
+        return lock_safe(&state.rules).clone();
+    }
+    let strategy = *lock_safe(&state.strategy);
     let updated = {
         let mut rules = lock_safe(&state.rules);
         if let Some(existing) = rules.iter_mut().find(|r| {
@@ -237,7 +241,18 @@ pub(crate) fn upsert_rule(
                     && r.category == rule.category
                     && r.match_title_contains == rule.match_title_contains)
         }) {
+            // Preserve the inactive strategy's flag so upserts from one strategy never
+            // silently clobber the user's selections in the other strategy.
+            let prev_enabled = existing.enabled;
+            let prev_allowlisted = existing.allowlisted;
             *existing = rule;
+            if existing.category == RuleCategory::App {
+                if strategy == ProtectionStrategy::Blacklist {
+                    existing.allowlisted = prev_allowlisted;
+                } else {
+                    existing.enabled = prev_enabled;
+                }
+            }
         } else {
             rules.push(rule);
         }
@@ -347,6 +362,8 @@ pub(crate) async fn capture_safe_frame(
                 }
             }
             let cache_clone = Arc::clone(&cache_arc);
+            let scene_gen_arc = Arc::clone(&state.scene_gen);
+            let captured_gen = scene_gen_arc.load(Ordering::Acquire);
             let encoded = tauri::async_runtime::spawn_blocking(move || {
                 let frame = capture::encode_bgra_to_preview_scaled(
                     &bgra,
@@ -356,12 +373,14 @@ pub(crate) async fn capture_safe_frame(
                     masked_regions,
                     latency_ms,
                 )?;
-                *lock_safe(&cache_clone) = Some(CachedFrame {
-                    captured_at: Instant::now(),
-                    max_width: target_w,
-                    source_seq: seq,
-                    frame: frame.clone(),
-                });
+                if scene_gen_arc.load(Ordering::Acquire) == captured_gen {
+                    *lock_safe(&cache_clone) = Some(CachedFrame {
+                        captured_at: Instant::now(),
+                        max_width: target_w,
+                        source_seq: seq,
+                        frame: frame.clone(),
+                    });
+                }
                 Some(frame)
             })
             .await
@@ -386,45 +405,48 @@ pub(crate) async fn capture_safe_frame(
     let taskbar_cache_arc = Arc::clone(&state.taskbar_cache);
     let fps_arc = Arc::clone(&state.fps_tracker);
     let latency_arc = Arc::clone(&state.last_latency_ms);
+    let scene_gen_arc = Arc::clone(&state.scene_gen);
+    let captured_gen = scene_gen_arc.load(Ordering::Acquire);
 
     let frame = tauri::async_runtime::spawn_blocking(move || {
         let taskbar_rect = win32_apps::get_taskbar_rect();
         let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
-        let any_taskbar_hide = hide_openscreen_taskbar
-            || strategy == ProtectionStrategy::Allowlist
-            || rules
-                .iter()
-                .any(|r| r.enabled && r.mode == RedactionMode::Hide);
+        let any_taskbar_hide = live
+            && (hide_openscreen_taskbar
+                || strategy == ProtectionStrategy::Allowlist
+                || rules
+                    .iter()
+                    .any(|r| r.enabled && r.mode == RedactionMode::Hide));
         let taskbar_buttons = lock_safe(&taskbar_cache_arc).get_or_refresh(any_taskbar_hide);
         let detected = win32_apps::enumerate_detected_apps(std::process::id());
-        let mut bg = lock_safe(&clean_bg_arc);
-        let req = capture::CaptureRequest {
-            rules: &rules,
-            detected_apps: &detected,
-            safe_screen_visible_rects: &safe_screen_visible,
-            taskbar_rect,
-            taskbar_clock_rect,
-            taskbar_buttons: &taskbar_buttons,
-            hide_openscreen_taskbar,
-            strategy,
-            cover_style,
-            hide_notifications,
-            drop_if_mid_capture_appearance: false,
-            capture_unredacted_local_max_width: 0,
-            live,
-            panic_blackout,
-            audience_view,
-            // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
-            max_width: if audience_view { 1280 } else { target_w },
+        let out = {
+            let mut bg = lock_safe(&clean_bg_arc);
+            let req = capture::CaptureRequest {
+                rules: &rules,
+                detected_apps: &detected,
+                safe_screen_visible_rects: &safe_screen_visible,
+                taskbar_rect,
+                taskbar_clock_rect,
+                taskbar_buttons: &taskbar_buttons,
+                hide_openscreen_taskbar,
+                strategy,
+                cover_style,
+                hide_notifications,
+                drop_if_mid_capture_appearance: false,
+                capture_unredacted_local_max_width: 0,
+                live,
+                panic_blackout,
+                audience_view,
+                // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
+                max_width: if audience_view { 1280 } else { target_w },
+            };
+            capture::capture_and_redact_with_frozen_state(&req, &mut bg)
         };
 
-        let out = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
-
         if let Some((f, _fs)) = out {
-            *lock_safe(&latency_arc) = f.latency_ms;
-
             let now = Instant::now();
-            {
+            if audience_view {
+                *lock_safe(&latency_arc) = f.latency_ms;
                 let mut tracker = lock_safe(&fps_arc);
                 if let Some(prev) = tracker.last_tick {
                     let dt = now.duration_since(prev).as_secs_f32();
@@ -440,12 +462,14 @@ pub(crate) async fn capture_safe_frame(
                 tracker.last_tick = Some(now);
             }
 
-            *lock_safe(&cache_arc) = Some(CachedFrame {
-                captured_at: now,
-                max_width: target_w,
-                source_seq: 0,
-                frame: f.clone(),
-            });
+            if scene_gen_arc.load(Ordering::Acquire) == captured_gen {
+                *lock_safe(&cache_arc) = Some(CachedFrame {
+                    captured_at: now,
+                    max_width: target_w,
+                    source_seq: 0,
+                    frame: f.clone(),
+                });
+            }
 
             Some(f)
         } else {
@@ -585,6 +609,8 @@ pub(crate) async fn capture_safe_frame_binary(
             }
         }
         let cache_clone = Arc::clone(&bin_cache_arc);
+        let scene_gen_arc = Arc::clone(&state.scene_gen);
+        let captured_gen = scene_gen_arc.load(Ordering::Acquire);
         let bytes = tauri::async_runtime::spawn_blocking(move || {
             let encoded = capture::encode_bgra_to_binary_preview(
                 &bgra,
@@ -595,7 +621,9 @@ pub(crate) async fn capture_safe_frame_binary(
                 latency_ms,
                 seq_u32,
             )?;
-            *lock_safe(&cache_clone) = Some((seq, target_w, encoded.clone()));
+            if scene_gen_arc.load(Ordering::Acquire) == captured_gen {
+                *lock_safe(&cache_clone) = Some((seq, target_w, encoded.clone()));
+            }
             Some(encoded)
         })
         .await
@@ -623,11 +651,12 @@ pub(crate) async fn capture_safe_frame_binary(
     let fallback = tauri::async_runtime::spawn_blocking(move || {
         let taskbar_rect = win32_apps::get_taskbar_rect();
         let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
-        let any_taskbar_hide = hide_openscreen_taskbar
-            || strategy == ProtectionStrategy::Allowlist
-            || rules
-                .iter()
-                .any(|r| r.enabled && r.mode == RedactionMode::Hide);
+        let any_taskbar_hide = live
+            && (hide_openscreen_taskbar
+                || strategy == ProtectionStrategy::Allowlist
+                || rules
+                    .iter()
+                    .any(|r| r.enabled && r.mode == RedactionMode::Hide));
         let taskbar_buttons = lock_safe(&taskbar_cache_arc).get_or_refresh(any_taskbar_hide);
         let detected = win32_apps::enumerate_detected_apps(std::process::id());
         let mut bg = lock_safe(&clean_bg_arc);
@@ -702,6 +731,7 @@ pub(crate) fn set_hide_notifications(
     enabled: bool,
 ) -> bool {
     *lock_safe(&state.hide_notifications) = enabled;
+    state.invalidate_clean_background();
     state.invalidate_frame_caches();
     persist_current_settings(&app, &state);
     let _ = app.emit("openscreen://state-changed", ());

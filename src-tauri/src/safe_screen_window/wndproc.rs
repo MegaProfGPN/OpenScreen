@@ -142,7 +142,13 @@ unsafe fn paint_frame_to_hdc_at(
         return;
     };
 
-    if frame.width <= 0 || frame.height <= 0 || frame.bgra.is_empty() {
+    let expected_len = (frame.width.max(0) as usize)
+        .checked_mul(frame.height.max(0) as usize)
+        .and_then(|n| n.checked_mul(4));
+    if frame.width <= 0
+        || frame.height <= 0
+        || expected_len.is_none_or(|len| frame.bgra.len() < len)
+    {
         return;
     }
 
@@ -509,6 +515,7 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                 if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
                     ctx.handle.open.store(false, Ordering::SeqCst);
                     ctx.handle.minimized.store(false, Ordering::SeqCst);
+                    ctx.handle.parked.store(false, Ordering::SeqCst);
                     ctx.handle.frame_pending.store(false, Ordering::SeqCst);
                     ctx.handle.hwnd.store(0, Ordering::SeqCst);
                     *ctx.handle

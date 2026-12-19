@@ -88,22 +88,38 @@ pub fn is_zoom_running() -> bool {
 /// Normalizes an executable filename (e.g. `WhatsApp.exe` -> `WhatsApp`, `Code.exe` -> `VS Code`)
 /// and picks a matching Tabler icon key.
 pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) {
-    let lower = exe_name.to_ascii_lowercase();
-    let title_lower = window_title.to_ascii_lowercase();
+    let lower = exe_name.trim().to_ascii_lowercase();
+    let title_lower = window_title.to_lowercase();
 
+    // Check explicit non-browser executable names BEFORE title keywords so e.g. Discord,
+    // Zoom, or VS Code viewing something titled "YouTube" or "WhatsApp" is never misclassified.
+    if lower.contains("whatsapp") {
+        return ("WhatsApp".into(), "whatsapp".into());
+    }
+    if lower.contains("discord") {
+        return ("Discord".into(), "discord".into());
+    }
+    if lower.contains("telegram") {
+        return ("Telegram".into(), "appWindow".into());
+    }
+    if is_zoom_process(&lower) {
+        return ("Zoom".into(), "zoom".into());
+    }
+    if lower.contains("code") || lower.contains("cursor") || lower.contains("windowsterminal") {
+        return ("VS Code".into(), "code".into());
+    }
+
+    // For browsers & UWP host (`ApplicationFrameHost.exe`), inspect web/UWP title hints.
     if title_lower.contains("youtube") {
         return ("YouTube".into(), "youtube".into());
     }
-    if lower.contains("whatsapp") || title_lower.contains("whatsapp") {
+    if title_lower.contains("whatsapp") {
         return ("WhatsApp".into(), "whatsapp".into());
     }
-    if lower.contains("discord") || title_lower.contains("discord") {
+    if title_lower.contains("discord") {
         return ("Discord".into(), "discord".into());
     }
-    if is_zoom_process(&lower)
-        || title_lower.contains("zoom workplace")
-        || title_lower.contains("zoom meeting")
-    {
+    if title_lower.contains("zoom workplace") || title_lower.contains("zoom meeting") {
         return ("Zoom".into(), "zoom".into());
     }
     if lower.contains("chrome")
@@ -121,9 +137,6 @@ pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) 
             "Firefox"
         };
         return (base.into(), "chrome".into());
-    }
-    if lower.contains("code") || lower.contains("cursor") || lower.contains("windowsterminal") {
-        return ("VS Code".into(), "code".into());
     }
 
     let stripped = exe_name
@@ -193,10 +206,20 @@ pub fn is_windows_notification_toast(app: &DetectedApp) -> bool {
     if app.rect.width > 540 || app.rect.height > 360 {
         return false;
     }
-    let title_lower = app.window_title.to_ascii_lowercase();
-    title_lower.contains("notification")
+    let title_lower = app.window_title.to_lowercase();
+    if title_lower.contains("notification")
         || title_lower.contains("toast")
         || title_lower == "windows shell experience host"
+    {
+        return true;
+    }
+    // Non-English Windows toast banners from `ShellExperienceHost.exe` have compact toast
+    // dimensions (~364x100..440x240) and non-empty localized titles (not Start/Action Center).
+    !title_lower.trim().is_empty()
+        && app.rect.width >= 200
+        && app.rect.width <= 460
+        && app.rect.height >= 60
+        && app.rect.height <= 280
 }
 
 mod affinity;

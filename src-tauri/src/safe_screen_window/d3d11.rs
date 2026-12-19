@@ -300,20 +300,20 @@ impl D3D11Presenter {
             .context
             .Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
             .is_err()
-            || mapped.pData.is_null()
         {
             return false;
         }
 
-        let src_stride = (fw * 4) as usize;
+        let src_stride = (fw as usize).saturating_mul(4);
         let dst_stride = mapped.RowPitch as usize;
+        let expected_src = src_stride.saturating_mul(fh as usize);
+        if mapped.pData.is_null() || dst_stride < src_stride || frame.bgra.len() < expected_src {
+            self.context.Unmap(staging, 0);
+            return false;
+        }
         let dst_base = mapped.pData.cast::<u8>();
         if dst_stride == src_stride {
-            std::ptr::copy_nonoverlapping(
-                frame.bgra.as_ptr(),
-                dst_base,
-                src_stride * (fh as usize),
-            );
+            std::ptr::copy_nonoverlapping(frame.bgra.as_ptr(), dst_base, expected_src);
         } else {
             for y in 0..(fh as usize) {
                 std::ptr::copy_nonoverlapping(

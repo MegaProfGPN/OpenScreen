@@ -139,9 +139,22 @@ impl WgcDesktopCapturer {
         use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
         use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
         use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-        use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+        use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        struct WinRtThreadGuard(bool);
+        impl Drop for WinRtThreadGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { RoUninitialize() };
+                }
+            }
+        }
+        thread_local! {
+            static WINRT_INIT: WinRtThreadGuard = WinRtThreadGuard(
+                unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() }
+            );
+        }
+        WINRT_INIT.with(|_| {});
 
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             return None;
@@ -348,7 +361,18 @@ impl WgcDesktopCapturer {
             return None;
         }
         let row_pitch = mapped.RowPitch as usize;
-        let total_bytes = row_pitch.saturating_mul(self.staging_h as usize);
+        let row_bytes = (self.staging_w as usize).checked_mul(4);
+        let total_bytes = row_bytes
+            .filter(|&rb| self.staging_h > 0 && row_pitch >= rb)
+            .and_then(|rb| {
+                (self.staging_h as usize - 1)
+                    .checked_mul(row_pitch)
+                    .and_then(|prefix| prefix.checked_add(rb))
+            });
+        let Some(total_bytes) = total_bytes else {
+            self.context.Unmap(read_tex, 0);
+            return None;
+        };
         let slice = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes);
         let bgra = if self.staging_w == out_w && self.staging_h == out_h {
             copy_bgra_strided_to_bgra(slice, out_w, out_h, row_pitch)
@@ -511,6 +535,17 @@ impl WgcDesktopCapturer {
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut desc);
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8X8_UNORM,
+        };
+        if !matches!(
+            desc.Format,
+            DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                | DXGI_FORMAT_B8G8R8X8_UNORM
+        ) {
+            return Err(());
+        }
         self.phys_w = desc.Width;
         self.phys_h = desc.Height;
 
@@ -536,10 +571,9 @@ impl WgcDesktopCapturer {
 
         let pre_apps: Vec<DetectedApp> = if let Some(hint) = pre_apps_hint {
             hint.to_vec()
-        } else if self
-            .last_post_at
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(45))
-        {
+        } else if self.last_post_at.is_some() {
+            // Always reuse the previous post-capture window snapshot as `pre_apps` even after
+            // >45ms idle so closing/minimizing a protected window never leaks 1 frame!
             self.last_post_apps.clone()
         } else {
             crate::win32_apps::enumerate_detected_apps(std::process::id())

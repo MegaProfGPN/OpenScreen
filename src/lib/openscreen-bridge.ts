@@ -236,7 +236,7 @@ export const openscreenBridge = {
     mockState.rules = mockState.rules.map((r) => {
       if (r.id !== id) return r;
       if (mockState.strategy === "allowlist" && r.category === "app") {
-        return { ...r, mode, allowlisted: true };
+        return { ...r, allowlisted: true };
       }
       return { ...r, mode, enabled: true };
     });
@@ -377,7 +377,7 @@ function slugifyId(input: string): string {
   return slug || `u-${fnv1a32(trimmed)}`;
 }
 
-function processMatchesKeyword(procLower: string, kwLower: string): boolean {
+export function processMatchesKeyword(procLower: string, kwLower: string): boolean {
   const stripSuffixes = (s: string) =>
     s
       .trim()
@@ -406,13 +406,59 @@ function processMatchesKeyword(procLower: string, kwLower: string): boolean {
 
 export function canonicalBrowserName(procLower: string): string {
   const stem = procLower.trim().replace(/\.exe$/i, "");
-  if (stem === "chrome") return "Chrome";
-  if (stem === "msedge") return "Edge";
-  if (stem === "brave") return "Brave";
-  if (stem === "firefox") return "Firefox";
-  if (stem === "opera") return "Opera";
-  if (stem === "vivaldi") return "Vivaldi";
-  return "Browser";
+  switch (stem) {
+    case "chrome":
+      return "Chrome";
+    case "msedge":
+      return "Edge";
+    case "brave":
+      return "Brave";
+    case "firefox":
+      return "Firefox";
+    case "opera":
+      return "Opera";
+    case "vivaldi":
+      return "Vivaldi";
+    case "arc":
+      return "Arc";
+    case "zen":
+      return "Zen";
+    case "waterfox":
+      return "Waterfox";
+    case "librewolf":
+      return "LibreWolf";
+    case "floorp":
+      return "Floorp";
+    case "chromium":
+      return "Chromium";
+    case "thorium":
+      return "Thorium";
+    case "yandex":
+      return "Yandex";
+    case "whale":
+      return "Whale";
+    case "iexplore":
+      return "Internet Explorer";
+    default:
+      return "Browser";
+  }
+}
+
+function classifyNonUwpProcessName(stem: string, fallbackDisplay: string): {
+  name: string;
+  iconKey: string;
+} {
+  if (stem === "whatsapp") return { name: "WhatsApp", iconKey: "whatsapp" };
+  if (stem === "discord") return { name: "Discord", iconKey: "discord" };
+  if (stem === "telegram") return { name: "Telegram", iconKey: "appWindow" };
+  if (stem === "zoom" || stem === "cpthost") return { name: "Zoom", iconKey: "zoom" };
+  if (stem === "code" || stem === "cursor" || stem === "windowsterminal") {
+    return { name: "VS Code", iconKey: "code" };
+  }
+  const friendly = stem
+    ? stem.charAt(0).toUpperCase() + stem.slice(1)
+    : fallbackDisplay || "Application";
+  return { name: friendly, iconKey: "appWindow" };
 }
 
 export function buildRuleForDetectedApp(
@@ -420,7 +466,7 @@ export function buildRuleForDetectedApp(
   mode: RedactionMode,
   options?: { enabled?: boolean; allowlisted?: boolean }
 ): ProtectionRule {
-  const procLower = app.processName.toLowerCase();
+  const procLower = app.processName.trim().toLowerCase();
   const browser = isBrowserApp(app);
   const isUwpHost = !browser && procLower === "applicationframehost.exe";
   const isRootProc = !browser && procLower.endsWith(".root.exe");
@@ -436,20 +482,30 @@ export function buildRuleForDetectedApp(
       stem === "discord" ||
       stem === "telegram" ||
       stem === "zoom");
-  const displayName = browser ? canonicalBrowserName(procLower) : app.displayName;
-  const slug = slugifyId(isUwpHost ? displayName : stem);
-  const titleKw = displayName.trim().toLowerCase();
+  const nonUwpClassified = classifyNonUwpProcessName(stem, app.displayName);
+  const displayName = browser
+    ? canonicalBrowserName(procLower)
+    : isUwpHost
+      ? app.displayName
+      : nonUwpClassified.name;
+  const iconKey = browser
+    ? "chrome"
+    : isUwpHost
+      ? app.iconKey
+      : nonUwpClassified.iconKey;
+  const slug = slugifyId(isUwpHost ? displayName : stem || displayName);
+  const titleKw = (isUwpHost ? displayName : stem).trim().toLowerCase();
 
   return {
     id: `app-${slug}`,
     name: displayName,
     shortName: displayName,
     sourceLabel: app.processName,
-    matchProcess: isUwpHost ? (titleKw || null) : stem,
-    matchTitleContains: isMultiProcessApp ? titleKw || stem : null,
+    matchProcess: isUwpHost ? titleKw || null : stem || null,
+    matchTitleContains: isMultiProcessApp ? titleKw || stem || null : null,
     matchAny: isMultiProcessApp,
     category: "app",
-    iconKey: browser ? "chrome" : app.iconKey,
+    iconKey,
     enabled: options?.enabled ?? true,
     allowlisted: options?.allowlisted ?? false,
     mode,
@@ -459,11 +515,21 @@ export function buildRuleForDetectedApp(
 
 const BROWSER_PROCESS_STEMS = new Set([
   "chrome",
-  "brave",
   "msedge",
+  "brave",
   "firefox",
   "opera",
   "vivaldi",
+  "arc",
+  "zen",
+  "waterfox",
+  "librewolf",
+  "floorp",
+  "chromium",
+  "thorium",
+  "yandex",
+  "whale",
+  "iexplore",
 ]);
 
 export function isBrowserApp(app: DetectedApp): boolean {
@@ -471,34 +537,43 @@ export function isBrowserApp(app: DetectedApp): boolean {
   return BROWSER_PROCESS_STEMS.has(stem);
 }
 
-const BROWSER_SUFFIX_RE =
-  /\s*[-–—]\s*(google chrome|brave|microsoft edge|mozilla firefox|opera|vivaldi)\s*$/i;
+const BROWSER_NAMES_PATTERN =
+  "(?:google chrome|brave|microsoft(?:\\u200b)? edge|mozilla firefox|opera|vivaldi|arc|zen(?: browser)?|waterfox|librewolf|floorp|chromium|thorium|yandex(?: browser)?|whale|internet explorer)";
+
+const BROWSER_SUFFIX_RE = new RegExp(
+  `(?:\\s+and\\s+\\d+\\s+more\\s+pages?)?(?:\\s*[-–—]\\s*[^-–—|]{1,24})?\\s*[-–—]\\s*${BROWSER_NAMES_PATTERN}(?:\\s*\\((?:incognito|inprivate|private)\\))?\\s*$`,
+  "i"
+);
+
+const BARE_BROWSER_NAME_RE = new RegExp(
+  `^${BROWSER_NAMES_PATTERN}(?:\\s*\\((?:incognito|inprivate|private)\\))?$`,
+  "i"
+);
 
 export function extractTabKeyword(windowTitle: string): string | null {
   const cleaned = windowTitle
+    .replace(/\u200B/g, "")
     .replace(BROWSER_SUFFIX_RE, "")
     .replace(/^\(\d+\)\s*/, "")
     .trim();
-  if (cleaned.length < 2) return null;
+  if (cleaned.length < 2 || BARE_BROWSER_NAME_RE.test(cleaned)) return null;
 
   // Prefer recognizable site/app suffix after " - " or " | " (e.g. "Lofi - YouTube" -> "YouTube")
   const segments = cleaned
     .split(/\s+[-–—|]\s+/)
     .map((s) => s.trim())
-    .filter((s) => s.length >= 2);
+    .filter((s) => s.length >= 2 && !BARE_BROWSER_NAME_RE.test(s));
   const candidate =
     segments.length >= 2 ? segments[segments.length - 1] : cleaned;
-  if (/^(new tab|untitled|about:blank)$/i.test(candidate)) return null;
-  return candidate.slice(0, 28);
-}
-
-function fnv1a32Hex(input: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < input.length; i += 1) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
+  if (
+    /^(new tab|untitled|about:blank|work|personal|profile \d+)$/i.test(
+      candidate
+    ) ||
+    BARE_BROWSER_NAME_RE.test(candidate)
+  ) {
+    return null;
   }
-  return hash.toString(16).padStart(8, "0");
+  return Array.from(candidate).slice(0, 28).join("");
 }
 
 export function buildTabRule(
@@ -507,9 +582,9 @@ export function buildTabRule(
 ): ProtectionRule {
   const label = keyword.trim();
   const normalized = label.toLowerCase();
-  const slug = slugifyId(label);
+  const slug = slugifyId(normalized);
   return {
-    id: `tab-${slug}-${fnv1a32Hex(normalized)}`,
+    id: `tab-${slug}-${fnv1a32(normalized)}`,
     name: label,
     shortName: label,
     sourceLabel: "Browser tab",
@@ -526,23 +601,29 @@ export function buildTabRule(
 }
 
 function matchesRuleIdentityBackend(app: DetectedApp, r: ProtectionRule): boolean {
-  const procLower = app.processName.toLowerCase();
+  const procLower = app.processName.trim().toLowerCase();
   const titleLower = app.windowTitle.toLowerCase();
   const browser = isBrowserApp(app);
 
-  if (r.category === "tab" && !r.matchProcess && !browser) {
+  const procKw = r.matchProcess?.trim().toLowerCase() || "";
+  const titleKw = r.matchTitleContains?.trim().toLowerCase() || "";
+
+  if (r.category === "tab" && !procKw && !browser) {
     return false;
   }
 
-  const pMatch = r.matchProcess
-    ? processMatchesKeyword(procLower, r.matchProcess.toLowerCase())
-    : null;
-  const tMatch = r.matchTitleContains
-    ? titleLower.includes(r.matchTitleContains.toLowerCase())
-    : null;
+  const pMatch = procKw ? processMatchesKeyword(procLower, procKw) : null;
+  const tMatch = titleKw ? titleLower.includes(titleKw) : null;
 
   if (pMatch !== null && tMatch !== null) {
-    return r.matchAny ? pMatch || tMatch : pMatch && tMatch;
+    if (r.matchAny) {
+      const allowTitleFallback =
+        r.category !== "app" ||
+        procLower === "applicationframehost.exe" ||
+        browser;
+      return pMatch || (allowTitleFallback && tMatch);
+    }
+    return pMatch && tMatch;
   }
   if (pMatch !== null) return pMatch;
   if (tMatch !== null) return tMatch;
@@ -558,6 +639,9 @@ export function resolveEffectiveAudienceModeForApp(
   rules: ProtectionRule[],
   strategy: ProtectionStrategy
 ): RedactionMode | null {
+  if (app.isMinimized || app.rect.width <= 0 || app.rect.height <= 0) {
+    return null;
+  }
   const tabRule = rules.find(
     (r) =>
       r.enabled &&
@@ -589,49 +673,58 @@ export function resolveEffectiveAudienceModeForApp(
 
 export function findAllMatchingRulesForApp(
   app: DetectedApp,
-  rules: ProtectionRule[]
+  rules: ProtectionRule[],
+  isAllowlist = false
 ): ProtectionRule[] {
-  const procLower = app.processName.toLowerCase();
+  const procLower = app.processName.trim().toLowerCase();
   const titleLower = app.windowTitle.toLowerCase();
   const browser = isBrowserApp(app);
 
-  const scored: { rule: ProtectionRule; pMatch: boolean }[] = [];
-  for (const r of rules) {
+  const scored: { rule: ProtectionRule; pMatch: boolean; index: number }[] = [];
+  for (let index = 0; index < rules.length; index += 1) {
+    const r = rules[index];
     if (r.category !== "app") continue;
-    const pMatch = r.matchProcess
-      ? processMatchesKeyword(procLower, r.matchProcess.toLowerCase())
-      : null;
+    const procKw = r.matchProcess?.trim().toLowerCase() || "";
+    const titleKw = r.matchTitleContains?.trim().toLowerCase() || "";
+    const pMatch = procKw ? processMatchesKeyword(procLower, procKw) : null;
     // Prevent web-tab title matches (e.g. WhatsApp Web / Discord Web / Zoom Web) from
     // hijacking a browser's own app row in the UI.
     if (browser && pMatch !== true) continue;
 
-    const tMatch = r.matchTitleContains
-      ? titleLower.includes(r.matchTitleContains.toLowerCase())
-      : null;
+    const tMatch = titleKw ? titleLower.includes(titleKw) : null;
 
     let matched = false;
     if (pMatch !== null && tMatch !== null) {
-      matched = r.matchAny ? pMatch || tMatch : pMatch && tMatch;
+      if (r.matchAny) {
+        const allowTitleFallback =
+          procLower === "applicationframehost.exe" || browser;
+        matched = pMatch || (allowTitleFallback && tMatch);
+      } else {
+        matched = pMatch && tMatch;
+      }
     } else if (pMatch !== null) {
       matched = pMatch;
     } else if (tMatch !== null) {
       matched = tMatch;
     }
     if (matched) {
-      scored.push({ rule: r, pMatch: pMatch === true });
+      scored.push({ rule: r, pMatch: pMatch === true, index });
     }
   }
 
   scored.sort((a, b) => {
+    const isActive = (r: ProtectionRule) =>
+      isAllowlist ? Boolean(r.allowlisted) : r.enabled;
     const score = (item: { rule: ProtectionRule; pMatch: boolean }) =>
       (item.pMatch ? 20 : 0) +
-      (item.rule.enabled ? 10 : 0) +
+      (isActive(item.rule) ? 10 : 0) +
       (item.rule.matchProcess && item.rule.matchTitleContains
         ? 4
         : item.rule.matchTitleContains
           ? 3
           : 1);
-    return score(b) - score(a);
+    const diff = score(b) - score(a);
+    return diff !== 0 ? diff : a.index - b.index;
   });
 
   return scored.map((s) => s.rule);
@@ -639,9 +732,10 @@ export function findAllMatchingRulesForApp(
 
 export function findMatchingRuleForApp(
   app: DetectedApp,
-  rules: ProtectionRule[]
+  rules: ProtectionRule[],
+  isAllowlist = false
 ): ProtectionRule | undefined {
-  return findAllMatchingRulesForApp(app, rules)[0];
+  return findAllMatchingRulesForApp(app, rules, isAllowlist)[0];
 }
 
 const MODIFIER_ONLY_KEYS = new Set(["Control", "Shift", "Alt", "Meta", "OS"]);

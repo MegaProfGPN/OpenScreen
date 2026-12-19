@@ -184,6 +184,22 @@ pub fn redact_raw_bgra_frame(
         None
     };
 
+    // Panic Blackout always takes top priority on the audience output — short-circuit BEFORE
+    // `drop_if_mid_capture_appearance` and BEFORE `CleanBackground` updates!
+    if req.audience_view && req.panic_blackout {
+        apply_blackout(&mut frame.bgra);
+        return Some(RedactedRawFrame {
+            bgra: frame.bgra,
+            width: frame.width,
+            height: frame.height,
+            phys_width: frame.phys_width,
+            phys_height: frame.phys_height,
+            masked_regions: 1,
+            latency_ms: started.elapsed().as_secs_f32() * 1000.0,
+            local_unredacted_bgra,
+        });
+    }
+
     // Use the exact slot-paired `(pre_apps, post_apps)` from DXGI double-buffering when available
     // (100% synchronized with `frame.bgra` even during rapid Alt-Tab multitasking!), or fall back
     // to immediate post-capture enumeration for the GDI path.
@@ -285,7 +301,8 @@ pub fn redact_raw_bgra_frame(
     }
     excluded_rects.extend_from_slice(&safe_screen_scaled);
     // Throttled 4 Hz background refresh avoids copying 3.7 MB every 8.3ms frame!
-    if req.audience_view && !protected_transitioned {
+    // Never update `CleanBackground` during Pass-Through (`!req.live`) where apps are unbracketed.
+    if req.live && req.audience_view && !protected_transitioned {
         clean_bg.update_outside_rects_throttled(
             &frame.bgra,
             frame.width,
@@ -300,12 +317,7 @@ pub fn redact_raw_bgra_frame(
 
     let mut masked_regions = 0usize;
 
-    // Panic Blackout always takes top priority on the audience output — even during Pass-Through
-    // (`live == false`) or Screen Freeze!
-    if req.audience_view && req.panic_blackout {
-        apply_blackout(&mut frame.bgra);
-        masked_regions = 1;
-    } else if req.live && req.audience_view {
+    if req.live && req.audience_view {
         for entry in &protected_entries {
             for &vrect in &entry.visible_rects {
                 match entry.mode {
@@ -355,7 +367,8 @@ pub fn redact_raw_bgra_frame(
                 .map(|btn| {
                     let hidden_by_rule = match req.strategy {
                         ProtectionStrategy::Blacklist => req.rules.iter().any(|r| {
-                            taskbar_button_matches_rule_with_apps(btn, r, req.detected_apps)
+                            r.category == RuleCategory::App
+                                && taskbar_button_matches_rule_with_apps(btn, r, &effective_apps)
                         }),
                         ProtectionStrategy::Allowlist => {
                             btn.is_app
@@ -369,7 +382,7 @@ pub fn redact_raw_bgra_frame(
                                     taskbar_button_matches_rule_with_apps(
                                         btn,
                                         &probe,
-                                        req.detected_apps,
+                                        &effective_apps,
                                     )
                                 })
                         }

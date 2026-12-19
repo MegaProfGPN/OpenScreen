@@ -524,3 +524,54 @@ fn test_deduplicate_taskbar_buttons_preserves_vertical_and_multirow_buttons() {
     assert_eq!(deduped[0].name, "Chrome");
     assert_eq!(deduped[1].name, "Discord");
 }
+
+#[test]
+fn test_deduplicate_taskbar_buttons_prefers_appid_over_higher_inner_child() {
+    let inner_badge = TaskbarAppButton {
+        name: "Close".into(),
+        automation_id: "".into(),
+        rect: WindowRect {
+            x: 102,
+            y: 1030, // 2px higher than parent button!
+            width: 24,
+            height: 24,
+        },
+        is_app: true,
+    };
+    let discord_btn = TaskbarAppButton {
+        name: "Discord - 1 running window".into(),
+        automation_id: "Appid: com.squirrel.Discord.Discord".into(),
+        rect: WindowRect {
+            x: 100,
+            y: 1032,
+            width: 44,
+            height: 48,
+        },
+        is_app: true,
+    };
+
+    let deduped = super::taskbar::deduplicate_taskbar_buttons(vec![inner_badge, discord_btn]);
+    assert_eq!(deduped.len(), 1);
+    assert_eq!(
+        deduped[0].automation_id,
+        "Appid: com.squirrel.Discord.Discord"
+    );
+    assert_eq!(deduped[0].rect.width, 44);
+}
+
+#[test]
+fn test_classify_process_checks_exe_before_title_keywords() {
+    assert_eq!(
+        classify_process("Discord.exe", "YouTube Watch Together - Discord"),
+        ("Discord".into(), "discord".into())
+    );
+    assert_eq!(
+        classify_process("Code.exe", "whatsapp-bot.ts - Visual Studio Code"),
+        ("VS Code".into(), "code".into())
+    );
+    // Browser still classifies YouTube tab cleanly
+    assert_eq!(
+        classify_process("chrome.exe", "Lofi Beats - YouTube - Google Chrome"),
+        ("YouTube".into(), "youtube".into())
+    );
+}

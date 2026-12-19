@@ -10,7 +10,7 @@ use std::time::Duration;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "openscreen";
-pub const SERVER_VERSION: &str = "5.0.10";
+pub const SERVER_VERSION: &str = "5.0.11";
 
 #[derive(Debug, Serialize)]
 pub struct JsonRpcResponse {
@@ -426,7 +426,10 @@ fn execute_stdio_tool(name: &str, args: &Value) -> Result<Value, String> {
             Err(_) => {
                 let apps: Vec<_> = enumerate_detected_apps(std::process::id())
                     .into_iter()
-                    .filter(|app| !is_windows_notification_toast(app))
+                    .filter(|app| {
+                        !is_windows_notification_toast(app)
+                            && !app.process_name.eq_ignore_ascii_case("openscreen.exe")
+                    })
                     .collect();
                 Ok(json!(apps))
             }

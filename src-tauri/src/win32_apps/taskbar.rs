@@ -173,8 +173,10 @@ fn normalize_taskbar_spaces(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = true;
     for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
             prev_space = false;
         } else if !prev_space {
             out.push(' ');
@@ -191,8 +193,8 @@ fn normalize_taskbar_spaces(s: &str) -> String {
 /// all normalize to `"bitterai"`.
 fn normalize_taskbar_compact(s: &str) -> String {
     s.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
         .collect()
 }
 
@@ -205,7 +207,7 @@ fn taskbar_haystack_matches_keyword(
     id_compact: &str,
     keyword: &str,
 ) -> bool {
-    let kw = keyword.trim().to_ascii_lowercase();
+    let kw = keyword.trim().to_lowercase();
     if kw.len() < 2 {
         return false;
     }
@@ -471,12 +473,19 @@ pub fn enumerate_taskbar_app_buttons() -> Vec<TaskbarAppButton> {
                 "start" | "search" | "type here to search" | "task view" | "copilot"
             ) || auto_lower == "startbutton"
                 || auto_lower == "searchbutton"
-                || auto_lower == "taskviewbutton";
+                || auto_lower == "taskviewbutton"
+                || auto_lower.contains("copilot")
+                || auto_lower.contains("start")
+                || auto_lower.contains("search");
 
             let is_win11_app_btn =
                 auto_lower.starts_with("appid:") || class_name.contains("TaskListButton");
 
-            let is_app = !is_structural_cluster_btn && (is_win11_app_btn || !name_lower.is_empty());
+            // On non-English Windows, only classify as an app button when it carries an
+            // explicit `Appid:`/`TaskListButton` marker or isn't a system shell button ID.
+            let is_app = !is_structural_cluster_btn
+                && (is_win11_app_btn
+                    || (!name_lower.is_empty() && !auto_lower.ends_with("button")));
 
             buttons.push(TaskbarAppButton {
                 name,
@@ -500,7 +509,18 @@ pub fn enumerate_taskbar_app_buttons() -> Vec<TaskbarAppButton> {
 pub(crate) fn deduplicate_taskbar_buttons(
     mut buttons: Vec<TaskbarAppButton>,
 ) -> Vec<TaskbarAppButton> {
-    buttons.sort_by_key(|b| (b.rect.y, b.rect.x, -(b.rect.width * b.rect.height)));
+    // Sort by explicit `Appid:` priority, then largest area first, so inner UIA child badges
+    // never overwrite the outer real `TaskListButton` even if positioned 1-2px higher.
+    buttons.sort_by_key(|b| {
+        let has_appid = b.automation_id.to_ascii_lowercase().starts_with("appid:");
+        (
+            !has_appid,
+            !b.is_app,
+            -(b.rect.width.saturating_mul(b.rect.height)),
+            b.rect.y,
+            b.rect.x,
+        )
+    });
     let mut deduped: Vec<TaskbarAppButton> = Vec::with_capacity(buttons.len());
     for btn in buttons {
         let mut merged = false;
@@ -512,7 +532,12 @@ pub(crate) fn deduplicate_taskbar_buttons(
             let min_w = prev.rect.width.min(btn.rect.width).max(1);
             let min_h = prev.rect.height.min(btn.rect.height).max(1);
             if overlap_x > 0 && overlap_y > 0 && overlap_x * 2 > min_w && overlap_y * 2 > min_h {
-                if btn.is_app && !prev.is_app {
+                let prev_has_appid = prev
+                    .automation_id
+                    .to_ascii_lowercase()
+                    .starts_with("appid:");
+                let btn_has_appid = btn.automation_id.to_ascii_lowercase().starts_with("appid:");
+                if (btn_has_appid && !prev_has_appid) || (btn.is_app && !prev.is_app) {
                     *prev = btn.clone();
                 }
                 merged = true;

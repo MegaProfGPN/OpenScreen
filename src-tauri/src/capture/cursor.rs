@@ -92,10 +92,18 @@ unsafe fn render_cursor_sprite(
         return None;
     }
 
-    let byte_len = (dim * dim * 4) as usize;
+    let byte_len = (dim as usize) * (dim as usize) * 4;
     let mem_dc = CreateCompatibleDC(screen_dc);
+    if mem_dc.is_invalid() {
+        let _ = ReleaseDC(None, screen_dc);
+        return None;
+    }
     let bmp = CreateCompatibleBitmap(screen_dc, dim, dim);
-    let old = SelectObject(mem_dc, bmp);
+    if bmp.is_invalid() {
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        return None;
+    }
 
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -110,9 +118,10 @@ unsafe fn render_cursor_sprite(
         ..Default::default()
     };
 
-    // Dual-pass black + white background render extracts exact premultiplied alpha AND XOR masks
+    // Dual-pass black + white background render extracts exact premultiplied alpha AND XOR masks.
+    // Win32 requires `bmp` NOT to be selected into any DC during SetDIBits / GetDIBits.
     let mut on_black = vec![0u8; byte_len];
-    let _ = SetDIBits(
+    let set_black = SetDIBits(
         mem_dc,
         bmp,
         0,
@@ -121,8 +130,10 @@ unsafe fn render_cursor_sprite(
         &bmi,
         DIB_RGB_COLORS,
     );
-    let _ = DrawIconEx(mem_dc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL);
-    let _ = GetDIBits(
+    let old = SelectObject(mem_dc, bmp);
+    let draw_black = DrawIconEx(mem_dc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL).is_ok();
+    SelectObject(mem_dc, old);
+    let get_black = GetDIBits(
         mem_dc,
         bmp,
         0,
@@ -133,7 +144,7 @@ unsafe fn render_cursor_sprite(
     );
 
     let mut on_white = vec![255u8; byte_len];
-    let _ = SetDIBits(
+    let set_white = SetDIBits(
         mem_dc,
         bmp,
         0,
@@ -142,8 +153,10 @@ unsafe fn render_cursor_sprite(
         &bmi,
         DIB_RGB_COLORS,
     );
-    let _ = DrawIconEx(mem_dc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL);
-    let _ = GetDIBits(
+    let old2 = SelectObject(mem_dc, bmp);
+    let draw_white = DrawIconEx(mem_dc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL).is_ok();
+    SelectObject(mem_dc, old2);
+    let get_white = GetDIBits(
         mem_dc,
         bmp,
         0,
@@ -153,10 +166,19 @@ unsafe fn render_cursor_sprite(
         DIB_RGB_COLORS,
     );
 
-    SelectObject(mem_dc, old);
     let _ = DeleteObject(bmp);
     let _ = DeleteDC(mem_dc);
     let _ = ReleaseDC(None, screen_dc);
+
+    if set_black == 0
+        || set_white == 0
+        || !draw_black
+        || !draw_white
+        || get_black != dim
+        || get_white != dim
+    {
+        return None;
+    }
 
     let count = (dim * dim) as usize;
     let mut pixels = Vec::with_capacity(count);

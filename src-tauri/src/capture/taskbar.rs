@@ -69,6 +69,12 @@ pub fn compact_taskbar_icons(
     if !buttons.iter().any(|&(_, hidden)| hidden) {
         return;
     }
+    let expected_len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || rgba.len() < expected_len {
+        return;
+    }
 
     let tb_valid = taskbar_rect.filter(WindowRect::is_valid);
     let is_vertical = tb_valid.is_some_and(|tb| tb.height > tb.width);
@@ -312,153 +318,195 @@ fn compact_taskbar_icons_vertical(
     let fh = height as i32;
     let stride = width as usize;
 
+    // Group buttons into vertical column bands first so multi-column vertical taskbars compact
+    // each column independently without overwriting adjacent columns.
     let mut valid_buttons: Vec<(WindowRect, bool)> = buttons
         .iter()
         .copied()
         .filter(|(r, _)| r.is_valid())
         .collect();
-    valid_buttons.sort_by_key(|(r, _)| (r.y, r.x));
+    valid_buttons.sort_by_key(|(r, _)| (r.x, r.y));
 
-    // Partition sorted buttons into contiguous vertical clusters (gap <= 24px)
-    let mut clusters: Vec<Vec<(WindowRect, bool)>> = Vec::new();
-    for (rect, hidden) in valid_buttons {
-        let join_prev = clusters
-            .last()
-            .and_then(|c| c.last())
-            .is_some_and(|(p, _)| rect.y - (p.y + p.height) <= 24);
-        if join_prev {
-            if let Some(last) = clusters.last_mut() {
-                last.push((rect, hidden));
-            }
+    let mut col_bands: Vec<Vec<(WindowRect, bool)>> = Vec::new();
+    for item in valid_buttons {
+        let (rect, _) = item;
+        let cx = rect.x + rect.width / 2;
+        if let Some(band) = col_bands.iter_mut().find(|band| {
+            let x0 = band.iter().map(|(r, _)| r.x).min().unwrap_or(0);
+            let x1 = band.iter().map(|(r, _)| r.x + r.width).max().unwrap_or(0);
+            cx >= x0 && cx <= x1
+        }) {
+            band.push(item);
         } else {
-            clusters.push(vec![(rect, hidden)]);
+            col_bands.push(vec![item]);
         }
     }
+    let is_multi_col = col_bands.len() > 1;
 
-    for cluster in clusters {
-        if !cluster.iter().any(|&(_, hidden)| hidden) {
+    for mut band in col_bands {
+        if !band.iter().any(|&(_, hidden)| hidden) {
             continue;
         }
-        let cy0 = cluster
-            .iter()
-            .map(|(r, _)| r.y)
-            .min()
-            .unwrap_or(0)
-            .clamp(0, fh) as usize;
-        let cy1 = cluster
-            .iter()
-            .map(|(r, _)| r.y + r.height)
-            .max()
-            .unwrap_or(0)
-            .clamp(0, fh) as usize;
-        if cy1 <= cy0 {
-            continue;
-        }
+        band.sort_by_key(|(r, _)| r.y);
 
-        let (tb_x0, tb_x1) = match tb_valid {
-            Some(tb) => (
-                tb.x.clamp(0, fw) as usize,
-                (tb.x + tb.width).clamp(0, fw) as usize,
-            ),
-            None => (
-                cluster
-                    .iter()
-                    .map(|(r, _)| r.x)
-                    .min()
-                    .unwrap_or(0)
-                    .clamp(0, fw) as usize,
-                cluster
-                    .iter()
-                    .map(|(r, _)| r.x + r.width)
-                    .max()
-                    .unwrap_or(0)
-                    .clamp(0, fw) as usize,
-            ),
-        };
-        let band_w = tb_x1.saturating_sub(tb_x0);
-        let cluster_h = cy1 - cy0;
-        if band_w == 0 || cluster_h == 0 {
-            continue;
-        }
-
-        let mut scratch = vec![0u8; band_w * cluster_h * 4];
-        for row in 0..cluster_h {
-            let src_start = ((cy0 + row) * stride + tb_x0) * 4;
-            let dst_start = row * band_w * 4;
-            scratch[dst_start..dst_start + band_w * 4]
-                .copy_from_slice(&rgba[src_start..src_start + band_w * 4]);
-        }
-
-        let max_y = height.saturating_sub(1) as usize;
-        let mid_x = (tb_x0 + band_w / 2).min(width.saturating_sub(1) as usize);
-        let left_x = tb_x0.min(width.saturating_sub(1) as usize);
-        let sample_pts = [
-            (mid_x, cy0.saturating_sub(3)),
-            (left_x, cy0.saturating_sub(8)),
-            (mid_x, cy0.saturating_sub(14)),
-            (mid_x, (cy1 + 2).min(max_y)),
-            (left_x, (cy1 + 7).min(max_y)),
-            (mid_x, (cy1 + 13).min(max_y)),
-        ];
-        let bg = sample_median_bg(rgba, stride, &sample_pts);
-
-        for y in cy0..cy1 {
-            for x in tb_x0..tb_x1 {
-                let idx = (y * stride + x) * 4;
-                rgba[idx..idx + 4].copy_from_slice(&bg);
+        // Partition sorted column buttons into contiguous vertical clusters (gap <= 24px)
+        let mut clusters: Vec<Vec<(WindowRect, bool)>> = Vec::new();
+        for (rect, hidden) in band {
+            let join_prev = clusters
+                .last()
+                .and_then(|c| c.last())
+                .is_some_and(|(p, _)| rect.y - (p.y + p.height) <= 24);
+            if join_prev {
+                if let Some(last) = clusters.last_mut() {
+                    last.push((rect, hidden));
+                }
+            } else {
+                clusters.push(vec![(rect, hidden)]);
             }
         }
 
-        let kept: Vec<WindowRect> = cluster
-            .iter()
-            .filter_map(|&(r, hidden)| (!hidden).then_some(r))
-            .collect();
-        if kept.is_empty() {
-            continue;
-        }
-
-        let mut gaps: Vec<usize> = cluster
-            .windows(2)
-            .filter_map(|w| {
-                let g = w[1].0.y - (w[0].0.y + w[0].0.height);
-                (g >= 0).then_some((g as usize).min(12))
-            })
-            .collect();
-        let std_gap = if gaps.is_empty() {
-            0
-        } else {
-            gaps.sort_unstable();
-            gaps[gaps.len() / 2]
-        };
-
-        let kept_heights: Vec<usize> = kept
-            .iter()
-            .map(|r| {
-                let by0 = r.y.clamp(0, fh) as usize;
-                let by1 = (r.y + r.height).clamp(0, fh) as usize;
-                by1.saturating_sub(by0)
-            })
-            .collect();
-
-        let mut dst_y = cy0;
-        for (btn, bh) in kept.iter().zip(kept_heights.iter().copied()) {
-            if bh == 0 {
+        for cluster in clusters {
+            if !cluster.iter().any(|&(_, hidden)| hidden) {
                 continue;
             }
-            let src_rel_y = (btn.y.clamp(0, fh) as usize).saturating_sub(cy0);
-            let copy_h = bh
-                .min(cluster_h.saturating_sub(src_rel_y))
-                .min((height as usize).saturating_sub(dst_y));
-            if copy_h == 0 {
-                break;
+            let cy0 = cluster
+                .iter()
+                .map(|(r, _)| r.y)
+                .min()
+                .unwrap_or(0)
+                .clamp(0, fh) as usize;
+            let cy1 = cluster
+                .iter()
+                .map(|(r, _)| r.y + r.height)
+                .max()
+                .unwrap_or(0)
+                .clamp(0, fh) as usize;
+            if cy1 <= cy0 {
+                continue;
             }
-            for row in 0..copy_h {
-                let s_off = (src_rel_y + row) * band_w * 4;
-                let d_off = ((dst_y + row) * stride + tb_x0) * 4;
-                rgba[d_off..d_off + band_w * 4]
-                    .copy_from_slice(&scratch[s_off..s_off + band_w * 4]);
+
+            let (tb_x0, tb_x1) = if !is_multi_col {
+                match tb_valid {
+                    Some(tb) => (
+                        tb.x.clamp(0, fw) as usize,
+                        (tb.x + tb.width).clamp(0, fw) as usize,
+                    ),
+                    None => (
+                        cluster
+                            .iter()
+                            .map(|(r, _)| r.x)
+                            .min()
+                            .unwrap_or(0)
+                            .clamp(0, fw) as usize,
+                        cluster
+                            .iter()
+                            .map(|(r, _)| r.x + r.width)
+                            .max()
+                            .unwrap_or(0)
+                            .clamp(0, fw) as usize,
+                    ),
+                }
+            } else {
+                (
+                    cluster
+                        .iter()
+                        .map(|(r, _)| r.x)
+                        .min()
+                        .unwrap_or(0)
+                        .clamp(0, fw) as usize,
+                    cluster
+                        .iter()
+                        .map(|(r, _)| r.x + r.width)
+                        .max()
+                        .unwrap_or(0)
+                        .clamp(0, fw) as usize,
+                )
+            };
+            let band_w = tb_x1.saturating_sub(tb_x0);
+            let cluster_h = cy1 - cy0;
+            if band_w == 0 || cluster_h == 0 {
+                continue;
             }
-            dst_y = dst_y.saturating_add(bh + std_gap);
+
+            let mut scratch = vec![0u8; band_w * cluster_h * 4];
+            for row in 0..cluster_h {
+                let src_start = ((cy0 + row) * stride + tb_x0) * 4;
+                let dst_start = row * band_w * 4;
+                scratch[dst_start..dst_start + band_w * 4]
+                    .copy_from_slice(&rgba[src_start..src_start + band_w * 4]);
+            }
+
+            let max_y = height.saturating_sub(1) as usize;
+            let mid_x = (tb_x0 + band_w / 2).min(width.saturating_sub(1) as usize);
+            let left_x = tb_x0.min(width.saturating_sub(1) as usize);
+            let sample_pts = [
+                (mid_x, cy0.saturating_sub(3)),
+                (left_x, cy0.saturating_sub(8)),
+                (mid_x, cy0.saturating_sub(14)),
+                (mid_x, (cy1 + 2).min(max_y)),
+                (left_x, (cy1 + 7).min(max_y)),
+                (mid_x, (cy1 + 13).min(max_y)),
+            ];
+            let bg = sample_median_bg(rgba, stride, &sample_pts);
+
+            for y in cy0..cy1 {
+                for x in tb_x0..tb_x1 {
+                    let idx = (y * stride + x) * 4;
+                    rgba[idx..idx + 4].copy_from_slice(&bg);
+                }
+            }
+
+            let kept: Vec<WindowRect> = cluster
+                .iter()
+                .filter_map(|&(r, hidden)| (!hidden).then_some(r))
+                .collect();
+            if kept.is_empty() {
+                continue;
+            }
+
+            let mut gaps: Vec<usize> = cluster
+                .windows(2)
+                .filter_map(|w| {
+                    let g = w[1].0.y - (w[0].0.y + w[0].0.height);
+                    (g >= 0).then_some((g as usize).min(12))
+                })
+                .collect();
+            let std_gap = if gaps.is_empty() {
+                0
+            } else {
+                gaps.sort_unstable();
+                gaps[gaps.len() / 2]
+            };
+
+            let kept_heights: Vec<usize> = kept
+                .iter()
+                .map(|r| {
+                    let by0 = r.y.clamp(0, fh) as usize;
+                    let by1 = (r.y + r.height).clamp(0, fh) as usize;
+                    by1.saturating_sub(by0)
+                })
+                .collect();
+
+            let mut dst_y = cy0;
+            for (btn, bh) in kept.iter().zip(kept_heights.iter().copied()) {
+                if bh == 0 {
+                    continue;
+                }
+                let src_rel_y = (btn.y.clamp(0, fh) as usize).saturating_sub(cy0);
+                let copy_h = bh
+                    .min(cluster_h.saturating_sub(src_rel_y))
+                    .min((height as usize).saturating_sub(dst_y));
+                if copy_h == 0 {
+                    break;
+                }
+                for row in 0..copy_h {
+                    let s_off = (src_rel_y + row) * band_w * 4;
+                    let d_off = ((dst_y + row) * stride + tb_x0) * 4;
+                    rgba[d_off..d_off + band_w * 4]
+                        .copy_from_slice(&scratch[s_off..s_off + band_w * 4]);
+                }
+                dst_y = dst_y.saturating_add(bh + std_gap);
+            }
         }
     }
 }

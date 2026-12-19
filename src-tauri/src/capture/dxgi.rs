@@ -58,7 +58,16 @@ pub(crate) fn rotate_bgra_strided(
     let sh = src_h as usize;
     let dw = dst_w as usize;
     let dh = dst_h as usize;
-    let mut dst = vec![0u8; dw * dh * 4];
+    let Some(row_bytes) = sw.checked_mul(4) else {
+        return (Vec::new(), 0, 0);
+    };
+    if sw == 0 || sh == 0 || row_pitch < row_bytes {
+        return (Vec::new(), 0, 0);
+    }
+    let Some(dst_len) = dw.checked_mul(dh).and_then(|n| n.checked_mul(4)) else {
+        return (Vec::new(), 0, 0);
+    };
+    let mut dst = vec![0u8; dst_len];
     for dy in 0..dh {
         for dx in 0..dw {
             let (sx, sy) = match rotation {
@@ -378,7 +387,18 @@ impl DxgiDesktopCapturer {
             return None;
         }
         let row_pitch = mapped.RowPitch as usize;
-        let total_bytes = row_pitch.saturating_mul(self.staging_h as usize);
+        let row_bytes = (self.staging_w as usize).checked_mul(4);
+        let total_bytes = row_bytes
+            .filter(|&rb| self.staging_h > 0 && row_pitch >= rb)
+            .and_then(|rb| {
+                (self.staging_h as usize - 1)
+                    .checked_mul(row_pitch)
+                    .and_then(|prefix| prefix.checked_add(rb))
+            });
+        let Some(total_bytes) = total_bytes else {
+            self.context.Unmap(read_tex, 0);
+            return None;
+        };
         let slice = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes);
         let bgra = if self.rotation != DisplayRotation::Identity {
             let (upright, uw, uh) = rotate_bgra_strided(
@@ -501,6 +521,16 @@ impl DxgiDesktopCapturer {
                     {
                         return Ok(None);
                     }
+                    let paired = if scene_gen != self.last_scene_gen || heartbeat_due {
+                        let latest = crate::win32_apps::enumerate_detected_apps(std::process::id());
+                        let p = (self.last_post_apps.clone(), latest.clone());
+                        self.last_post_apps = latest;
+                        self.last_post_at = Some(Instant::now());
+                        self.last_paired_apps = p.clone();
+                        p
+                    } else {
+                        self.last_paired_apps.clone()
+                    };
                     self.last_cursor = cur;
                     self.last_scene_gen = scene_gen;
                     self.last_emit_at = Some(Instant::now());
@@ -511,7 +541,7 @@ impl DxgiDesktopCapturer {
                         phys_width: self.phys_w,
                         phys_height: self.phys_h,
                         work_started: Instant::now(),
-                        paired_apps: Some(self.last_paired_apps.clone()),
+                        paired_apps: Some(paired),
                     }));
                 }
 
@@ -526,6 +556,19 @@ impl DxgiDesktopCapturer {
                 };
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+                    DXGI_FORMAT_B8G8R8X8_UNORM,
+                };
+                if !matches!(
+                    desc.Format,
+                    DXGI_FORMAT_B8G8R8A8_UNORM
+                        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                        | DXGI_FORMAT_B8G8R8X8_UNORM
+                ) {
+                    let _ = self.dupl.ReleaseFrame();
+                    return Err(false);
+                }
                 let (upright_w, upright_h) = self.rotation.upright_dims(desc.Width, desc.Height);
                 self.phys_w = upright_w;
                 self.phys_h = upright_h;
@@ -554,10 +597,9 @@ impl DxgiDesktopCapturer {
 
                 let pre_apps: Vec<DetectedApp> = if let Some(hint) = pre_apps_hint {
                     hint.to_vec()
-                } else if self
-                    .last_post_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(45))
-                {
+                } else if self.last_post_at.is_some() {
+                    // Always reuse the previous post-capture snapshot as `pre_apps` even after
+                    // >45ms idle so closing/minimizing a protected window never leaks 1 frame!
                     self.last_post_apps.clone()
                 } else {
                     crate::win32_apps::enumerate_detected_apps(std::process::id())

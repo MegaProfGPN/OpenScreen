@@ -57,7 +57,8 @@ export function appIdentityKey(app: DetectedApp): string {
     stem === "cpthost" ||
     stem === "zoom" ||
     stem === "whatsapp" ||
-    stem === "discord"
+    stem === "discord" ||
+    stem === "telegram"
   ) {
     return `app:${stem === "cpthost" ? "zoom" : stem === "applicationframehost" ? app.displayName.toLowerCase() : stem}`;
   }
@@ -95,6 +96,16 @@ export function useOpenScreenState() {
   const snapshotEpochRef = useRef(0);
   const pollInFlightRef = useRef(false);
   const togglingAppsRef = useRef<Set<string>>(new Set());
+  const pendingActionRef = useRef<Set<string>>(new Set());
+  const refreshTimeoutRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimeoutRef.current !== undefined) {
+        window.clearTimeout(refreshTimeoutRef.current);
+      }
+    };
+  }, []);
 
   const handleTogglePreviewExpand = useCallback(() => {
     setRecordingFreezeKey(false);
@@ -138,22 +149,28 @@ export function useOpenScreenState() {
 
     const unlistenPromises = [
       openscreenBridge.onPanicChanged((enabled) => {
-        snapshotEpochRef.current += 1;
-        setSnapshot((prev) =>
-          prev ? { ...prev, panicBlackout: enabled } : prev
-        );
+        if (!active) return;
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          snapshotEpochRef.current += 1;
+          return { ...prev, panicBlackout: enabled };
+        });
       }),
       openscreenBridge.onBypassChanged((enabled) => {
-        snapshotEpochRef.current += 1;
-        setSnapshot((prev) =>
-          prev ? { ...prev, captureBypassEnabled: enabled } : prev
-        );
+        if (!active) return;
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          snapshotEpochRef.current += 1;
+          return { ...prev, captureBypassEnabled: enabled };
+        });
       }),
       openscreenBridge.onFreezeChanged((frozen) => {
-        snapshotEpochRef.current += 1;
-        setSnapshot((prev) =>
-          prev ? { ...prev, screenFrozen: frozen } : prev
-        );
+        if (!active) return;
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          snapshotEpochRef.current += 1;
+          return { ...prev, screenFrozen: frozen };
+        });
       }),
       openscreenBridge.onStateChanged(() => {
         const epoch = ++snapshotEpochRef.current;
@@ -225,6 +242,7 @@ export function useOpenScreenState() {
   useEffect(() => {
     if (!recordingFreezeKey) return;
 
+    let cancelled = false;
     let submitting = false;
     void openscreenBridge.setFreezeRecording(true).catch(() => {});
 
@@ -232,7 +250,7 @@ export function useOpenScreenState() {
       e.preventDefault();
       e.stopPropagation();
 
-      if (e.repeat || submitting) return;
+      if (e.repeat || submitting || cancelled) return;
 
       if (e.key === "Escape") {
         setRecordingFreezeKey(false);
@@ -244,17 +262,21 @@ export function useOpenScreenState() {
       if (!candidate) return;
 
       submitting = true;
-      snapshotEpochRef.current += 1;
+      const myEpoch = ++snapshotEpochRef.current;
       openscreenBridge
         .setFreezeShortcut(candidate)
         .then((canonical) => {
-          setSnapshot((prev) =>
-            prev ? { ...prev, freezeShortcut: canonical } : prev
-          );
+          if (cancelled) return;
+          if (snapshotEpochRef.current === myEpoch) {
+            setSnapshot((prev) =>
+              prev ? { ...prev, freezeShortcut: canonical } : prev
+            );
+          }
           setFreezeError(null);
           setRecordingFreezeKey(false);
         })
         .catch((err) => {
+          if (cancelled) return;
           const msg =
             err instanceof Error
               ? err.message
@@ -270,10 +292,12 @@ export function useOpenScreenState() {
     };
 
     const cancelRecording = () => {
-      setRecordingFreezeKey(false);
+      if (!submitting) {
+        setRecordingFreezeKey(false);
+      }
     };
     const onVisibilityChange = () => {
-      if (document.visibilityState !== "visible") {
+      if (document.visibilityState !== "visible" && !submitting) {
         setRecordingFreezeKey(false);
       }
     };
@@ -282,6 +306,7 @@ export function useOpenScreenState() {
     window.addEventListener("blur", cancelRecording);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      cancelled = true;
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("blur", cancelRecording);
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -298,8 +323,14 @@ export function useOpenScreenState() {
     if (!snapshot) return 0;
     const isAllowlist = snapshot.strategy === "allowlist";
     return runningApps.filter((app) => {
-      const rule = findMatchingRuleForApp(app, snapshot.rules);
-      return isAllowlist ? Boolean(rule?.allowlisted) : Boolean(rule?.enabled);
+      const matches = findAllMatchingRulesForApp(
+        app,
+        snapshot.rules,
+        isAllowlist
+      );
+      return isAllowlist
+        ? matches.some((r) => Boolean(r.allowlisted))
+        : matches.some((r) => r.enabled);
     }).length;
   }, [runningApps, snapshot]);
 
@@ -310,18 +341,20 @@ export function useOpenScreenState() {
   );
 
   const handleToggleLive = async (next: boolean) => {
-    snapshotEpochRef.current += 1;
+    const epoch = ++snapshotEpochRef.current;
     try {
       const applied = await openscreenBridge.setLive(next);
-      setSnapshot((prev) =>
-        prev
-          ? {
-              ...prev,
-              live: applied,
-              screenFrozen: applied ? prev.screenFrozen : false,
-            }
-          : prev
-      );
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                live: applied,
+                screenFrozen: applied ? prev.screenFrozen : false,
+              }
+            : prev
+        );
+      }
     } catch {
       // Ignore transient IPC error
     }
@@ -335,11 +368,15 @@ export function useOpenScreenState() {
     const key = appIdentityKey(app);
     if (togglingAppsRef.current.has(key)) return;
     togglingAppsRef.current.add(key);
-    snapshotEpochRef.current += 1;
+    const epoch = ++snapshotEpochRef.current;
 
     try {
       const isAllowlist = snapshot.strategy === "allowlist";
-      const matchingRules = findAllMatchingRulesForApp(app, snapshot.rules);
+      const matchingRules = findAllMatchingRulesForApp(
+        app,
+        snapshot.rules,
+        isAllowlist
+      );
       const existing = matchingRules[0];
 
       if (!enabled) {
@@ -349,11 +386,12 @@ export function useOpenScreenState() {
         if (activeMatches.length > 0) {
           const remembered = activeMatches[0].mode;
           setLastModeByApp((prev) => ({ ...prev, [key]: remembered }));
-          let rules = snapshot.rules;
           for (const r of activeMatches) {
-            rules = await openscreenBridge.toggleRule(r.id);
+            const rules = await openscreenBridge.toggleRule(r.id);
+            if (snapshotEpochRef.current === epoch) {
+              setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+            }
           }
-          setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
         }
         return;
       }
@@ -361,7 +399,9 @@ export function useOpenScreenState() {
       const mode = existing?.mode ?? lastModeByApp[key] ?? "blur";
       if (existing) {
         const rules = await openscreenBridge.setRuleMode(existing.id, mode);
-        setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+        if (snapshotEpochRef.current === epoch) {
+          setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+        }
       } else {
         const newRule = buildRuleForDetectedApp(
           app,
@@ -371,7 +411,9 @@ export function useOpenScreenState() {
             : { enabled: true, allowlisted: false }
         );
         const rules = await openscreenBridge.upsertRule(newRule);
-        setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+        if (snapshotEpochRef.current === epoch) {
+          setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+        }
       }
     } catch {
       // Ignore transient IPC error
@@ -386,16 +428,27 @@ export function useOpenScreenState() {
     if (togglingAppsRef.current.has(key)) return;
     togglingAppsRef.current.add(key);
     setLastModeByApp((prev) => ({ ...prev, [key]: mode }));
-    snapshotEpochRef.current += 1;
+    const epoch = ++snapshotEpochRef.current;
     try {
-      const existing = findMatchingRuleForApp(app, snapshot.rules);
+      const isAllowlist = snapshot.strategy === "allowlist";
+      const existing = findMatchingRuleForApp(app, snapshot.rules, isAllowlist);
       if (existing) {
         const rules = await openscreenBridge.setRuleMode(existing.id, mode);
-        setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+        if (snapshotEpochRef.current === epoch) {
+          setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+        }
       } else {
-        const newRule = buildRuleForDetectedApp(app, mode);
+        const newRule = buildRuleForDetectedApp(
+          app,
+          mode,
+          isAllowlist
+            ? { enabled: false, allowlisted: true }
+            : { enabled: true, allowlisted: false }
+        );
         const rules = await openscreenBridge.upsertRule(newRule);
-        setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+        if (snapshotEpochRef.current === epoch) {
+          setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+        }
       }
     } catch {
       // Ignore transient IPC error
@@ -409,24 +462,32 @@ export function useOpenScreenState() {
     try {
       await refreshSnapshot();
     } finally {
-      window.setTimeout(() => setRefreshingApps(false), 200);
+      if (refreshTimeoutRef.current !== undefined) {
+        window.clearTimeout(refreshTimeoutRef.current);
+      }
+      refreshTimeoutRef.current = window.setTimeout(() => {
+        refreshTimeoutRef.current = undefined;
+        setRefreshingApps(false);
+      }, 200);
     }
   };
 
   const handleToggleFreezeEnabled = async (next: boolean) => {
-    snapshotEpochRef.current += 1;
+    const epoch = ++snapshotEpochRef.current;
     try {
       const armed = await openscreenBridge.setFreezeEnabled(next);
       setFreezeError(null);
-      setSnapshot((prev) =>
-        prev
-          ? {
-              ...prev,
-              freezeEnabled: armed,
-              screenFrozen: armed ? prev.screenFrozen : false,
-            }
-          : prev
-      );
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                freezeEnabled: armed,
+                screenFrozen: armed ? prev.screenFrozen : false,
+              }
+            : prev
+        );
+      }
     } catch (err) {
       setFreezeError(
         err instanceof Error
@@ -439,126 +500,165 @@ export function useOpenScreenState() {
   };
 
   const handleToggleBypass = async (next: boolean) => {
-    snapshotEpochRef.current += 1;
+    const epoch = ++snapshotEpochRef.current;
     try {
       const applied = await openscreenBridge.setCaptureBypass(next);
-      setSnapshot((prev) =>
-        prev ? { ...prev, captureBypassEnabled: applied } : prev
-      );
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) =>
+          prev ? { ...prev, captureBypassEnabled: applied } : prev
+        );
+      }
     } catch {
       // Ignore transient IPC error
     }
   };
 
   const handleTogglePanic = async (next: boolean) => {
-    snapshotEpochRef.current += 1;
+    const epoch = ++snapshotEpochRef.current;
     try {
       const applied = await openscreenBridge.setPanicBlackout(next);
-      setSnapshot((prev) =>
-        prev ? { ...prev, panicBlackout: applied } : prev
-      );
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) =>
+          prev ? { ...prev, panicBlackout: applied } : prev
+        );
+      }
     } catch {
       // Ignore transient IPC error
     }
   };
 
   const handleSetStrategy = async (strategy: ProtectionStrategy) => {
-    snapshotEpochRef.current += 1;
+    const epoch = ++snapshotEpochRef.current;
     try {
       const applied = await openscreenBridge.setStrategy(strategy);
-      setSnapshot((prev) => (prev ? { ...prev, strategy: applied } : prev));
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) => (prev ? { ...prev, strategy: applied } : prev));
+      }
     } catch {
       // Ignore transient IPC error
     }
   };
 
   const handleCycleCoverStyle = async () => {
-    if (!snapshot) return;
-    snapshotEpochRef.current += 1;
+    if (!snapshot || pendingActionRef.current.has("coverStyle")) return;
+    pendingActionRef.current.add("coverStyle");
+    const epoch = ++snapshotEpochRef.current;
     try {
       const idx = COVER_STYLE_ORDER.indexOf(snapshot.coverStyle);
       const next = COVER_STYLE_ORDER[(idx + 1) % COVER_STYLE_ORDER.length];
       const applied = await openscreenBridge.setCoverStyle(next);
-      setSnapshot((prev) => (prev ? { ...prev, coverStyle: applied } : prev));
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) => (prev ? { ...prev, coverStyle: applied } : prev));
+      }
     } catch {
       // Ignore transient IPC error
+    } finally {
+      pendingActionRef.current.delete("coverStyle");
     }
   };
 
   const handleToggleHideNotifications = async () => {
-    if (!snapshot) return;
-    snapshotEpochRef.current += 1;
+    if (!snapshot || pendingActionRef.current.has("hideNotifications")) return;
+    pendingActionRef.current.add("hideNotifications");
+    const epoch = ++snapshotEpochRef.current;
     try {
       const applied = await openscreenBridge.setHideNotifications(
         !snapshot.hideNotifications
       );
-      setSnapshot((prev) =>
-        prev ? { ...prev, hideNotifications: applied } : prev
-      );
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) =>
+          prev ? { ...prev, hideNotifications: applied } : prev
+        );
+      }
     } catch {
       // Ignore transient IPC error
+    } finally {
+      pendingActionRef.current.delete("hideNotifications");
     }
   };
 
   const handleProtectBrowserTab = async (app: DetectedApp) => {
     const keyword = extractTabKeyword(app.windowTitle);
     if (!keyword) return;
-    snapshotEpochRef.current += 1;
+    const actionKey = `tab:${keyword.toLowerCase()}`;
+    if (pendingActionRef.current.has(actionKey)) return;
+    pendingActionRef.current.add(actionKey);
+    const epoch = ++snapshotEpochRef.current;
     try {
       const rule = buildTabRule(keyword, "blur");
       const rules = await openscreenBridge.upsertRule(rule);
-      setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+      }
     } catch {
       // Ignore transient IPC error
+    } finally {
+      pendingActionRef.current.delete(actionKey);
     }
   };
 
   const handleCycleTabRuleMode = async (rule: ProtectionRule) => {
-    snapshotEpochRef.current += 1;
+    const actionKey = `tabMode:${rule.id}`;
+    if (pendingActionRef.current.has(actionKey)) return;
+    pendingActionRef.current.add(actionKey);
+    const epoch = ++snapshotEpochRef.current;
     try {
       const order: RedactionMode[] = ["blur", "cover", "hide"];
       const next = order[(order.indexOf(rule.mode) + 1) % order.length];
       const rules = await openscreenBridge.setRuleMode(rule.id, next);
-      setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+      }
     } catch {
       // Ignore transient IPC error
+    } finally {
+      pendingActionRef.current.delete(actionKey);
     }
   };
 
   const handleRemoveTabRule = async (id: string) => {
-    snapshotEpochRef.current += 1;
+    const epoch = ++snapshotEpochRef.current;
     try {
       const rules = await openscreenBridge.toggleRule(id);
-      setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
+      }
     } catch {
       // Ignore transient IPC error
     }
   };
 
   const handleFocusSafeScreen = async () => {
-    snapshotEpochRef.current += 1;
+    const epoch = ++snapshotEpochRef.current;
     try {
       const open = await openscreenBridge.openSafeScreen();
-      setSnapshot((prev) =>
-        prev
-          ? { ...prev, safeScreenOpen: open, safeScreenMinimized: false }
-          : prev
-      );
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) =>
+          prev
+            ? { ...prev, safeScreenOpen: open, safeScreenMinimized: false }
+            : prev
+        );
+      }
     } catch {
       // Ignore transient IPC error
     }
   };
 
   const handleToggleAlwaysOnTop = async () => {
-    if (!snapshot) return;
-    snapshotEpochRef.current += 1;
+    if (!snapshot || pendingActionRef.current.has("alwaysOnTop")) return;
+    pendingActionRef.current.add("alwaysOnTop");
+    const epoch = ++snapshotEpochRef.current;
     try {
       const applied = await openscreenBridge.setAlwaysOnTop(
         !snapshot.alwaysOnTop
       );
-      setSnapshot((prev) => (prev ? { ...prev, alwaysOnTop: applied } : prev));
+      if (snapshotEpochRef.current === epoch) {
+        setSnapshot((prev) => (prev ? { ...prev, alwaysOnTop: applied } : prev));
+      }
     } catch {
       // Ignore transient IPC error
+    } finally {
+      pendingActionRef.current.delete("alwaysOnTop");
     }
   };
 

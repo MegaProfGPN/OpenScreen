@@ -1,8 +1,8 @@
 use crate::models::ProtectionStrategy;
 use crate::shortcuts::toggle_screen_freeze_inner;
 use crate::state::{
-    enter_pass_through_mode, lock_safe, persist_current_settings, resume_from_tray,
-    sync_main_capture_bypass, AppState,
+    lock_safe, persist_current_settings, resume_from_tray, set_live_inner,
+    set_panic_blackout_inner, sync_main_capture_bypass, AppState,
 };
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -83,18 +83,7 @@ pub(crate) fn setup_tray_icon(app: &App) -> Result<TrayIcon, Box<dyn std::error:
             "toggle_live" => {
                 let st = app_handle.state::<AppState>();
                 let next_live = !*lock_safe(&st.live);
-                if next_live {
-                    resume_from_tray(&st);
-                    if !st.safe_screen.is_open() {
-                        let _ = st.safe_screen.open_background(app_handle.clone());
-                    }
-                } else {
-                    enter_pass_through_mode(&st);
-                    let _ = app_handle.emit("openscreen://panic-changed", false);
-                    let _ = app_handle.emit("openscreen://freeze-changed", false);
-                }
-                let _ = sync_main_capture_bypass(app_handle, &st);
-                let _ = app_handle.emit("openscreen://state-changed", ());
+                let _ = set_live_inner(app_handle, &st, next_live);
             }
             "toggle_freeze" => {
                 let handle = app_handle.clone();
@@ -105,14 +94,8 @@ pub(crate) fn setup_tray_icon(app: &App) -> Result<TrayIcon, Box<dyn std::error:
             }
             "toggle_blackout" => {
                 let st = app_handle.state::<AppState>();
-                let next = {
-                    let mut panic = lock_safe(&st.panic_blackout);
-                    *panic = !*panic;
-                    *panic
-                };
-                st.invalidate_frame_caches();
-                let _ = app_handle.emit("openscreen://panic-changed", next);
-                let _ = app_handle.emit("openscreen://state-changed", ());
+                let next = !*lock_safe(&st.panic_blackout);
+                let _ = set_panic_blackout_inner(app_handle, &st, next);
             }
             "toggle_strategy" => {
                 let st = app_handle.state::<AppState>();
@@ -135,6 +118,7 @@ pub(crate) fn setup_tray_icon(app: &App) -> Result<TrayIcon, Box<dyn std::error:
                     *guard
                 };
                 let _ = next;
+                st.invalidate_clean_background();
                 st.invalidate_frame_caches();
                 persist_current_settings(app_handle, &st);
                 let _ = app_handle.emit("openscreen://state-changed", ());

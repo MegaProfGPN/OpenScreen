@@ -78,7 +78,9 @@ export function App() {
         ? "Frozen"
         : !snapshot.live
           ? "Pass-through"
-          : `${Math.round(snapshot.fps)} fps · ${effectiveLatencyMs} ms`;
+          : !snapshot.safeScreenOpen
+            ? "Safe Screen closed"
+            : `${Math.round(snapshot.fps)} fps · ${effectiveLatencyMs} ms`;
 
   const isAllowlist = snapshot.strategy === "allowlist";
 

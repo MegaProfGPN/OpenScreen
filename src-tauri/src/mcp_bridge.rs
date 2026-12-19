@@ -1,21 +1,20 @@
 use crate::mcp_server::handle_jsonrpc_with;
-use crate::models::{slugify_id, ProtectionRule, RedactionMode, RuleCategory};
+use crate::models::{slugify_id, ProtectionRule, ProtectionStrategy, RedactionMode, RuleCategory};
 use crate::{
     build_snapshot, close_safe_screen_inner, lock_safe, merged_detected_apps,
     open_safe_screen_inner, persist_current_settings, set_capture_bypass_inner,
-    set_freeze_enabled_inner, set_live_inner, set_screen_freeze_inner, sync_main_capture_bypass,
-    update_freeze_shortcut_inner, AppState,
+    set_freeze_enabled_inner, set_live_inner, set_panic_blackout_inner, set_screen_freeze_inner,
+    sync_main_capture_bypass, update_freeze_shortcut_inner, AppState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::thread;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const BRIDGE_ADDR: &str = "127.0.0.1:17420";
@@ -79,18 +78,36 @@ pub fn bridge_token_path() -> Option<PathBuf> {
 }
 
 fn generate_bridge_token() -> String {
+    let mut bytes = [0u8; 32];
+    #[cfg(windows)]
+    let filled = unsafe {
+        use windows::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG).is_ok()
+    };
+    #[cfg(not(windows))]
+    let filled = false;
+
+    if !filled {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for round in 0..4usize {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u32(pid);
+            h.write_u128(nanos);
+            h.write_usize(round);
+            bytes[round * 8..(round + 1) * 8].copy_from_slice(&h.finish().to_le_bytes());
+        }
+    }
     let mut out = String::with_capacity(64);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    for round in 0..4u64 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u32(pid);
-        h.write_u128(nanos);
-        h.write_u64(round);
-        out.push_str(&format!("{:016x}", h.finish()));
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
     }
     out
 }
@@ -148,13 +165,20 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn is_mcp_path(path: &str) -> bool {
+    path == "/mcp" || path == "/mcp/" || path.starts_with("/mcp?")
+}
+
+fn is_command_path(path: &str) -> bool {
+    path == "/command" || path == "/command/" || path.starts_with("/command?")
+}
+
 pub fn validate_bridge_auth(
     headers: &[(String, String)],
     expected_token: &str,
     path: &str,
 ) -> Result<(), &'static str> {
-    if path.starts_with("/mcp")
-        && std::env::var("OPENSCREEN_ALLOW_UNAUTH_HTTP_MCP").as_deref() == Ok("1")
+    if is_mcp_path(path) && std::env::var("OPENSCREEN_ALLOW_UNAUTH_HTTP_MCP").as_deref() == Ok("1")
     {
         return Ok(());
     }
@@ -166,11 +190,10 @@ pub fn validate_bridge_auth(
         }
         if k.eq_ignore_ascii_case("authorization") {
             let trimmed = v.trim();
-            if let Some(bearer) = trimmed
-                .strip_prefix("Bearer ")
-                .or_else(|| trimmed.strip_prefix("bearer "))
-            {
-                if constant_time_eq(bearer.trim().as_bytes(), expected_token.as_bytes()) {
+            if let Some((scheme, rest)) = trimmed.split_once(' ') {
+                if scheme.eq_ignore_ascii_case("bearer")
+                    && constant_time_eq(rest.trim().as_bytes(), expected_token.as_bytes())
+                {
                     return Ok(());
                 }
             }
@@ -181,8 +204,9 @@ pub fn validate_bridge_auth(
 
 /// Validates HTTP headers against browser CSRF and DNS rebinding attacks.
 /// Rejects any request carrying browser origin/fetch headers (`Origin`, `Sec-Fetch-Site`, `Referer`)
-/// and requires `Host` (when present) to be strictly `127.0.0.1:17420` or `localhost:17420`.
+/// and requires `Host` to appear exactly once as `127.0.0.1:17420` or `localhost:17420`.
 pub fn validate_bridge_headers(headers: &[(String, String)]) -> Result<(), &'static str> {
+    let mut host_count = 0usize;
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("origin")
             || k.eq_ignore_ascii_case("sec-fetch-site")
@@ -191,11 +215,15 @@ pub fn validate_bridge_headers(headers: &[(String, String)]) -> Result<(), &'sta
             return Err("Browser cross-origin requests are not permitted");
         }
         if k.eq_ignore_ascii_case("host") {
+            host_count += 1;
             let host = v.trim().to_ascii_lowercase();
             if host != "127.0.0.1:17420" && host != "localhost:17420" {
                 return Err("Invalid Host header for localhost bridge");
             }
         }
+    }
+    if host_count != 1 {
+        return Err("Missing or duplicate Host header for localhost bridge");
     }
     Ok(())
 }
@@ -227,6 +255,7 @@ pub fn start_bridge_server(app: AppHandle) {
         for mut stream in listener.incoming().flatten() {
             if ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel) >= MAX_BRIDGE_WORKERS {
                 ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
                 write_http(
                     &mut stream,
                     "503 Service Unavailable",
@@ -312,8 +341,9 @@ fn read_chunked_body<R: BufRead>(
 }
 
 fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &str) {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
@@ -337,7 +367,14 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("/command").to_string();
+    let Some(path) = parts.next().map(str::to_string) else {
+        write_http(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"ok":false,"error":"Malformed HTTP request line"}"#,
+        );
+        return;
+    };
 
     if !method.eq_ignore_ascii_case("POST") {
         write_http(
@@ -353,6 +390,14 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
     let mut total_header_bytes: usize = 0;
     let mut headers: Vec<(String, String)> = Vec::new();
     loop {
+        if Instant::now() > deadline {
+            write_http(
+                &mut stream,
+                "408 Request Timeout",
+                r#"{"ok":false,"error":"Request deadline exceeded"}"#,
+            );
+            return;
+        }
         let remaining = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
         let header = match read_line_limited(&mut reader, remaining) {
             Ok(Some(h)) => h,
@@ -367,6 +412,10 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
             }
         };
         total_header_bytes += header.len();
+        let trimmed = header.trim();
+        if trimmed.is_empty() {
+            break;
+        }
         if headers.len() >= MAX_HEADER_COUNT || total_header_bytes > MAX_HEADER_BYTES {
             write_http(
                 &mut stream,
@@ -375,32 +424,58 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
             );
             return;
         }
-        let trimmed = header.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            if key.eq_ignore_ascii_case("content-length") {
-                match val.parse::<usize>() {
-                    Ok(len) => content_length = Some(len),
-                    Err(_) => {
-                        write_http(
-                            &mut stream,
-                            "400 Bad Request",
-                            r#"{"ok":false,"error":"Invalid Content-Length header"}"#,
-                        );
-                        return;
-                    }
-                }
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
+        let Some((k, v)) = trimmed.split_once(':') else {
+            write_http(
+                &mut stream,
+                "400 Bad Request",
+                r#"{"ok":false,"error":"Malformed HTTP header line"}"#,
+            );
+            return;
+        };
+        let key = k.trim().to_string();
+        let val = v.trim().to_string();
+        if key.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() || val.starts_with('+') {
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"Duplicate or invalid Content-Length header"}"#,
+                );
+                return;
             }
-            headers.push((key, val));
+            match val.parse::<usize>() {
+                Ok(len) => content_length = Some(len),
+                Err(_) => {
+                    write_http(
+                        &mut stream,
+                        "400 Bad Request",
+                        r#"{"ok":false,"error":"Invalid Content-Length header"}"#,
+                    );
+                    return;
+                }
+            }
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            if val.eq_ignore_ascii_case("chunked") {
+                is_chunked = true;
+            } else {
+                write_http(
+                    &mut stream,
+                    "501 Not Implemented",
+                    r#"{"ok":false,"error":"Unsupported Transfer-Encoding"}"#,
+                );
+                return;
+            }
         }
+        headers.push((key, val));
+    }
+
+    if is_chunked && content_length.is_some() {
+        write_http(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"ok":false,"error":"Conflicting Transfer-Encoding and Content-Length headers"}"#,
+        );
+        return;
     }
 
     if let Err(reason) = validate_bridge_headers(&headers) {
@@ -414,6 +489,24 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
         let msg = serde_json::to_string(&json!({ "ok": false, "error": reason }))
             .unwrap_or_else(|_| r#"{"ok":false,"error":"Unauthorized"}"#.into());
         write_http(&mut stream, "401 Unauthorized", &msg);
+        return;
+    }
+
+    if !is_mcp_path(&path) && !is_command_path(&path) {
+        write_http(
+            &mut stream,
+            "404 Not Found",
+            r#"{"ok":false,"error":"Unknown bridge endpoint"}"#,
+        );
+        return;
+    }
+
+    if Instant::now() > deadline {
+        write_http(
+            &mut stream,
+            "408 Request Timeout",
+            r#"{"ok":false,"error":"Request deadline exceeded"}"#,
+        );
         return;
     }
 
@@ -451,7 +544,7 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &st
     };
 
     // Streamable HTTP MCP endpoint (`POST /mcp`)
-    if path.starts_with("/mcp") {
+    if is_mcp_path(&path) {
         let text = String::from_utf8_lossy(&body);
         match handle_jsonrpc_with(text.trim(), |name, args| {
             dispatch_mcp_tool_in_process(name, args, app)
@@ -627,10 +720,7 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             ok_json(build_snapshot(&state))
         }
         BridgeCommand::SetPanicBlackout { enabled } => {
-            *lock_safe(&state.panic_blackout) = enabled;
-            state.invalidate_frame_caches();
-            let _ = app.emit("openscreen://panic-changed", enabled);
-            let _ = app.emit("openscreen://state-changed", ());
+            let _ = set_panic_blackout_inner(app, &state, enabled);
             ok_json(build_snapshot(&state))
         }
         BridgeCommand::SetCaptureBypass { enabled } => {
@@ -712,10 +802,11 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                 }
             });
 
+            let strategy = *lock_safe(&state.strategy);
             {
                 let mut rules = lock_safe(&state.rules);
-                if let Some(existing) = rules.iter_mut().find(|r| {
-                    if r.category == RuleCategory::Ocr {
+                if let Some(idx) = rules.iter().position(|r| {
+                    if matches!(r.category, RuleCategory::Ocr | RuleCategory::System) {
                         return false;
                     }
                     if let Some(cat) = explicit_category {
@@ -738,17 +829,27 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                                 .as_ref()
                                 .is_some_and(|t| t.eq_ignore_ascii_case(&normalized)))
                 }) {
-                    existing.mode = mode;
-                    existing.enabled = enabled;
-                    existing.normalize();
-                } else {
+                    if rules[idx].category == RuleCategory::Tab && !enabled {
+                        rules.remove(idx);
+                    } else if strategy == ProtectionStrategy::Allowlist
+                        && rules[idx].category == RuleCategory::App
+                    {
+                        rules[idx].allowlisted = enabled;
+                        rules[idx].normalize();
+                    } else {
+                        rules[idx].mode = mode;
+                        rules[idx].enabled = enabled;
+                        rules[idx].normalize();
+                    }
+                } else if !by_title || enabled {
                     let display = capitalize(&normalized);
                     let source_exe = if trimmed.to_ascii_lowercase().ends_with(".exe") {
                         trimmed.to_string()
                     } else {
                         format!("{normalized}.exe")
                     };
-                    let icon_key = crate::win32_apps::classify_process(&source_exe, &display).1;
+                    let icon_key = crate::win32_apps::classify_process(&source_exe, "").1;
+                    let is_allowlist_app = !by_title && strategy == ProtectionStrategy::Allowlist;
 
                     let mut rule = ProtectionRule {
                         id: if by_title {
@@ -781,8 +882,8 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                             RuleCategory::App
                         },
                         icon_key,
-                        enabled,
-                        allowlisted: false,
+                        enabled: if is_allowlist_app { false } else { enabled },
+                        allowlisted: if is_allowlist_app { enabled } else { false },
                         mode,
                         pinned: false,
                     };

@@ -4,8 +4,9 @@ import { appIdentityKey } from "@/hooks/use-openscreen-state";
 import {
   canonicalBrowserName,
   extractTabKeyword,
-  findMatchingRuleForApp,
+  findAllMatchingRulesForApp,
   isBrowserApp,
+  processMatchesKeyword,
   resolveEffectiveAudienceModeForApp,
 } from "@/lib/openscreen-bridge";
 import { cn } from "@/lib/utils";
@@ -155,10 +156,15 @@ export function AppRulesList({
       ) : (
         <div className="openscreen-scroll min-h-0 flex-1 space-y-2 overflow-y-auto overflow-x-hidden pr-1">
           {runningApps.map((app) => {
-            const rule = findMatchingRuleForApp(app, rules);
+            const matchingRules = findAllMatchingRulesForApp(
+              app,
+              rules,
+              isAllowlist
+            );
+            const rule = matchingRules[0];
             const isSelected = isAllowlist
-              ? Boolean(rule?.allowlisted)
-              : Boolean(rule?.enabled);
+              ? matchingRules.some((r) => Boolean(r.allowlisted))
+              : matchingRules.some((r) => r.enabled);
             const effectiveAudienceMode = resolveEffectiveAudienceModeForApp(
               app,
               rules,
@@ -180,11 +186,20 @@ export function AppRulesList({
               : null;
             const tabAlreadyProtected =
               tabKeyword !== null &&
-              tabRules.some(
-                (tr) =>
-                  tr.matchTitleContains?.toLowerCase() ===
-                  tabKeyword.toLowerCase()
-              );
+              tabRules.some((tr) => {
+                const kwMatch =
+                  tr.matchTitleContains?.trim().toLowerCase() ===
+                  tabKeyword.trim().toLowerCase();
+                if (!kwMatch) return false;
+                const procFilter = tr.matchProcess?.trim().toLowerCase();
+                return (
+                  !procFilter ||
+                  processMatchesKeyword(
+                    app.processName.trim().toLowerCase(),
+                    procFilter
+                  )
+                );
+              });
 
             return (
               <div
@@ -221,15 +236,27 @@ export function AppRulesList({
                                 ? "text-success-soft-foreground"
                                 : "text-muted-foreground"
                             )}
+                            title={
+                              isSelected && effectiveAudienceMode !== null
+                                ? `Active tab rule overrides visibility (${effectiveAudienceMode})`
+                                : undefined
+                            }
                           >
-                            {effectiveAudienceMode === null ? "Visible" : "Hidden"}
+                            {effectiveAudienceMode === null
+                              ? "Visible"
+                              : effectiveAudienceMode === "hide"
+                                ? "Hidden"
+                                : effectiveAudienceMode === "blur"
+                                  ? "Blurred"
+                                  : "Covered"}
                           </span>
                         ) : (
-                          !isSelected &&
-                          effectiveAudienceMode !== null && (
+                          effectiveAudienceMode !== null &&
+                          (!isSelected ||
+                            effectiveAudienceMode !== activeMode) && (
                             <span
                               className="shrink-0 rounded-[4px] bg-card px-1.5 py-0.5 text-[10px] capitalize text-secondary-foreground"
-                              title={`Currently redacted (${effectiveAudienceMode}) by a matching tab or title rule`}
+                              title={`Currently redacted (${effectiveAudienceMode}) by a matching tab or higher-priority rule`}
                             >
                               {effectiveAudienceMode === "hide"
                                 ? "Hidden"

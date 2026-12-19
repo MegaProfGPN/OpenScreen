@@ -308,22 +308,6 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
             return;
         }
 
-        if background {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                init_x,
-                init_y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-        }
-
         // Explicitly ensure Safe Screen IS capturable by Discord, Zoom, Google Meet, and OBS
         let _ = win32_apps::set_window_capture_bypass(hwnd.0 as isize, false);
 
@@ -346,6 +330,8 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
                 .unwrap_or("gdi-fallback")
         };
 
+        // Attach WindowContext BEFORE ShowWindow so the very first synchronous WM_PAINT
+        // cleanly fills solid black with zero white flash!
         let ctx = Box::new(WindowContext {
             handle: Arc::clone(&handle),
             app: app.clone(),
@@ -355,6 +341,22 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
             saved_pos: (80, 60),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
+
+        if background {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                init_x,
+                init_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
 
         let should_destroy = {
             let _guard = handle.open_lock.lock().unwrap_or_else(|e| e.into_inner());

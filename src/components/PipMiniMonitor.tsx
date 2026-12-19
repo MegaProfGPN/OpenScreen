@@ -34,20 +34,24 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
   const [maskedRegions, setMaskedRegions] = useState(0);
-  const isFrozenView = Boolean(screenFrozen && audienceView && !panicBlackout);
+  const isFrozenView = Boolean(
+    live && screenFrozen && audienceView && !panicBlackout
+  );
 
-  // Immediately clear the canvas when switching between Audience and My screen so a previous
-  // source's frame is never displayed under the new label while waiting for the next capture.
+  // Immediately clear the canvas and hide stale frames when switching between Audience and
+  // My screen OR toggling Panic Blackout so old frames never flash beneath the new label.
   useEffect(() => {
     setHasFrame(false);
+    setMaskedRegions(0);
     const canvas = canvasRef.current;
     if (canvas) {
-      const ctx = canvas.getContext("2d");
+      const ctx = canvas.getContext("2d", { alpha: false });
       if (ctx) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
       }
     }
-  }, [audienceView]);
+  }, [audienceView, panicBlackout]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -78,7 +82,7 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
     const scheduleNext = (delayMs: number) => {
       if (cancelled) return;
       clearScheduled();
-      if (delayMs <= 16 && windowFocused && !screenFrozen) {
+      if (delayMs <= 16 && windowFocused && !(screenFrozen && audienceView)) {
         rafId = window.requestAnimationFrame(() => {
           rafId = undefined;
           void tick();
@@ -220,7 +224,11 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
               ? "Blackout"
               : isFrozenView
                 ? "Frozen · clock live"
-                : `${audienceView ? "Audience" : "My screen"} · ${maskedRegions} protected`}
+                : !audienceView
+                  ? "My screen"
+                  : !live
+                    ? "Pass-through"
+                    : `Audience · ${maskedRegions} protected`}
           </span>
         </div>
       ) : (

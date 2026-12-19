@@ -105,7 +105,7 @@ export function MonitorPanel({
                 <span className="truncate text-xs font-medium text-foreground">
                   Freeze screen
                 </span>
-                {snapshot.freezeEnabled && (
+                {(snapshot.freezeEnabled || snapshot.screenFrozen) && (
                   <span
                     className={cn(
                       "shrink-0 text-[11px]",

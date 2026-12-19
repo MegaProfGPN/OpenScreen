@@ -20,7 +20,7 @@ pub(crate) use state::{
     build_snapshot, close_safe_screen_inner, enter_pass_through_mode, lock_safe,
     merged_detected_apps, open_safe_screen_inner, persist_current_settings,
     render_native_safe_screen_frame, resume_from_tray, set_capture_bypass_inner, set_live_inner,
-    settings_file_path, sync_main_capture_bypass,
+    set_panic_blackout_inner, settings_file_path, sync_main_capture_bypass,
 };
 pub use state::{AppState, BinaryPreviewCache, CachedFrame, FpsTracker, LatestRawAudienceFrame};
 

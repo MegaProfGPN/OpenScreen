@@ -173,7 +173,7 @@ impl ProtectionRule {
     pub fn normalize(&mut self) {
         let mut was_root_proc = false;
         let mut was_zoom_helper = false;
-        if let Some(ref mut proc_kw) = self.match_process {
+        if let Some(proc_kw) = self.match_process.take() {
             let lower = proc_kw.trim().to_ascii_lowercase();
             let stripped_exe = lower.strip_suffix(".exe").unwrap_or(&lower);
             let stripped = if let Some(base) = stripped_exe.strip_suffix(".root") {
@@ -185,7 +185,17 @@ impl ProtectionRule {
             } else {
                 stripped_exe
             };
-            *proc_kw = stripped.to_string();
+            let cleaned = stripped.trim();
+            if !cleaned.is_empty() {
+                self.match_process = Some(cleaned.to_string());
+            }
+        }
+
+        if let Some(title_kw) = self.match_title_contains.take() {
+            let cleaned = title_kw.trim().to_lowercase();
+            if !cleaned.is_empty() {
+                self.match_title_contains = Some(cleaned);
+            }
         }
 
         if was_zoom_helper && self.id == "app-cpthost" {
@@ -197,33 +207,30 @@ impl ProtectionRule {
 
         let is_uwp_or_unscoped = self.match_process.is_none()
             || self.match_process.as_deref() == Some("applicationframehost");
-        let is_store_multi = was_root_proc
-            || was_zoom_helper
-            || matches!(
-                self.match_process.as_deref(),
-                Some("whatsapp" | "discord" | "telegram" | "zoom")
-            )
-            || (is_uwp_or_unscoped
-                && matches!(self.icon_key.as_str(), "whatsapp" | "discord" | "zoom"));
+        let is_store_multi = self.category == RuleCategory::App
+            && (was_root_proc
+                || was_zoom_helper
+                || matches!(
+                    self.match_process.as_deref(),
+                    Some("whatsapp" | "discord" | "telegram" | "zoom")
+                )
+                || (is_uwp_or_unscoped
+                    && matches!(self.icon_key.as_str(), "whatsapp" | "discord" | "zoom")));
 
         if is_store_multi {
-            if self
-                .match_title_contains
-                .as_ref()
-                .is_none_or(|t| t.trim().is_empty())
-            {
+            if self.match_title_contains.is_none() {
                 let kw = self
                     .match_process
                     .clone()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| self.name.trim().to_ascii_lowercase());
+                    .unwrap_or_else(|| self.name.trim().to_lowercase());
                 if !kw.is_empty() {
                     self.match_title_contains = Some(kw);
                 }
             }
             self.match_any = true;
-            if self.id.ends_with("-root") {
-                self.id = self.id.trim_end_matches("-root").to_string();
+            if let Some(stripped) = self.id.strip_suffix("-root") {
+                self.id = stripped.to_string();
             }
         }
     }
@@ -234,32 +241,42 @@ impl ProtectionRule {
         if self.category == RuleCategory::Ocr || self.category == RuleCategory::System {
             return false;
         }
-        // Per-tab browser rules must only match browser processes, never non-browser desktop apps.
-        if self.category == RuleCategory::Tab
-            && self.match_process.is_none()
-            && !is_browser_process(&app.process_name)
-        {
-            return false;
-        }
-        let proc_lower = app.process_name.to_ascii_lowercase();
-        let title_lower = app.window_title.to_ascii_lowercase();
+        let proc_lower = app.process_name.trim().to_ascii_lowercase();
+        let title_lower = app.window_title.to_lowercase();
 
         let proc_match = self
             .match_process
             .as_ref()
-            .filter(|p| !p.trim().is_empty())
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
             .map(|p| process_matches_keyword(&proc_lower, &p.to_ascii_lowercase()));
+
+        // Per-tab browser rules without an explicit process must only match browser processes,
+        // never non-browser desktop apps (even if `match_process` was whitespace-only).
+        if self.category == RuleCategory::Tab
+            && proc_match.is_none()
+            && !is_browser_process(&proc_lower)
+        {
+            return false;
+        }
 
         let title_match = self
             .match_title_contains
             .as_ref()
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| title_lower.contains(&t.to_ascii_lowercase()));
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .map(|t| title_lower.contains(&t.to_lowercase()));
 
         match (proc_match, title_match) {
             (Some(p), Some(t)) => {
                 if self.match_any {
-                    p || t
+                    // For `match_any` App rules (WhatsApp, Discord, Telegram, Zoom, UWP), only
+                    // allow the window-title fallback on browser tabs or UWP ApplicationFrameHost
+                    // so unrelated desktop apps (e.g., VS Code editing `discord-bot.ts`) never match.
+                    let allow_title_fallback = self.category != RuleCategory::App
+                        || proc_lower == "applicationframehost.exe"
+                        || is_browser_process(&proc_lower);
+                    p || (allow_title_fallback && t)
                 } else {
                     p && t
                 }
@@ -284,12 +301,12 @@ impl ProtectionRule {
             crate::win32_apps::classify_process(&app.process_name, "")
         };
         let slug_base = if is_uwp_host {
-            rule_name.trim().to_ascii_lowercase()
+            rule_name.trim().to_lowercase()
         } else {
             stem.to_string()
         };
         let slug = slugify_id(&slug_base);
-        let display_kw = rule_name.trim().to_ascii_lowercase();
+        let display_kw = rule_name.trim().to_lowercase();
 
         let mut rule = Self {
             id: format!("app-{slug}"),
@@ -361,12 +378,32 @@ pub fn auto_register_new_apps(
         if app.process_name.eq_ignore_ascii_case("unknown.exe") {
             continue;
         }
-        let already_known = rules
-            .iter()
-            .any(|r| r.category == RuleCategory::App && r.matches_app_identity(app));
+        let proc_lower = app.process_name.trim().to_ascii_lowercase();
+        let is_uwp_host = proc_lower == "applicationframehost.exe";
+        let already_known = rules.iter().any(|r| {
+            if r.category != RuleCategory::App {
+                return false;
+            }
+            if is_uwp_host {
+                r.matches_app_identity(app)
+            } else {
+                r.match_process
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|kw| !kw.is_empty())
+                    .is_some_and(|kw| {
+                        process_matches_keyword(&proc_lower, &kw.to_ascii_lowercase())
+                    })
+            }
+        });
         if !already_known {
-            rules.push(ProtectionRule::from_detected_app(app, RedactionMode::Hide));
-            changed = true;
+            let candidate = ProtectionRule::from_detected_app(app, RedactionMode::Hide);
+            // Guard against UWP windows whose display_name does not appear in window_title
+            // (which would otherwise fail to match and re-append duplicates at 60 FPS).
+            if candidate.matches_app_identity(app) && !rules.iter().any(|r| r.id == candidate.id) {
+                rules.push(candidate);
+                changed = true;
+            }
         }
     }
     changed
@@ -750,5 +787,104 @@ mod tests {
         assert!(!auto_rule.allowlisted);
         assert!(auto_rule.matches_app(&discord));
         assert!(!auto_rule.matches_allowlisted_app(&discord));
+    }
+
+    #[test]
+    fn test_unicode_case_folding_matches_non_ascii_tabs_and_uwp() {
+        let mut tab = ProtectionRule {
+            id: "tab-cafe".into(),
+            name: "CAFÉ".into(),
+            short_name: "CAFÉ".into(),
+            source_label: "Browser tab".into(),
+            match_process: None,
+            match_title_contains: Some("café".into()),
+            match_any: false,
+            category: RuleCategory::Tab,
+            icon_key: "chrome".into(),
+            enabled: true,
+            allowlisted: false,
+            mode: RedactionMode::Blur,
+            pinned: false,
+        };
+        tab.normalize();
+        assert!(tab.matches_app(&sample_app(
+            "chrome.exe",
+            "CAFÉ Menu - Google Chrome",
+            false
+        )));
+    }
+
+    #[test]
+    fn test_match_any_app_rule_does_not_leak_into_unrelated_desktop_apps() {
+        let discord = sample_app("Discord.exe", "Discord", false);
+        let mut rule = ProtectionRule::from_detected_app(&discord, RedactionMode::Hide);
+        rule.allowlisted = true;
+
+        // Matches native Discord, UWP Discord, and Discord Web in a browser
+        assert!(rule.matches_allowlisted_app(&discord));
+        assert!(rule.matches_allowlisted_app(&sample_app(
+            "ApplicationFrameHost.exe",
+            "Discord",
+            false
+        )));
+        assert!(rule.matches_allowlisted_app(&sample_app(
+            "chrome.exe",
+            "#general | Discord - Google Chrome",
+            false
+        )));
+        // Must NEVER match unrelated desktop apps (VS Code / Notepad) whose title mentions Discord!
+        assert!(!rule.matches_allowlisted_app(&sample_app(
+            "Code.exe",
+            "discord_secrets.env - Visual Studio Code",
+            false
+        )));
+        assert!(!rule.matches_allowlisted_app(&sample_app(
+            "notepad.exe",
+            "Discord API Key.txt - Notepad",
+            false
+        )));
+    }
+
+    #[test]
+    fn test_whitespace_match_process_cannot_bypass_tab_browser_guard() {
+        let mut tab = ProtectionRule {
+            id: "tab-secret".into(),
+            name: "Secret".into(),
+            short_name: "Secret".into(),
+            source_label: "Browser tab".into(),
+            match_process: Some("   ".into()),
+            match_title_contains: Some("secret".into()),
+            match_any: false,
+            category: RuleCategory::Tab,
+            icon_key: "chrome".into(),
+            enabled: true,
+            allowlisted: false,
+            mode: RedactionMode::Blur,
+            pinned: false,
+        };
+        assert!(!tab.matches_app(&sample_app("notepad.exe", "secret.txt - Notepad", false)));
+        tab.normalize();
+        assert!(tab.match_process.is_none());
+        assert!(!tab.matches_app(&sample_app("notepad.exe", "secret.txt - Notepad", false)));
+        assert!(tab.matches_app(&sample_app(
+            "chrome.exe",
+            "Secret Doc - Google Chrome",
+            false
+        )));
+    }
+
+    #[test]
+    fn test_auto_register_does_not_loop_on_unmatched_uwp_window() {
+        let mut rules = Vec::new();
+        let mut uwp_photos = sample_app("ApplicationFrameHost.exe", "IMG_001.jpg", false);
+        uwp_photos.display_name = "Photos".into();
+
+        // Must NOT infinitely append unmatched UWP rules across frames
+        assert!(!auto_register_new_apps(
+            &mut rules,
+            std::slice::from_ref(&uwp_photos),
+            ProtectionStrategy::Blacklist
+        ));
+        assert!(rules.is_empty());
     }
 }

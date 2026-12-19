@@ -1,7 +1,7 @@
 use crate::capture;
 use crate::models::{ProtectionStrategy, RedactionMode};
 use crate::state::{
-    lock_safe, persist_current_settings, set_capture_bypass_inner,
+    lock_safe, persist_current_settings, set_capture_bypass_inner, set_panic_blackout_inner,
     should_hide_openscreen_from_audience, AppState, CachedFrame,
 };
 use crate::win32_apps;
@@ -218,19 +218,24 @@ pub(crate) fn set_freeze_enabled_inner(
     state: &AppState,
     enabled: bool,
 ) -> Result<bool, String> {
-    let sc = *lock_safe(&state.freeze_shortcut_parsed);
-    let recording = *lock_safe(&state.freeze_recording);
-    if enabled {
-        if !recording {
+    {
+        let _cfg_guard = lock_safe(&state.shortcut_config_lock);
+        let sc = *lock_safe(&state.freeze_shortcut_parsed);
+        let recording = *lock_safe(&state.freeze_recording);
+        if enabled {
+            if !recording {
+                let _ = app.global_shortcut().unregister(sc);
+                app.global_shortcut()
+                    .register(sc)
+                    .map_err(|e| format!("Could not activate Freeze keybind: {e}"))?;
+            }
+            *lock_safe(&state.freeze_enabled) = true;
+        } else {
             let _ = app.global_shortcut().unregister(sc);
-            app.global_shortcut()
-                .register(sc)
-                .map_err(|e| format!("Could not activate Freeze keybind: {e}"))?;
+            *lock_safe(&state.freeze_enabled) = false;
         }
-        *lock_safe(&state.freeze_enabled) = true;
-    } else {
-        let _ = app.global_shortcut().unregister(sc);
-        *lock_safe(&state.freeze_enabled) = false;
+    }
+    if !enabled {
         let _ = set_screen_freeze_inner(app, state, false);
     }
 
@@ -290,34 +295,37 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                 );
             let taskbar_rect = win32_apps::get_taskbar_rect();
             let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
-            let any_taskbar_hide = hide_openscreen_taskbar
-                || strategy == ProtectionStrategy::Allowlist
-                || rules
-                    .iter()
-                    .any(|r| r.enabled && r.mode == RedactionMode::Hide);
+            let any_taskbar_hide = live
+                && (hide_openscreen_taskbar
+                    || strategy == ProtectionStrategy::Allowlist
+                    || rules
+                        .iter()
+                        .any(|r| r.enabled && r.mode == RedactionMode::Hide));
             let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
             let detected = win32_apps::enumerate_detected_apps(std::process::id());
-            let mut bg = lock_safe(&state.clean_bg);
-            let req = capture::CaptureRequest {
-                rules: &rules,
-                detected_apps: &detected,
-                safe_screen_visible_rects: &safe_screen_visible,
-                taskbar_rect,
-                taskbar_clock_rect,
-                taskbar_buttons: &taskbar_buttons,
-                hide_openscreen_taskbar,
-                strategy,
-                cover_style,
-                hide_notifications,
-                drop_if_mid_capture_appearance: false,
-                capture_unredacted_local_max_width: 0,
-                live,
-                // Always capture non-blackout scene so uncovering Panic Blackout won't reveal a stuck black freeze!
-                panic_blackout: false,
-                audience_view: true,
-                max_width: 1280,
+            let captured = {
+                let mut bg = lock_safe(&state.clean_bg);
+                let req = capture::CaptureRequest {
+                    rules: &rules,
+                    detected_apps: &detected,
+                    safe_screen_visible_rects: &safe_screen_visible,
+                    taskbar_rect,
+                    taskbar_clock_rect,
+                    taskbar_buttons: &taskbar_buttons,
+                    hide_openscreen_taskbar,
+                    strategy,
+                    cover_style,
+                    hide_notifications,
+                    drop_if_mid_capture_appearance: false,
+                    capture_unredacted_local_max_width: 0,
+                    live,
+                    // Always capture non-blackout scene so uncovering Panic Blackout won't reveal a stuck black freeze!
+                    panic_blackout: false,
+                    audience_view: true,
+                    max_width: 1280,
+                };
+                capture::capture_and_redact_with_frozen_state(&req, &mut bg)
             };
-            let captured = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
 
             if let Some((preview, fs)) = captured {
                 let bgra = fs.bgra.clone();
@@ -326,15 +334,20 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                 *lock_safe(&state.frozen_state) = Some(fs);
                 *lock_safe(&state.latest_local_raw) = None;
                 state.frozen_frame_seq.fetch_add(1, Ordering::AcqRel);
-                *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
-                    captured_at: Instant::now(),
-                    max_width: 1280,
-                    source_seq: 0,
-                    frame: preview,
-                });
                 if !*lock_safe(&state.panic_blackout) {
+                    *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
+                        captured_at: Instant::now(),
+                        max_width: 1280,
+                        source_seq: 0,
+                        frame: preview,
+                    });
                     state.safe_screen.push_frame(bgra, w, h);
-                    state.frozen_needs_present.store(false, Ordering::Release);
+                    // Re-check blackout after push_frame in case Panic Blackout flipped concurrently
+                    if *lock_safe(&state.panic_blackout) {
+                        state.frozen_needs_present.store(true, Ordering::Release);
+                    } else {
+                        state.frozen_needs_present.store(false, Ordering::Release);
+                    }
                 } else {
                     state.frozen_needs_present.store(true, Ordering::Release);
                 }
@@ -372,31 +385,34 @@ pub(crate) fn update_freeze_shortcut_inner(
         return Err(reason.into());
     }
 
-    let is_armed = *lock_safe(&state.freeze_enabled);
-    let is_recording = *lock_safe(&state.freeze_recording);
-    let old_sc = *lock_safe(&state.freeze_shortcut_parsed);
+    {
+        let _cfg_guard = lock_safe(&state.shortcut_config_lock);
+        let is_armed = *lock_safe(&state.freeze_enabled);
+        let is_recording = *lock_safe(&state.freeze_recording);
+        let old_sc = *lock_safe(&state.freeze_shortcut_parsed);
 
-    if is_armed {
-        if !is_recording {
-            let _ = app.global_shortcut().unregister(old_sc);
-            if let Err(err) = app.global_shortcut().register(new_sc) {
-                let _ = app.global_shortcut().register(old_sc);
-                return Err(format!("Could not register shortcut {canonical}: {err}"));
+        if is_armed && new_sc != old_sc {
+            if !is_recording {
+                let _ = app.global_shortcut().unregister(old_sc);
+                if let Err(err) = app.global_shortcut().register(new_sc) {
+                    let _ = app.global_shortcut().register(old_sc);
+                    return Err(format!("Could not register shortcut {canonical}: {err}"));
+                }
+            } else {
+                // Test-register immediately even during recording so claimed shortcuts fail fast
+                // and never overwrite the user's existing working keybind.
+                let _ = app.global_shortcut().unregister(new_sc);
+                if let Err(err) = app.global_shortcut().register(new_sc) {
+                    return Err(format!("Could not register shortcut {canonical}: {err}"));
+                }
+                // Keep unregistered until `set_freeze_recording(false)` completes
+                let _ = app.global_shortcut().unregister(new_sc);
             }
-        } else {
-            // Test-register immediately even during recording so claimed shortcuts fail fast
-            // and never overwrite the user's existing working keybind.
-            let _ = app.global_shortcut().unregister(new_sc);
-            if let Err(err) = app.global_shortcut().register(new_sc) {
-                return Err(format!("Could not register shortcut {canonical}: {err}"));
-            }
-            // Keep unregistered until `set_freeze_recording(false)` completes
-            let _ = app.global_shortcut().unregister(new_sc);
         }
-    }
 
-    *lock_safe(&state.freeze_shortcut_parsed) = new_sc;
-    *lock_safe(&state.freeze_shortcut) = canonical.clone();
+        *lock_safe(&state.freeze_shortcut_parsed) = new_sc;
+        *lock_safe(&state.freeze_shortcut) = canonical.clone();
+    }
     persist_current_settings(app, state);
     let _ = app.emit("openscreen://state-changed", ());
     Ok(canonical)
@@ -412,14 +428,8 @@ pub(crate) fn build_global_shortcut_plugin() -> tauri::plugin::TauriPlugin<tauri
             let freeze_sc = *lock_safe(&state.freeze_shortcut_parsed);
 
             if shortcut.matches(Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyP) {
-                let next = {
-                    let mut panic = lock_safe(&state.panic_blackout);
-                    *panic = !*panic;
-                    *panic
-                };
-                state.invalidate_frame_caches();
-                let _ = app.emit("openscreen://panic-changed", next);
-                let _ = app.emit("openscreen://state-changed", ());
+                let next = !*lock_safe(&state.panic_blackout);
+                let _ = set_panic_blackout_inner(app, &state, next);
             } else if shortcut.matches(Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyB) {
                 let next = !*lock_safe(&state.capture_bypass_enabled);
                 let _ = set_capture_bypass_inner(app, &state, next);

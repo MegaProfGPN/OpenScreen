@@ -781,6 +781,64 @@ fn test_compact_taskbar_icons_vertical_compacts_along_y() {
     );
 }
 
+#[test]
+fn test_panic_blackout_short_circuits_before_mid_capture_drop() {
+    let mut bg = crate::redactor::CleanBackground::new_bgra();
+    let discord = DetectedApp {
+        hwnd: 999,
+        pid: 99,
+        process_name: "Discord.exe".into(),
+        display_name: "Discord".into(),
+        window_title: "Discord".into(),
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        },
+        is_minimized: false,
+        icon_key: "discord".into(),
+    };
+    let rule = ProtectionRule::from_detected_app(&discord, RedactionMode::Hide);
+    let req = CaptureRequest {
+        rules: std::slice::from_ref(&rule),
+        detected_apps: std::slice::from_ref(&discord),
+        safe_screen_visible_rects: &[],
+        taskbar_rect: None,
+        taskbar_clock_rect: None,
+        taskbar_buttons: &[],
+        hide_openscreen_taskbar: false,
+        strategy: ProtectionStrategy::Blacklist,
+        cover_style: crate::models::CoverStyle::Solid,
+        hide_notifications: true,
+        drop_if_mid_capture_appearance: true, // Would normally drop mid-capture appearance!
+        capture_unredacted_local_max_width: 0,
+        live: true,
+        panic_blackout: true,
+        audience_view: true,
+        max_width: 320,
+    };
+    // Discord appears mid-capture (`pre = []`, `post = [discord]`): Panic Blackout MUST NOT drop!
+    let raw = RawDesktopFrame {
+        bgra: vec![180u8; 4 * 4 * 4],
+        width: 4,
+        height: 4,
+        phys_width: 4,
+        phys_height: 4,
+        work_started: Instant::now(),
+        paired_apps: Some((Vec::new(), vec![discord.clone()])),
+    };
+    let out = super::pipeline::redact_raw_bgra_frame(raw, &req, &mut bg, Instant::now())
+        .expect("Panic Blackout must never be dropped on mid-capture window appearance");
+    assert_eq!(out.masked_regions, 1);
+    assert!(out
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|px| px == &[0, 0, 0, 255]));
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore]

@@ -76,12 +76,15 @@ pub struct AppState {
     pub latest_local_raw: Arc<Mutex<Option<LatestRawAudienceFrame>>>,
     pub audience_frame_seq: std::sync::atomic::AtomicU64,
     pub local_frame_seq: std::sync::atomic::AtomicU64,
-    pub scene_gen: std::sync::atomic::AtomicU64,
+    pub scene_gen: Arc<std::sync::atomic::AtomicU64>,
+    pub last_blackout_gen: std::sync::atomic::AtomicU64,
     pub last_local_preview_request: Mutex<Option<Instant>>,
     pub frozen_state: Arc<Mutex<Option<FrozenState>>>,
     pub frozen_frame_seq: Arc<std::sync::atomic::AtomicU64>,
     pub frozen_needs_present: Arc<AtomicBool>,
     pub freeze_transition_lock: Mutex<()>,
+    /// Serializes global-shortcut registration/unregistration across recording, arming, and rebinding.
+    pub shortcut_config_lock: Mutex<()>,
     pub fps_tracker: Arc<Mutex<FpsTracker>>,
     pub last_latency_ms: Arc<Mutex<f32>>,
     pub quitting: AtomicBool,
@@ -105,7 +108,40 @@ pub(crate) fn enter_pass_through_mode(state: &AppState) {
 /// Resumes live privacy protection when the user reopens OpenScreen from the System Tray.
 pub(crate) fn resume_from_tray(state: &AppState) {
     *lock_safe(&state.live) = true;
+    state.invalidate_clean_background();
     state.invalidate_frame_caches();
+}
+
+/// Centralized Panic Blackout toggle used by UI commands, global shortcut, tray, and MCP.
+/// Immediately pushes a solid black frame into Safe Screen when activated so blackout
+/// never waits for or fails on desktop capture.
+pub(crate) fn set_panic_blackout_inner(app: &AppHandle, state: &AppState, enabled: bool) -> bool {
+    *lock_safe(&state.panic_blackout) = enabled;
+    state.invalidate_frame_caches();
+    if enabled {
+        let (w, h) = (1280u32, 720u32);
+        let mut black = vec![0u8; (w * h * 4) as usize];
+        for px in black.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let bgra = Arc::new(black);
+        let seq = state.audience_frame_seq.fetch_add(1, Ordering::Relaxed);
+        let gen = state.scene_gen.load(Ordering::Acquire);
+        *lock_safe(&state.latest_audience_raw) = Some(LatestRawAudienceFrame {
+            seq,
+            captured_at: Instant::now(),
+            bgra: Arc::clone(&bgra),
+            width: w,
+            height: h,
+            masked_regions: 1,
+            latency_ms: 0.1,
+        });
+        state.last_blackout_gen.store(gen, Ordering::Release);
+        state.safe_screen.push_frame_shared(bgra, w, h);
+    }
+    let _ = app.emit("openscreen://panic-changed", enabled);
+    let _ = app.emit("openscreen://state-changed", ());
+    enabled
 }
 
 impl AppState {
@@ -155,12 +191,14 @@ impl Default for AppState {
             latest_local_raw: Arc::new(Mutex::new(None)),
             audience_frame_seq: std::sync::atomic::AtomicU64::new(1),
             local_frame_seq: std::sync::atomic::AtomicU64::new(1),
-            scene_gen: std::sync::atomic::AtomicU64::new(1),
+            scene_gen: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            last_blackout_gen: std::sync::atomic::AtomicU64::new(0),
             last_local_preview_request: Mutex::new(None),
             frozen_state: Arc::new(Mutex::new(None)),
             frozen_frame_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             frozen_needs_present: Arc::new(AtomicBool::new(false)),
             freeze_transition_lock: Mutex::new(()),
+            shortcut_config_lock: Mutex::new(()),
             fps_tracker: Arc::new(Mutex::new(FpsTracker::default())),
             last_latency_ms: Arc::new(Mutex::new(0.0)),
             quitting: AtomicBool::new(false),
@@ -240,14 +278,15 @@ pub(crate) fn auto_protect_detected_apps(
     state: &AppState,
     detected: &[DetectedApp],
 ) -> Vec<ProtectionRule> {
-    let strategy = *lock_safe(&state.strategy);
     let (changed, rules_snapshot) = {
+        let strategy = *lock_safe(&state.strategy);
         let mut rules = lock_safe(&state.rules);
         let did_change = auto_register_new_apps(&mut rules, detected, strategy);
         (did_change, rules.clone())
     };
     if changed {
         state.invalidate_clean_background();
+        state.invalidate_frame_caches();
         let _ = sync_main_capture_bypass(app, state);
         persist_current_settings(app, state);
         let _ = app.emit("openscreen://state-changed", ());
@@ -327,7 +366,39 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
     let panic_blackout = *lock_safe(&state.panic_blackout);
     let screen_frozen = *lock_safe(&state.screen_frozen);
 
-    if live && !panic_blackout && screen_frozen {
+    // Panic Blackout short-circuit: NEVER depend on desktop capture, never drop on mid-capture
+    // window appearance, and never let Freeze or Pass-Through supersede solid black output.
+    if panic_blackout {
+        let gen = state.scene_gen.load(Ordering::Acquire);
+        if state.last_blackout_gen.load(Ordering::Acquire) == gen
+            && lock_safe(&state.latest_audience_raw).is_some()
+        {
+            return None;
+        }
+        let (w, h) = (1280u32, 720u32);
+        let mut black = vec![0u8; (w * h * 4) as usize];
+        for px in black.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let bgra = Arc::new(black);
+        if !*lock_safe(&state.panic_blackout) {
+            return None;
+        }
+        let seq = state.audience_frame_seq.fetch_add(1, Ordering::Relaxed);
+        *lock_safe(&state.latest_audience_raw) = Some(LatestRawAudienceFrame {
+            seq,
+            captured_at: Instant::now(),
+            bgra: Arc::clone(&bgra),
+            width: w,
+            height: h,
+            masked_regions: 1,
+            latency_ms: 0.1,
+        });
+        state.last_blackout_gen.store(gen, Ordering::Release);
+        return Some((bgra, w, h));
+    }
+
+    if live && screen_frozen {
         let mut guard = lock_safe(&state.frozen_state);
         if let Some(ref mut frozen) = *guard {
             let force_present = state.frozen_needs_present.swap(false, Ordering::AcqRel);
@@ -342,6 +413,11 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
             let w = frozen.width;
             let h = frozen.height;
             drop(guard);
+            // Re-check blackout and live state before publishing the frozen frame
+            if *lock_safe(&state.panic_blackout) || !*lock_safe(&state.live) {
+                state.frozen_needs_present.store(true, Ordering::Release);
+                return None;
+            }
             *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
                 captured_at: Instant::now(),
                 max_width: preview.width,
@@ -359,13 +435,22 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
     let raw_desktop = capture::capture_primary_desktop_bgra(1280, None, scene_gen, true)?;
     let started = raw_desktop.work_started;
 
-    let detected = if let Some((_, ref post)) = raw_desktop.paired_apps {
-        post.clone()
+    let detected = if let Some((ref pre, ref post)) = raw_desktop.paired_apps {
+        // Union of pre + post (deduped by hwnd) ensures transient windows present in `pre`
+        // that close before `post` are still auto-protected before redacting this frame.
+        let mut union = post.clone();
+        for p in pre {
+            if !union.iter().any(|u| u.hwnd == p.hwnd) {
+                union.push(p.clone());
+            }
+        }
+        union
     } else {
         win32_apps::enumerate_detected_apps(std::process::id())
     };
     // Auto-enable any newly opened multitasking app BEFORE redacting (Frame-0 zero-leak safety!)
     let rules = auto_protect_detected_apps(app, &state, &detected);
+    let effective_scene_gen = state.scene_gen.load(Ordering::Acquire);
 
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
     let taskbar_rect = win32_apps::get_taskbar_rect();
@@ -381,34 +466,36 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
             live,
             &rules,
         );
-    let any_taskbar_hide = hide_openscreen_taskbar
-        || strategy == ProtectionStrategy::Allowlist
-        || rules
-            .iter()
-            .any(|r| r.enabled && r.mode == RedactionMode::Hide);
+    let any_taskbar_hide = live
+        && (hide_openscreen_taskbar
+            || strategy == ProtectionStrategy::Allowlist
+            || rules
+                .iter()
+                .any(|r| r.enabled && r.mode == RedactionMode::Hide));
     let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
 
-    let mut bg = lock_safe(&state.clean_bg);
-    let req = capture::CaptureRequest {
-        rules: &rules,
-        detected_apps: &detected,
-        safe_screen_visible_rects: &safe_screen_visible,
-        taskbar_rect,
-        taskbar_clock_rect,
-        taskbar_buttons: &taskbar_buttons,
-        hide_openscreen_taskbar,
-        strategy,
-        cover_style,
-        hide_notifications,
-        drop_if_mid_capture_appearance: true,
-        capture_unredacted_local_max_width: if want_local_preview { 1280 } else { 0 },
-        live,
-        panic_blackout,
-        audience_view: true,
-        max_width: 1280,
+    let mut raw = {
+        let mut bg = lock_safe(&state.clean_bg);
+        let req = capture::CaptureRequest {
+            rules: &rules,
+            detected_apps: &detected,
+            safe_screen_visible_rects: &safe_screen_visible,
+            taskbar_rect,
+            taskbar_clock_rect,
+            taskbar_buttons: &taskbar_buttons,
+            hide_openscreen_taskbar,
+            strategy,
+            cover_style,
+            hide_notifications,
+            drop_if_mid_capture_appearance: true,
+            capture_unredacted_local_max_width: if want_local_preview { 1280 } else { 0 },
+            live,
+            panic_blackout: false,
+            audience_view: true,
+            max_width: 1280,
+        };
+        capture::redact_raw_bgra_frame(raw_desktop, &req, &mut bg, started)?
     };
-
-    let mut raw = capture::redact_raw_bgra_frame(raw_desktop, &req, &mut bg, started)?;
     let w = raw.width;
     let h = raw.height;
     let latency_ms = raw.latency_ms;
@@ -417,6 +504,19 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
 
     // Native BGRA end-to-end: zero channel swizzle & zero extra 3.7MB copy!
     let bgra = Arc::new(raw.bgra);
+
+    // Re-check freeze, blackout, and scene_gen BEFORE writing shared preview caches or
+    // returning to Safe Screen so an in-flight pre-rule/pre-blackout frame can NEVER leak!
+    if *lock_safe(&state.screen_frozen) {
+        state.frozen_needs_present.store(true, Ordering::Release);
+        return None;
+    }
+    if *lock_safe(&state.panic_blackout) {
+        return None;
+    }
+    if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen {
+        return None;
+    }
 
     *lock_safe(&state.last_latency_ms) = latency_ms;
     let now = Instant::now();
@@ -460,27 +560,18 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
         });
     }
 
-    // Re-check freeze & blackout state before returning this in-flight live frame so a
-    // concurrent Freeze or Panic Blackout activation is never clobbered on Safe Screen!
-    // Panic Blackout always takes precedence over Freeze (never drop a blackout frame).
-    if !panic_blackout && *lock_safe(&state.screen_frozen) {
-        state.frozen_needs_present.store(true, Ordering::Release);
-        return None;
-    }
-    if !panic_blackout && *lock_safe(&state.panic_blackout) {
-        return None;
-    }
-
     Some((bgra, w, h))
 }
 
 /// Toggles live privacy redaction (`live = true`) vs Pass-Through (`live = false`).
 pub(crate) fn set_live_inner(app: &AppHandle, state: &AppState, live: bool) -> bool {
     *lock_safe(&state.live) = live;
-    if live && !state.safe_screen.is_open() {
-        let _ = state.safe_screen.open_background(app.clone());
-    }
-    if !live {
+    if live {
+        state.invalidate_clean_background();
+        if !state.safe_screen.is_open() {
+            let _ = state.safe_screen.open_background(app.clone());
+        }
+    } else {
         lock_safe(&state.fps_tracker).smoothed_fps = 0.0;
         // Release active freeze cleanly when pausing engine to Standby
         let _freeze_guard = lock_safe(&state.freeze_transition_lock);
