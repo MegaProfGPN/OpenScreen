@@ -131,11 +131,18 @@ unsafe fn paint_frame_to_hdc_at(
         bottom: oy + ch,
     };
 
-    let guard = handle
-        .latest_frame
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(ref frame) = *guard else {
+    let frame = {
+        let guard = handle
+            .latest_frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|f| NativeFrameBuffer {
+            bgra: Arc::clone(&f.bgra),
+            width: f.width,
+            height: f.height,
+        })
+    };
+    let Some(frame) = frame else {
         let black = CreateSolidBrush(COLORREF(0x0000_0000));
         let _ = FillRect(hdc, &target_rect, black);
         let _ = DeleteObject(black);
@@ -243,12 +250,24 @@ unsafe fn present_d3d11_or_fallback_gdi(
             return true;
         }
         ctx.presenter = None;
-        if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
-            ctx.handle.using_d3d11.store(false, Ordering::SeqCst);
-            *ctx.handle
-                .renderer_name
+        let should_emit = {
+            let _guard = ctx
+                .handle
+                .open_lock
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = "gdi-fallback".into();
+                .unwrap_or_else(|e| e.into_inner());
+            if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+                ctx.handle.using_d3d11.store(false, Ordering::SeqCst);
+                *ctx.handle
+                    .renderer_name
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = "gdi-fallback".into();
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
             let _ = ctx.app.emit("openscreen://state-changed", ());
         }
     }
@@ -281,6 +300,11 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                         }
                     }
                     ctx.parked = is_parked;
+                    let _guard = ctx
+                        .handle
+                        .open_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
                         ctx.handle.parked.store(is_parked, Ordering::SeqCst);
                     }
@@ -297,8 +321,15 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                 let ctx = &mut *ctx_ptr;
                 if ctx.parked {
                     ctx.parked = false;
-                    if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
-                        ctx.handle.parked.store(false, Ordering::SeqCst);
+                    {
+                        let _guard = ctx
+                            .handle
+                            .open_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+                            ctx.handle.parked.store(false, Ordering::SeqCst);
+                        }
                     }
                     let (sx, sy) = ctx.saved_pos;
                     let _ = SetWindowPos(hwnd, HWND_TOP, sx, sy, 0, 0, SWP_NOSIZE);
@@ -317,6 +348,11 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                     }
                 }
                 ctx.parked = is_parked;
+                let _guard = ctx
+                    .handle
+                    .open_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
                     ctx.handle.parked.store(is_parked, Ordering::SeqCst);
                 }
@@ -329,8 +365,15 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                 let ctx = &mut *ctx_ptr;
                 if ctx.parked {
                     ctx.parked = false;
-                    if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
-                        ctx.handle.parked.store(false, Ordering::SeqCst);
+                    {
+                        let _guard = ctx
+                            .handle
+                            .open_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+                            ctx.handle.parked.store(false, Ordering::SeqCst);
+                        }
                     }
                     let (sx, sy) = ctx.saved_pos;
                     let _ = SetWindowPos(hwnd, HWND_TOP, sx, sy, 0, 0, SWP_NOSIZE);
@@ -343,12 +386,24 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                 let ctx = &mut *ctx_ptr;
                 if ctx.presenter.is_some() {
                     ctx.presenter = None;
-                    if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
-                        ctx.handle.using_d3d11.store(false, Ordering::SeqCst);
-                        *ctx.handle
-                            .renderer_name
+                    let should_emit = {
+                        let _guard = ctx
+                            .handle
+                            .open_lock
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = "gdi-zoom-compat".into();
+                            .unwrap_or_else(|e| e.into_inner());
+                        if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+                            ctx.handle.using_d3d11.store(false, Ordering::SeqCst);
+                            *ctx.handle
+                                .renderer_name
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = "gdi-zoom-compat".into();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_emit {
                         let _ = ctx.app.emit("openscreen://state-changed", ());
                     }
                 }
@@ -367,12 +422,22 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
         WM_SIZE => {
             if !ctx_ptr.is_null() {
                 let ctx = &mut *ctx_ptr;
-                if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
-                    let is_min = wparam.0 as u32 == SIZE_MINIMIZED;
-                    let prev = ctx.handle.minimized.swap(is_min, Ordering::SeqCst);
-                    if prev != is_min {
-                        let _ = ctx.app.emit("openscreen://state-changed", ());
+                let should_emit_size = {
+                    let _guard = ctx
+                        .handle
+                        .open_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+                        let is_min = wparam.0 as u32 == SIZE_MINIMIZED;
+                        let prev = ctx.handle.minimized.swap(is_min, Ordering::SeqCst);
+                        prev != is_min
+                    } else {
+                        false
                     }
+                };
+                if should_emit_size {
+                    let _ = ctx.app.emit("openscreen://state-changed", ());
                 }
                 // Immediately re-present on resize when using GPU SwapChain (never hold mutex across Present)
                 if ctx.presenter.is_some() {
@@ -524,16 +589,28 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                 let ctx = &mut *ctx_ptr;
                 // Drop D3D11 SwapChain cleanly before window destruction completes
                 ctx.presenter = None;
-                if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
-                    ctx.handle.open.store(false, Ordering::SeqCst);
-                    ctx.handle.minimized.store(false, Ordering::SeqCst);
-                    ctx.handle.parked.store(false, Ordering::SeqCst);
-                    ctx.handle.frame_pending.store(false, Ordering::SeqCst);
-                    ctx.handle.hwnd.store(0, Ordering::SeqCst);
-                    *ctx.handle
-                        .renderer_name
+                let should_emit_destroy = {
+                    let _guard = ctx
+                        .handle
+                        .open_lock
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = "stopped".into();
+                        .unwrap_or_else(|e| e.into_inner());
+                    if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+                        ctx.handle.open.store(false, Ordering::SeqCst);
+                        ctx.handle.minimized.store(false, Ordering::SeqCst);
+                        ctx.handle.parked.store(false, Ordering::SeqCst);
+                        ctx.handle.frame_pending.store(false, Ordering::SeqCst);
+                        ctx.handle.hwnd.store(0, Ordering::SeqCst);
+                        *ctx.handle
+                            .renderer_name
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = "stopped".into();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_emit_destroy {
                     let _ = ctx.app.emit("openscreen://state-changed", ());
                 }
             }

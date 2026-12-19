@@ -590,4 +590,69 @@ fn test_classify_process_checks_exe_before_title_keywords() {
         classify_process("codec.exe", "Video Codec"),
         ("Codec".into(), "appWindow".into())
     );
+    // Native non-browser non-UWP apps must ignore title hints like "discord" or "whatsapp"
+    assert_eq!(
+        classify_process("notepad.exe", "discord-notes.txt - Notepad"),
+        ("Notepad".into(), "appWindow".into())
+    );
+    assert_eq!(
+        classify_process("explorer.exe", "WhatsApp Backup"),
+        ("Explorer".into(), "appWindow".into())
+    );
+    // UWP host still honors title hints
+    assert_eq!(
+        classify_process("ApplicationFrameHost.exe", "WhatsApp"),
+        ("WhatsApp".into(), "whatsapp".into())
+    );
+}
+
+#[test]
+fn test_browser_window_title_tail_does_not_match_other_app_taskbar_button() {
+    let chrome_rule = ProtectionRule {
+        id: "app-chrome".into(),
+        name: "Chrome".into(),
+        short_name: "Chrome".into(),
+        source_label: "chrome.exe".into(),
+        match_process: Some("chrome".into()),
+        match_title_contains: None,
+        match_any: false,
+        category: crate::models::RuleCategory::App,
+        icon_key: "chrome".into(),
+        enabled: true,
+        allowlisted: false,
+        mode: RedactionMode::Hide,
+        pinned: false,
+    };
+    let chrome_with_discord_tab = DetectedApp {
+        hwnd: 99,
+        pid: 1234,
+        process_name: "chrome.exe".into(),
+        display_name: "Discord".into(),
+        window_title: "Chat | Discord".into(),
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        },
+        is_minimized: false,
+        icon_key: "discord".into(),
+        is_semi_transparent: false,
+    };
+    let discord_btn = TaskbarAppButton {
+        name: "Discord - 1 running window".into(),
+        automation_id: "Appid: com.squirrel.Discord.Discord".into(),
+        rect: WindowRect {
+            x: 800,
+            y: 1152,
+            width: 44,
+            height: 48,
+        },
+        is_app: true,
+    };
+    assert!(!taskbar_button_matches_rule_with_apps(
+        &discord_btn,
+        &chrome_rule,
+        &[chrome_with_discord_tab]
+    ));
 }

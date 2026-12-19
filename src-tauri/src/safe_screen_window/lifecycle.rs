@@ -379,18 +379,26 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
             DispatchMessageW(&msg);
         }
 
-        if handle.generation.load(Ordering::SeqCst) == gen {
-            handle.hwnd.store(0, Ordering::SeqCst);
-            handle.open.store(false, Ordering::SeqCst);
-            handle.minimized.store(false, Ordering::SeqCst);
-            *handle
-                .renderer_name
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = "stopped".into();
-            *handle
-                .latest_frame
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+        let should_emit_closed = {
+            let _guard = handle.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if handle.generation.load(Ordering::SeqCst) == gen {
+                handle.hwnd.store(0, Ordering::SeqCst);
+                handle.open.store(false, Ordering::SeqCst);
+                handle.minimized.store(false, Ordering::SeqCst);
+                *handle
+                    .renderer_name
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = "stopped".into();
+                *handle
+                    .latest_frame
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit_closed {
             let _ = app.emit("openscreen://state-changed", ());
         }
     }

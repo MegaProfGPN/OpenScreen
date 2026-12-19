@@ -282,15 +282,18 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
         if !live {
             false
         } else {
+            let detected = win32_apps::enumerate_detected_apps(std::process::id());
+            // Auto-protect any newly opened multitasking app before capturing the frozen frame
+            let rules = auto_protect_detected_apps(app, state, &detected);
+            // Snapshot scene_gen after auto-protect so any concurrent rule/strategy/mode mutation
+            // invalidates this in-flight frozen capture before it can leak stale pixels.
+            let effective_scene_gen = state.scene_gen.load(Ordering::Acquire);
             let strategy = *lock_safe(&state.strategy);
             let cover_style = *lock_safe(&state.cover_style);
             let hide_notifications = *lock_safe(&state.hide_notifications);
             let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
             let taskbar_rect = win32_apps::get_taskbar_rect();
             let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
-            let detected = win32_apps::enumerate_detected_apps(std::process::id());
-            // Auto-protect any newly opened multitasking app before capturing the frozen frame
-            let rules = auto_protect_detected_apps(app, state, &detected);
             let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
                 || should_hide_openscreen_from_audience(
                     *lock_safe(&state.capture_bypass_enabled),
@@ -333,6 +336,15 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                 let w = fs.width;
                 let h = fs.height;
                 let _pub_guard = lock_safe(&state.publish_lock);
+                // Abort if rules, strategy, cover style, or live state changed mid-capture so
+                // a frame captured under stale protection settings is never frozen or shown.
+                if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen
+                    || !*lock_safe(&state.live)
+                {
+                    *lock_safe(&state.screen_frozen) = false;
+                    *lock_safe(&state.frozen_state) = None;
+                    return false;
+                }
                 *lock_safe(&state.frozen_state) = Some(fs);
                 *lock_safe(&state.latest_local_raw) = None;
                 state.frozen_frame_seq.fetch_add(1, Ordering::AcqRel);
@@ -353,12 +365,14 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                 true
             } else {
                 // Capture failed: do not report Frozen while live stream continues
+                let _pub_guard = lock_safe(&state.publish_lock);
                 *lock_safe(&state.screen_frozen) = false;
                 *lock_safe(&state.frozen_state) = None;
                 false
             }
         }
     } else {
+        let _pub_guard = lock_safe(&state.publish_lock);
         *lock_safe(&state.screen_frozen) = false;
         *lock_safe(&state.frozen_state) = None;
         state.invalidate_frame_caches();

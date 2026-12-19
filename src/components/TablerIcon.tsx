@@ -20,8 +20,6 @@ import {
   IconEyeOff,
   IconKey,
   IconKeyboard,
-  IconMaximize,
-  IconMinimize,
   IconMinus,
   IconPin,
   IconPinnedOff,
@@ -100,9 +98,40 @@ export function TablerIcon({
     case "minus":
       return <IconMinus {...props} />;
     case "expand":
-      return <IconMaximize {...props} />;
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={stroke}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className={className}
+          aria-hidden="true"
+        >
+          <rect x="4" y="4" width="16" height="16" rx="3" />
+        </svg>
+      );
     case "restore":
-      return <IconMinimize {...props} />;
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={stroke}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className={className}
+          aria-hidden="true"
+        >
+          <rect x="3.5" y="7.5" width="13" height="13" rx="2.8" />
+          <path d="M7.5 7.5v-1.2a2.8 2.8 0 0 1 2.8 -2.8h7.4a2.8 2.8 0 0 1 2.8 2.8v7.4a2.8 2.8 0 0 1 -2.8 2.8h-1.2" />
+        </svg>
+      );
     case "pin":
       return <IconPin {...props} />;
     case "pinOff":

@@ -87,9 +87,9 @@ export function StudioHeader({
             onClick={onMinimize}
             aria-label="Minimize window"
             title="Minimize window"
-            className="flex size-7 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
+            className="flex size-7 items-center justify-center rounded-[7px] text-secondary-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
           >
-            <TablerIcon name="minus" size={15} />
+            <TablerIcon name="minus" size={14} stroke={2} />
           </button>
 
           <button
@@ -97,9 +97,13 @@ export function StudioHeader({
             onClick={onToggleMaximize}
             aria-label={isMaximized ? "Restore window" : "Expand window"}
             title={isMaximized ? "Restore window" : "Expand window"}
-            className="flex size-7 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
+            className="flex size-7 items-center justify-center rounded-[7px] text-secondary-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
           >
-            <TablerIcon name={isMaximized ? "restore" : "expand"} size={15} />
+            <TablerIcon
+              name={isMaximized ? "restore" : "expand"}
+              size={14}
+              stroke={2}
+            />
           </button>
 
           <button
@@ -107,9 +111,9 @@ export function StudioHeader({
             onClick={onClose}
             aria-label="Hide OpenScreen to tray"
             title="Hide to System Tray (Pass-Through Screen 1 — keeps Discord stream live)"
-            className="flex size-7 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-fast hover:bg-destructive-soft hover:text-destructive-soft-foreground"
+            className="flex size-7 items-center justify-center rounded-[7px] text-secondary-foreground transition-colors duration-fast hover:bg-destructive-soft hover:text-destructive-soft-foreground"
           >
-            <TablerIcon name="close" size={15} />
+            <TablerIcon name="close" size={14} stroke={2} />
           </button>
         </div>
       </div>

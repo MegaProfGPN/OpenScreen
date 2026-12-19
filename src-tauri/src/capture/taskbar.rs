@@ -45,11 +45,18 @@ impl TaskbarButtonCache {
         if should_spawn {
             let shared = std::sync::Arc::clone(&self.shared);
             std::thread::spawn(move || {
+                struct ResetRefreshing(std::sync::Arc<std::sync::Mutex<TaskbarCacheInner>>);
+                impl Drop for ResetRefreshing {
+                    fn drop(&mut self) {
+                        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                        inner.refreshing = false;
+                    }
+                }
+                let _reset = ResetRefreshing(std::sync::Arc::clone(&shared));
                 let fresh = crate::win32_apps::enumerate_taskbar_app_buttons();
                 let mut inner = shared.lock().unwrap_or_else(|e| e.into_inner());
                 inner.buttons = fresh;
                 inner.last_scan = Some(Instant::now());
-                inner.refreshing = false;
             });
         }
 

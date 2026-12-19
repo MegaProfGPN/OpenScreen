@@ -524,11 +524,13 @@ impl DxgiDesktopCapturer {
                     let paired = if scene_gen != self.last_scene_gen || heartbeat_due {
                         // Never overwrite `last_post_apps` without a new GPU frame; union newly
                         // detected windows into the emitted pair so `last_bgra` stays protected.
+                        // Start from `latest` to preserve current Z-order & fresh titles/rects,
+                        // then keep any HWND owned by `last_paired_apps.1` so `last_bgra` stays protected.
                         let latest = crate::win32_apps::enumerate_detected_apps(std::process::id());
-                        let mut union_post = self.last_paired_apps.1.clone();
-                        for app in latest {
-                            if !union_post.iter().any(|u| u.hwnd == app.hwnd) {
-                                union_post.push(app);
+                        let mut union_post = latest;
+                        for prev in &self.last_paired_apps.1 {
+                            if !union_post.iter().any(|u| u.hwnd == prev.hwnd) {
+                                union_post.push(prev.clone());
                             }
                         }
                         (self.last_paired_apps.0.clone(), union_post)
@@ -683,11 +685,13 @@ impl DxgiDesktopCapturer {
                 // Refresh newly opened windows when scene_gen changed or heartbeat elapsed
                 // WITHOUT erasing `last_post_apps` / `last_paired_apps` owned by `last_bgra`.
                 let paired = if scene_gen != self.last_scene_gen || heartbeat_due {
+                    // Start from `latest` to preserve current Z-order & fresh titles/rects,
+                    // then keep any HWND owned by `last_paired_apps.1` so `last_bgra` stays protected.
                     let latest = crate::win32_apps::enumerate_detected_apps(std::process::id());
-                    let mut union_post = self.last_paired_apps.1.clone();
-                    for app in latest {
-                        if !union_post.iter().any(|u| u.hwnd == app.hwnd) {
-                            union_post.push(app);
+                    let mut union_post = latest;
+                    for prev in &self.last_paired_apps.1 {
+                        if !union_post.iter().any(|u| u.hwnd == prev.hwnd) {
+                            union_post.push(prev.clone());
                         }
                     }
                     (self.last_paired_apps.0.clone(), union_post)

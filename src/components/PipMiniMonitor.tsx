@@ -32,16 +32,24 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
   onToggleExpand,
 }: PipMiniMonitorProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [hasFrame, setHasFrame] = useState(false);
+  const [paintedFrame, setPaintedFrame] = useState<{
+    audienceView: boolean;
+    panicBlackout: boolean;
+  } | null>(null);
   const [maskedRegions, setMaskedRegions] = useState(0);
   const isFrozenView = Boolean(
     live && screenFrozen && audienceView && !panicBlackout
+  );
+  const showFrame = Boolean(
+    paintedFrame &&
+      paintedFrame.audienceView === audienceView &&
+      (!audienceView || paintedFrame.panicBlackout === panicBlackout)
   );
 
   // Immediately clear the canvas and hide stale frames when switching between Audience and
   // My screen so old frames never flash beneath the new label.
   useEffect(() => {
-    setHasFrame(false);
+    setPaintedFrame(null);
     setMaskedRegions(0);
     const canvas = canvasRef.current;
     if (canvas) {
@@ -57,7 +65,7 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
   // the local `My screen` preview (which is never blacked out).
   useEffect(() => {
     if (!audienceView) return;
-    setHasFrame(false);
+    setPaintedFrame(null);
     setMaskedRegions(0);
     const canvas = canvasRef.current;
     if (canvas) {
@@ -141,7 +149,13 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
             }
             lastSeq = packet.seq;
             gotFirstFrame = true;
-            setHasFrame((prev) => (prev ? prev : true));
+            setPaintedFrame((prev) =>
+              prev &&
+              prev.audienceView === audienceView &&
+              prev.panicBlackout === panicBlackout
+                ? prev
+                : { audienceView, panicBlackout }
+            );
             setMaskedRegions((prev) =>
               prev === packet.maskedRegions ? prev : packet.maskedRegions
             );
@@ -217,11 +231,11 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
         aria-label={audienceView ? "Audience Safe Screen output" : "Local display"}
         className={cn(
           "h-full w-full bg-background object-contain",
-          !hasFrame && "hidden"
+          !showFrame && "hidden"
         )}
       />
 
-      {hasFrame ? (
+      {showFrame ? (
         <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1.5 rounded-[6px] border border-foreground/10 bg-background/85 px-2 py-0.5 text-[11px] text-foreground backdrop-blur-xs">
           <span
             className={cn(

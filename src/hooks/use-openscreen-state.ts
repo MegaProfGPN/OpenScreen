@@ -94,6 +94,7 @@ export function useOpenScreenState() {
     Record<string, RedactionMode>
   >({});
   const snapshotEpochRef = useRef(0);
+  const hasSnapshotRef = useRef(false);
   const pollInFlightRef = useRef(false);
   const togglingAppsRef = useRef<Set<string>>(new Set());
   const pendingActionRef = useRef<Set<string>>(new Set());
@@ -129,6 +130,7 @@ export function useOpenScreenState() {
     try {
       const next = await openscreenBridge.getSnapshot();
       if (snapshotEpochRef.current === epoch) {
+        hasSnapshotRef.current = true;
         setSnapshot(next);
       }
     } catch {
@@ -143,6 +145,7 @@ export function useOpenScreenState() {
       .getSnapshot()
       .then((data) => {
         if (active && snapshotEpochRef.current === initialEpoch) {
+          hasSnapshotRef.current = true;
           setSnapshot(data);
         }
       })
@@ -151,21 +154,27 @@ export function useOpenScreenState() {
     const unlistenPromises = [
       openscreenBridge.onPanicChanged((enabled) => {
         if (!active) return;
-        snapshotEpochRef.current += 1;
+        if (hasSnapshotRef.current) {
+          snapshotEpochRef.current += 1;
+        }
         setSnapshot((prev) =>
           prev ? { ...prev, panicBlackout: enabled } : prev
         );
       }),
       openscreenBridge.onBypassChanged((enabled) => {
         if (!active) return;
-        snapshotEpochRef.current += 1;
+        if (hasSnapshotRef.current) {
+          snapshotEpochRef.current += 1;
+        }
         setSnapshot((prev) =>
           prev ? { ...prev, captureBypassEnabled: enabled } : prev
         );
       }),
       openscreenBridge.onFreezeChanged((frozen) => {
         if (!active) return;
-        snapshotEpochRef.current += 1;
+        if (hasSnapshotRef.current) {
+          snapshotEpochRef.current += 1;
+        }
         setSnapshot((prev) =>
           prev ? { ...prev, screenFrozen: frozen } : prev
         );
@@ -176,6 +185,7 @@ export function useOpenScreenState() {
           .getSnapshot()
           .then((data) => {
             if (active && snapshotEpochRef.current === epoch) {
+              hasSnapshotRef.current = true;
               setSnapshot(data);
             }
           })

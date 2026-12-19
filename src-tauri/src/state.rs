@@ -432,9 +432,14 @@ pub(crate) fn render_native_safe_screen_frame(
             let h = frozen.height;
             drop(guard);
             let _pub_guard = lock_safe(&state.publish_lock);
-            // Re-check blackout and live state before publishing the frozen frame
-            if *lock_safe(&state.panic_blackout) || !*lock_safe(&state.live) {
-                state.frozen_needs_present.store(true, Ordering::Release);
+            // Re-check blackout, live, and frozen state before publishing the frozen frame
+            if *lock_safe(&state.panic_blackout)
+                || !*lock_safe(&state.live)
+                || !*lock_safe(&state.screen_frozen)
+            {
+                if *lock_safe(&state.screen_frozen) {
+                    state.frozen_needs_present.store(true, Ordering::Release);
+                }
                 return None;
             }
             *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {

@@ -230,7 +230,10 @@ impl ProtectionRule {
                     Some("whatsapp" | "discord" | "telegram" | "zoom")
                 )
                 || (is_uwp_or_unscoped
-                    && matches!(self.icon_key.as_str(), "whatsapp" | "discord" | "zoom")));
+                    && matches!(
+                        self.icon_key.as_str(),
+                        "whatsapp" | "discord" | "telegram" | "zoom"
+                    )));
 
         if is_store_multi {
             if self.match_title_contains.is_none() {
@@ -247,6 +250,12 @@ impl ProtectionRule {
             if let Some(stripped) = self.id.strip_suffix("-root") {
                 self.id = stripped.to_string();
             }
+        } else if self.category == RuleCategory::App
+            && self.match_process.as_deref() == Some("applicationframehost")
+            && self.match_any
+        {
+            // Repair legacy generic UWP rules that previously set match_any=true
+            self.match_any = false;
         }
     }
 
@@ -939,5 +948,33 @@ mod tests {
         assert_ne!(r_jp.id, "app-2");
         assert_ne!(r_kr.id, "app-2");
         assert_ne!(r_jp.id, r_kr.id);
+    }
+
+    #[test]
+    fn test_normalize_promotes_telegram_uwp_and_repairs_legacy_generic_uwp() {
+        let mut tg = sample_app("ApplicationFrameHost.exe", "Telegram", false);
+        tg.display_name = "Telegram".into();
+        tg.icon_key = "telegram".into();
+        let tg_rule = ProtectionRule::from_detected_app(&tg, RedactionMode::Hide);
+        assert!(tg_rule.match_any);
+        assert_eq!(tg_rule.match_title_contains.as_deref(), Some("telegram"));
+
+        let mut legacy_calc = ProtectionRule {
+            id: "app-calculator".into(),
+            name: "Calculator".into(),
+            short_name: "Calculator".into(),
+            source_label: "ApplicationFrameHost.exe".into(),
+            match_process: Some("applicationframehost".into()),
+            match_title_contains: Some("calculator".into()),
+            match_any: true,
+            category: RuleCategory::App,
+            icon_key: "appWindow".into(),
+            enabled: true,
+            allowlisted: false,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+        legacy_calc.normalize();
+        assert!(!legacy_calc.match_any);
     }
 }

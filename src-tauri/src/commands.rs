@@ -674,6 +674,7 @@ pub(crate) async fn capture_safe_frame_binary(
     }
 
     // Fallback on-demand capture when Safe Screen is closed or cache was just invalidated
+    let fallback_scene_gen = state.scene_gen.load(Ordering::Acquire);
     let rules = lock_safe(&state.rules).clone();
     let strategy = *lock_safe(&state.strategy);
     let cover_style = *lock_safe(&state.cover_style);
@@ -732,6 +733,14 @@ pub(crate) async fn capture_safe_frame_binary(
     })
     .await
     .map_err(|e| e.to_string())?;
+
+    // Drop stale fallback preview if rules/strategy/blackout mutated mid-capture
+    if audience_view
+        && (state.scene_gen.load(Ordering::Acquire) != fallback_scene_gen
+            || *lock_safe(&state.panic_blackout) != panic_blackout)
+    {
+        return Ok(tauri::ipc::Response::new(Vec::new()));
+    }
 
     Ok(tauri::ipc::Response::new(fallback.unwrap_or_default()))
 }

@@ -312,7 +312,7 @@ pub fn taskbar_button_matches_rule_with_apps(
                 continue;
             }
             let title = app.window_title.trim();
-            if title.len() >= 3 {
+            if !crate::models::is_browser_process(&app.process_name) && title.len() >= 3 {
                 keywords.push(title.to_lowercase());
                 // Also extract trailing app-name segment from `"Document - App Name"` titles
                 for sep in [" - ", " — ", " – ", " | "] {
@@ -325,7 +325,7 @@ pub fn taskbar_button_matches_rule_with_apps(
                 }
             }
             let disp = app.display_name.trim();
-            if disp.len() >= 3 {
+            if disp.len() >= 3 && !crate::models::is_browser_process(&app.process_name) {
                 keywords.push(disp.to_lowercase());
             }
         }
@@ -453,23 +453,25 @@ pub fn enumerate_taskbar_app_buttons() -> Vec<TaskbarAppButton> {
             let auto_lower = auto_id.to_ascii_lowercase();
             let name_lower = name.trim().to_ascii_lowercase();
 
-            // Skip far-left Widgets and far-right system tray / clock controls
+            let is_win11_app_btn =
+                auto_lower.starts_with("appid:") || class_name.contains("TaskListButton");
+
+            // Skip far-left Widgets and far-right system tray / clock controls (only for non-app
+            // shell controls so real apps like Microsoft Weather or Notification Center remain hideable).
             if name_lower.is_empty()
-                || name_lower.contains("widgets")
-                || name_lower.contains("weather")
-                || name_lower.contains("show hidden icons")
-                || name_lower.contains("notification")
-                || name_lower.contains("show desktop")
-                || name_lower.contains("system clock")
-                || name_lower.contains("input indicator")
-                || auto_lower.contains("widgets")
-                || auto_lower.contains("systemtray")
+                || (!is_win11_app_btn
+                    && (name_lower.contains("widgets")
+                        || name_lower.contains("weather")
+                        || name_lower.contains("show hidden icons")
+                        || name_lower.contains("notification")
+                        || name_lower.contains("show desktop")
+                        || name_lower.contains("system clock")
+                        || name_lower.contains("input indicator")
+                        || auto_lower.contains("widgets")
+                        || auto_lower.contains("systemtray")))
             {
                 continue;
             }
-
-            let is_win11_app_btn =
-                auto_lower.starts_with("appid:") || class_name.contains("TaskListButton");
 
             // Check `is_win11_app_btn` FIRST so real apps whose AUMID contains `"copilot"`,
             // `"start"`, or `"search"` (e.g. `Microsoft.Copilot`, `Research*`, `Start11`)

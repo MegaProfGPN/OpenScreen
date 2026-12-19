@@ -122,18 +122,21 @@ pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) 
         return ("VS Code".into(), "code".into());
     }
 
-    // For browsers & UWP host (`ApplicationFrameHost.exe`), inspect web/UWP title hints.
-    if title_lower.contains("youtube") {
-        return ("YouTube".into(), "youtube".into());
-    }
-    if title_lower.contains("whatsapp") {
-        return ("WhatsApp".into(), "whatsapp".into());
-    }
-    if title_lower.contains("discord") {
-        return ("Discord".into(), "discord".into());
-    }
-    if title_lower.contains("zoom workplace") || title_lower.contains("zoom meeting") {
-        return ("Zoom".into(), "zoom".into());
+    // Only inspect web/UWP title hints for browsers & UWP host (`ApplicationFrameHost.exe`)
+    // so native apps like `notepad.exe` ("discord-notes.txt") are never misclassified.
+    if stem == "applicationframehost" || crate::models::is_browser_process(&lower) {
+        if title_lower.contains("youtube") {
+            return ("YouTube".into(), "youtube".into());
+        }
+        if title_lower.contains("whatsapp") {
+            return ("WhatsApp".into(), "whatsapp".into());
+        }
+        if title_lower.contains("discord") {
+            return ("Discord".into(), "discord".into());
+        }
+        if title_lower.contains("zoom workplace") || title_lower.contains("zoom meeting") {
+            return ("Zoom".into(), "zoom".into());
+        }
     }
 
     let browser_name = match stem {
@@ -251,7 +254,7 @@ pub use affinity::{
     display_affinity_value, get_window_physical_rect, get_windows_above_hwnd,
     set_window_capture_bypass,
 };
-pub use enumerate::enumerate_detected_apps;
+pub use enumerate::{enumerate_detected_apps, is_rect_occluded_by_popup_or_window};
 pub use taskbar::{
     enumerate_taskbar_app_buttons, get_taskbar_clock_rect, get_taskbar_rect,
     is_openscreen_taskbar_button, taskbar_button_matches_rule,

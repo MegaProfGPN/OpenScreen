@@ -140,7 +140,7 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
         EnumWindows, GetClassNameW, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW,
         GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
         IsWindowVisible, GWL_EXSTYLE, GW_OWNER, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        LWA_COLORKEY, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     struct Collector {
@@ -241,17 +241,23 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
         if (ex_style & WS_EX_LAYERED.0) != 0 {
             let mut alpha: u8 = 255;
             let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-            // Only skip truly invisible layered windows (`alpha <= 16`) so semi-transparent
-            // protected windows and fade-in/out animations are still tracked and redacted.
-            if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
-                && (flags.0 & LWA_ALPHA.0) != 0
-            {
-                if alpha <= 16 {
-                    return BOOL(1);
+            // Fail closed on UpdateLayeredWindow (Err) and LWA_COLORKEY, and only skip truly
+            // invisible layered windows (`alpha <= 16`) so semi-transparent/custom-alpha protected
+            // windows never let unprotected backgrounds punch holes through redaction.
+            if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok() {
+                if (flags.0 & LWA_ALPHA.0) != 0 {
+                    if alpha <= 16 {
+                        return BOOL(1);
+                    }
+                    if alpha < 240 {
+                        is_semi_transparent = true;
+                    }
                 }
-                if alpha < 240 {
+                if (flags.0 & LWA_COLORKEY.0) != 0 {
                     is_semi_transparent = true;
                 }
+            } else {
+                is_semi_transparent = true;
             }
         }
 
@@ -374,4 +380,150 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
 #[cfg(not(windows))]
 pub fn enumerate_detected_apps(_exclude_pid: u32) -> Vec<DetectedApp> {
     Vec::new()
+}
+
+/// Checks whether ANY visible non-cloaked window above the taskbar — including OpenScreen's own
+/// windows, unowned `WS_EX_TOOLWINDOW` popups (toast notifications from Slack/Signal/Telegram),
+/// and `WS_EX_TRANSPARENT` overlays — intersects `rect`. Used to guard frozen live-clock patching
+/// against leaking unredacted pixels into the frozen audience stream.
+#[cfg(windows)]
+pub fn is_rect_occluded_by_popup_or_window(rect: WindowRect) -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, FindWindowW, GetClassNameW, GetLayeredWindowAttributes, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_HWNDPREV,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED,
+    };
+
+    if !rect.is_valid() {
+        return false;
+    }
+
+    let x1 = rect.x.saturating_add(rect.width);
+    let y1 = rect.y.saturating_add(rect.height);
+
+    unsafe fn window_occludes(hwnd: HWND, rx0: i32, ry0: i32, rx1: i32, ry1: i32) -> bool {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return false;
+        }
+
+        let mut class_buf = [0u16; 64];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if matches!(
+                class_name.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Progman"
+                    | "WorkerW"
+                    | "EdgeUiInputTopWndClass"
+                    | "EdgeUiInputWndClass"
+            ) {
+                return false;
+            }
+        }
+
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_LAYERED.0) != 0 {
+            let mut alpha: u8 = 255;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+                && alpha <= 16
+            {
+                return false;
+            }
+        }
+
+        let mut r = RECT::default();
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut r as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        );
+        if hr.is_err() && GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        let rw = r.right.saturating_sub(r.left);
+        let rh = r.bottom.saturating_sub(r.top);
+        if rw <= 0 || rh <= 0 {
+            return false;
+        }
+        r.left < rx1 && r.right > rx0 && r.top < ry1 && r.bottom > ry0
+    }
+
+    // Preferred path: walk Z-order strictly above `Shell_TrayWnd` so windows buried behind the
+    // taskbar never cause false-positive occlusion.
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            if !tray.is_invalid() {
+                let mut cur = GetWindow(tray, GW_HWNDPREV).ok();
+                let mut guard = 0usize;
+                while let Some(hwnd) = cur {
+                    if hwnd.is_invalid() || guard >= 512 {
+                        break;
+                    }
+                    guard += 1;
+                    if window_occludes(hwnd, rect.x, rect.y, x1, y1) {
+                        return true;
+                    }
+                    cur = GetWindow(hwnd, GW_HWNDPREV).ok();
+                }
+                return false;
+            }
+        }
+    }
+
+    // Fallback when `Shell_TrayWnd` cannot be resolved: check all visible non-shell windows.
+    struct Probe {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        occluded: bool,
+    }
+    unsafe extern "system" fn probe_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let probe = &mut *(lparam.0 as *mut Probe);
+        if window_occludes(hwnd, probe.x0, probe.y0, probe.x1, probe.y1) {
+            probe.occluded = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut probe = Probe {
+        x0: rect.x,
+        y0: rect.y,
+        x1,
+        y1,
+        occluded: false,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(probe_proc),
+            LPARAM((&mut probe as *mut Probe) as isize),
+        );
+    }
+    probe.occluded
+}
+
+#[cfg(not(windows))]
+pub fn is_rect_occluded_by_popup_or_window(_rect: WindowRect) -> bool {
+    false
 }

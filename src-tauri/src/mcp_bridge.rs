@@ -828,30 +828,12 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             let strategy = *lock_safe(&state.strategy);
             {
                 let mut rules = lock_safe(&state.rules);
-                if let Some(idx) = rules.iter().position(|r| {
-                    if matches!(r.category, RuleCategory::Ocr | RuleCategory::System) {
-                        return false;
-                    }
-                    if let Some(cat) = explicit_category {
-                        if r.category != cat {
-                            return false;
-                        }
-                    }
-                    let check_tab = explicit_category != Some(RuleCategory::App);
-                    let check_app = explicit_category != Some(RuleCategory::Tab);
-                    let id_match = r.id.to_lowercase() == normalized
-                        || (check_app && r.id.to_lowercase() == format!("app-{clean_slug}"));
-                    id_match
-                        || r.name.to_lowercase() == normalized
-                        || (check_app
-                            && r.match_process
-                                .as_ref()
-                                .is_some_and(|p| p.trim().to_lowercase() == normalized))
-                        || (check_tab
-                            && r.match_title_contains
-                                .as_ref()
-                                .is_some_and(|t| t.trim().to_lowercase() == normalized))
-                }) {
+                if let Some(idx) = find_rule_index_for_set_app_rule(
+                    &rules,
+                    &normalized,
+                    &clean_slug,
+                    explicit_category,
+                ) {
                     if rules[idx].category == RuleCategory::Tab && !enabled {
                         rules.remove(idx);
                     } else if strategy == ProtectionStrategy::Allowlist
@@ -925,6 +907,55 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             let _ = app.emit("openscreen://state-changed", ());
             ok_json(build_snapshot(&state))
         }
+    }
+}
+
+/// Two-pass lookup for `SetAppRule` when `match_type` is omitted: prefer an `App` rule
+/// over a `Tab` rule so an earlier browser tab rule never shadows a native app rule.
+fn find_rule_index_for_set_app_rule(
+    rules: &[ProtectionRule],
+    normalized: &str,
+    clean_slug: &str,
+    explicit_category: Option<RuleCategory>,
+) -> Option<usize> {
+    let matches_with_cat = |r: &ProtectionRule, cat_filter: Option<RuleCategory>| {
+        if matches!(r.category, RuleCategory::Ocr | RuleCategory::System) {
+            return false;
+        }
+        if let Some(cat) = cat_filter {
+            if r.category != cat {
+                return false;
+            }
+        }
+        let check_tab = cat_filter != Some(RuleCategory::App);
+        let check_app = cat_filter != Some(RuleCategory::Tab);
+        let id_match = r.id.to_lowercase() == normalized
+            || (check_app && r.id.to_lowercase() == format!("app-{clean_slug}"));
+        id_match
+            || r.name.to_lowercase() == normalized
+            || (check_app
+                && r.match_process
+                    .as_ref()
+                    .is_some_and(|p| p.trim().to_lowercase() == normalized))
+            || (check_tab
+                && r.match_title_contains
+                    .as_ref()
+                    .is_some_and(|t| t.trim().to_lowercase() == normalized))
+    };
+
+    if explicit_category.is_some() {
+        rules
+            .iter()
+            .position(|r| matches_with_cat(r, explicit_category))
+    } else {
+        rules
+            .iter()
+            .position(|r| matches_with_cat(r, Some(RuleCategory::App)))
+            .or_else(|| {
+                rules
+                    .iter()
+                    .position(|r| matches_with_cat(r, Some(RuleCategory::Tab)))
+            })
     }
 }
 
@@ -1044,5 +1075,55 @@ mod tests {
 
         let mut cursor_small = std::io::Cursor::new(&chunked[..]);
         assert!(read_chunked_body(&mut cursor_small, 8).is_err());
+    }
+
+    #[test]
+    fn test_set_app_rule_prefers_app_rule_over_earlier_tab_rule() {
+        let rules = vec![
+            ProtectionRule {
+                id: "tab-whatsapp-1234".into(),
+                name: "WhatsApp".into(),
+                short_name: "WhatsApp".into(),
+                source_label: "Browser tab".into(),
+                match_process: None,
+                match_title_contains: Some("whatsapp".into()),
+                match_any: true,
+                category: RuleCategory::Tab,
+                icon_key: "whatsapp".into(),
+                enabled: true,
+                allowlisted: false,
+                mode: RedactionMode::Blur,
+                pinned: false,
+            },
+            ProtectionRule {
+                id: "app-whatsapp".into(),
+                name: "WhatsApp".into(),
+                short_name: "WhatsApp".into(),
+                source_label: "WhatsApp.exe".into(),
+                match_process: Some("whatsapp".into()),
+                match_title_contains: Some("whatsapp".into()),
+                match_any: true,
+                category: RuleCategory::App,
+                icon_key: "whatsapp".into(),
+                enabled: true,
+                allowlisted: false,
+                mode: RedactionMode::Hide,
+                pinned: false,
+            },
+        ];
+
+        assert_eq!(
+            find_rule_index_for_set_app_rule(&rules, "whatsapp", "whatsapp", None),
+            Some(1)
+        );
+        assert_eq!(
+            find_rule_index_for_set_app_rule(
+                &rules,
+                "whatsapp",
+                "whatsapp",
+                Some(RuleCategory::Tab)
+            ),
+            Some(0)
+        );
     }
 }

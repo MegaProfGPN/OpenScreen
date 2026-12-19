@@ -489,19 +489,21 @@ export function buildRuleForDetectedApp(
   const procLower = procTrimmed.toLowerCase();
   const browser = isBrowserApp(app);
   const isUwpHost = !browser && procLower === "applicationframehost.exe";
-  const isRootProc = !browser && procLower.endsWith(".root.exe");
   const rawStemCased = procTrimmed.replace(/\.root\.exe$/i, "").replace(/\.exe$/i, "");
   const rawStem = rawStemCased.toLowerCase();
   const isZoomProc = !browser && (rawStem === "zoom" || rawStem === "cpthost");
   const stem = isZoomProc ? "zoom" : rawStem;
   const isExplicitMultiApp =
     !browser &&
-    (isRootProc ||
-      isZoomProc ||
+    (isZoomProc ||
       stem === "whatsapp" ||
       stem === "discord" ||
       stem === "telegram" ||
-      stem === "zoom");
+      stem === "zoom" ||
+      (isUwpHost &&
+        ["whatsapp", "discord", "telegram", "zoom"].includes(
+          app.iconKey.toLowerCase()
+        )));
   const nonUwpClassified = classifyNonUwpProcessName(stem, rawStemCased, app.displayName);
   const displayName = browser
     ? canonicalBrowserName(procLower)
@@ -590,7 +592,7 @@ export function extractTabKeyword(windowTitle: string): string | null {
   const candidate =
     segments.length >= 2 ? segments[segments.length - 1] : cleaned;
   if (
-    /^(new tab|untitled|about:blank|work|personal|profile \d+)$/i.test(
+    /^(new tab|new incognito tab|new inprivate tab|new private tab|private browsing|inprivate|incognito|private|guest|untitled|about:blank|work|personal|profile \d+)$/i.test(
       candidate
     ) ||
     BARE_BROWSER_NAME_RE.test(candidate)

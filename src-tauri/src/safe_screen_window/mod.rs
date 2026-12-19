@@ -154,6 +154,7 @@ impl SafeScreenHandle {
             self.frame_pending.store(false, Ordering::SeqCst);
             self.hwnd.store(0, Ordering::SeqCst);
             *self.renderer_name.lock().unwrap_or_else(|e| e.into_inner()) = "stopped".into();
+            *self.latest_frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if raw != 0 {
                 lifecycle::request_close(raw);
             }
