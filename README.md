@@ -32,7 +32,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 
 ### 3 Real-Time Privacy Modes
 - **Blur** — Deep, fast 4× pyramid Gaussian-style privacy blur over sensitive windows while keeping their taskbar icons visible.
-- **Cover** — Instant solid pure-black (`#000000`) redaction box (with optional `Paused` or `Frosted` styles in the footer) while keeping taskbar icons visible.
+- **Cover** — Instant solid pure-black (`#000000`) redaction box (with optional `Frosted` style in the footer) while keeping taskbar icons visible.
 - **Hide (Stealth)** — Completely removes the window to reveal your real Windows desktop (wallpaper + desktop icons) and any unprotected windows behind it, **automatically removes the app's taskbar icon**, and smoothly compacts the remaining taskbar icons with zero empty gap.
 
 ### Smart Protection Controls
@@ -49,7 +49,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 
 ## Get Started in 30 Seconds
 
-1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_5.0.25_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v5.0.25`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
+1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_5.0.27_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v5.0.27`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
 2. **Share Safe Screen** — In **Discord, Zoom, Google Meet, or OBS**, choose **Share Window / Application → `OpenScreen Safe Screen`**.
 3. **Multitask with Confidence** — Pick **Blur**, **Cover**, or **Hide** per app, click **`+ Tab`** on browsers, or switch to **`Show only`** mode while checking the live **Audience / My screen** monitor.
 
@@ -77,7 +77,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 # Install frontend dependencies
 npm install
 
-# Run Rust linter & unit tests (78 tests)
+# Run Rust linter & unit tests (79 tests)
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 

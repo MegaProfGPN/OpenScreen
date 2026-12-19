@@ -389,7 +389,7 @@ pub fn enumerate_detected_apps(_exclude_pid: u32) -> Vec<DetectedApp> {
 #[cfg(windows)]
 pub fn is_rect_occluded_by_popup_or_window(rect: WindowRect) -> bool {
     use windows::core::w;
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows::Win32::Foundation::{SetLastError, BOOL, HWND, LPARAM, RECT, WIN32_ERROR};
     use windows::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     };
@@ -469,20 +469,19 @@ pub fn is_rect_occluded_by_popup_or_window(rect: WindowRect) -> bool {
     }
 
     // Preferred path: walk Z-order strictly above `Shell_TrayWnd` so windows buried behind the
-    // taskbar never cause false-positive occlusion. Fail CLOSED if the walk hits the loop guard
-    // or a concurrent window-destruction error.
+    // taskbar never cause false-positive occlusion. Clear thread-local `GetLastError` before
+    // each `GetWindow` call because Win32 `GetWindow` does not reset it when returning NULL at
+    // the top of Z-order; real errors (e.g. ERROR_INVALID_WINDOW_HANDLE) still fail closed.
     unsafe {
         if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
             if !tray.is_invalid() {
+                SetLastError(WIN32_ERROR(0));
                 let mut cur_res = GetWindow(tray, GW_HWNDPREV);
                 let mut guard = 0usize;
                 loop {
                     let hwnd = match cur_res {
-                        Ok(h) if !h.is_invalid() => h,
-                        Ok(_) => return false,
+                        Ok(h) => h,
                         Err(err) => {
-                            // `GetWindow` returns null/zero-code at the top of Z-order; any real
-                            // Win32 error (e.g. ERROR_INVALID_WINDOW_HANDLE) fails closed.
                             return err.code().0 != 0;
                         }
                     };
@@ -493,6 +492,7 @@ pub fn is_rect_occluded_by_popup_or_window(rect: WindowRect) -> bool {
                     if window_occludes(hwnd, rect.x, rect.y, x1, y1) {
                         return true;
                     }
+                    SetLastError(WIN32_ERROR(0));
                     cur_res = GetWindow(hwnd, GW_HWNDPREV);
                 }
             }

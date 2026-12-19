@@ -405,27 +405,16 @@ pub(crate) fn update_freeze_shortcut_inner(
         let old_sc = *lock_safe(&state.freeze_shortcut_parsed);
 
         if is_armed && new_sc != old_sc {
-            if !is_recording {
-                let _ = app.global_shortcut().unregister(old_sc);
-                if let Err(err) = app.global_shortcut().register(new_sc) {
-                    if app.global_shortcut().register(old_sc).is_err() {
-                        *lock_safe(&state.freeze_enabled) = false;
-                        drop(_cfg_guard);
-                        let _ = set_screen_freeze_inner(app, state, false);
-                        persist_current_settings(app, state);
-                        let _ = app.emit("openscreen://state-changed", ());
-                    }
-                    return Err(format!("Could not register shortcut {canonical}: {err}"));
-                }
-            } else {
-                // Test-register immediately even during recording so claimed shortcuts fail fast
-                // and never overwrite the user's existing working keybind.
-                let _ = app.global_shortcut().unregister(new_sc);
-                if let Err(err) = app.global_shortcut().register(new_sc) {
-                    return Err(format!("Could not register shortcut {canonical}: {err}"));
-                }
+            // Test-register `new_sc` BEFORE unregistering `old_sc` so a claimed shortcut fails
+            // cleanly without disturbing the active binding or disarming Freeze (idempotent).
+            if let Err(err) = app.global_shortcut().register(new_sc) {
+                return Err(format!("Could not register shortcut {canonical}: {err}"));
+            }
+            if is_recording {
                 // Keep unregistered until `set_freeze_recording(false)` completes
                 let _ = app.global_shortcut().unregister(new_sc);
+            } else {
+                let _ = app.global_shortcut().unregister(old_sc);
             }
         }
 

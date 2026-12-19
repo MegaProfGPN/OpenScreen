@@ -299,8 +299,8 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                     if !ctx.parked && !IsIconic(hwnd).as_bool() {
                         let mut rc = RECT::default();
                         if GetWindowRect(hwnd, &mut rc).is_ok()
-                            && rc.left > -16000
-                            && rc.top > -16000
+                            && rc.left > -30000
+                            && rc.top > -30000
                         {
                             ctx.saved_pos = (rc.left, rc.top);
                         }
@@ -349,7 +349,7 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                 let ctx = &mut *ctx_ptr;
                 if !ctx.parked && !IsIconic(hwnd).as_bool() {
                     let mut rc = RECT::default();
-                    if GetWindowRect(hwnd, &mut rc).is_ok() && rc.left > -16000 && rc.top > -16000 {
+                    if GetWindowRect(hwnd, &mut rc).is_ok() && rc.left > -30000 && rc.top > -30000 {
                         ctx.saved_pos = (rc.left, rc.top);
                     }
                 }

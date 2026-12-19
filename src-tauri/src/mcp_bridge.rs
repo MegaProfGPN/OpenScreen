@@ -120,7 +120,25 @@ fn init_bridge_token() -> &'static str {
                 let _ = std::fs::create_dir_all(parent);
             }
             let tmp_path = path.with_file_name(format!("bridge.{}.token.tmp", std::process::id()));
-            let write_res = std::fs::write(&tmp_path, &token).and_then(|()| {
+            let write_res = {
+                #[cfg(not(windows))]
+                {
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&tmp_path)
+                        .and_then(|mut f| f.write_all(token.as_bytes()))
+                }
+                #[cfg(windows)]
+                {
+                    std::fs::write(&tmp_path, &token)
+                }
+            }
+            .and_then(|()| {
                 let mut last_err = None;
                 for attempt in 0..3 {
                     match std::fs::rename(&tmp_path, &path) {
@@ -803,7 +821,8 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                     .strip_suffix(".root.exe")
                     .or_else(|| normalized_raw.strip_suffix(".exe"))
                     .or_else(|| normalized_raw.strip_suffix(".root"))
-                    .unwrap_or(&normalized_raw);
+                    .unwrap_or(&normalized_raw)
+                    .trim();
                 if stem == "cpthost" {
                     "zoom".to_string()
                 } else {

@@ -717,4 +717,87 @@ fn test_browser_window_title_tail_does_not_match_other_app_taskbar_button() {
         &notepad_rule,
         &[notepad_with_discord_title, real_discord]
     ));
+
+    // Alias collision (`POWERPNT.EXE` -> `"PowerPoint"`) & substring collision (`"notes - Open"` -> `"OpenScreen"`)
+    let notepad_ppt = DetectedApp {
+        hwnd: 102,
+        pid: 2002,
+        process_name: "notepad.exe".into(),
+        display_name: "Notepad".into(),
+        window_title: "Deck notes - PowerPoint".into(),
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+        is_minimized: false,
+        icon_key: "appWindow".into(),
+        is_semi_transparent: false,
+    };
+    let real_ppt = DetectedApp {
+        hwnd: 103,
+        pid: 2003,
+        process_name: "POWERPNT.EXE".into(),
+        display_name: "POWERPNT".into(),
+        window_title: "Slides".into(),
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+        is_minimized: false,
+        icon_key: "appWindow".into(),
+        is_semi_transparent: false,
+    };
+    let ppt_btn = TaskbarAppButton {
+        name: "PowerPoint - 1 running window".into(),
+        automation_id: "Appid: Microsoft.Office.POWERPNT.EXE.15".into(),
+        rect: WindowRect {
+            x: 900,
+            y: 1152,
+            width: 44,
+            height: 48,
+        },
+        is_app: true,
+    };
+    assert!(!taskbar_button_matches_rule_with_apps(
+        &ppt_btn,
+        &notepad_rule,
+        &[notepad_ppt, real_ppt]
+    ));
+
+    let notepad_open = DetectedApp {
+        hwnd: 104,
+        pid: 2004,
+        process_name: "notepad.exe".into(),
+        display_name: "Notepad".into(),
+        window_title: "notes - Open".into(),
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+        is_minimized: false,
+        icon_key: "appWindow".into(),
+        is_semi_transparent: false,
+    };
+    let openscreen_btn = TaskbarAppButton {
+        name: "OpenScreen - 1 running window".into(),
+        automation_id: "Appid: com.openscreen.privacy".into(),
+        rect: WindowRect {
+            x: 950,
+            y: 1152,
+            width: 44,
+            height: 48,
+        },
+        is_app: true,
+    };
+    assert!(!taskbar_button_matches_rule_with_apps(
+        &openscreen_btn,
+        &notepad_rule,
+        &[notepad_open]
+    ));
 }

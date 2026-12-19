@@ -10,7 +10,7 @@ use std::time::Duration;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "openscreen";
-pub const SERVER_VERSION: &str = "5.0.25";
+pub const SERVER_VERSION: &str = "5.0.27";
 
 #[derive(Debug, Serialize)]
 pub struct JsonRpcResponse {
@@ -33,7 +33,7 @@ pub fn tool_definitions() -> Value {
         "tools": [
             {
                 "name": "openscreen_launch",
-                "description": "Launch the OpenScreen desktop app if it is not already running and verify connection.",
+                "description": "Launch the OpenScreen desktop app if it is not already running (or focus it and resume live protection if hidden to tray in pass-through mode).",
                 "annotations": {
                     "readOnlyHint": false,
                     "destructiveHint": false,
@@ -78,10 +78,10 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "openscreen_set_app_rule",
-                "description": "Protect or unprotect a specific app or browser tab in OpenScreen using Blur, Cover, or Hide mode.",
+                "description": "Protect or unprotect a specific app or browser tab in OpenScreen using Blur, Cover, or Hide mode. In Allowlist (Show only) mode, enabled=true hides the app (allowlisted=false). Setting enabled=false on a Tab rule removes it.",
                 "annotations": {
                     "readOnlyHint": false,
-                    "destructiveHint": false,
+                    "destructiveHint": true,
                     "idempotentHint": true,
                     "openWorldHint": false
                 },
@@ -90,6 +90,7 @@ pub fn tool_definitions() -> Value {
                     "properties": {
                         "target": {
                             "type": "string",
+                            "minLength": 1,
                             "description": "App or tab keyword to protect, e.g. 'whatsapp', 'youtube', 'discord', 'telegram', 'chrome'."
                         },
                         "mode": {
@@ -188,6 +189,7 @@ pub fn tool_definitions() -> Value {
                     "properties": {
                         "shortcut": {
                             "type": "string",
+                            "minLength": 1,
                             "description": "Keybind combination such as 'Ctrl+Shift+F', 'Alt+Z', or 'F8'."
                         }
                     },
@@ -312,7 +314,36 @@ where
 
     // Per JSON-RPC 2.0: absence of `id` indicates a notification (no response);
     // explicit `"id": null` is a request and MUST receive a response with `"id": null`.
-    let id = obj.get("id")?.clone();
+    let id = match obj.get("id") {
+        Some(v) if v.is_string() || v.is_number() || v.is_null() => v.clone(),
+        Some(_) => {
+            return Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: Value::Null,
+                result: None,
+                error: Some(JsonRpcError {
+                    code: -32600,
+                    message: "Invalid Request: 'id' must be a string, number, or null".into(),
+                }),
+            });
+        }
+        None => return None,
+    };
+    if obj
+        .get("jsonrpc")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v != "2.0")
+    {
+        return Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32600,
+                message: "Invalid Request: 'jsonrpc' must be '2.0'".into(),
+            }),
+        });
+    }
 
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
         return Some(JsonRpcResponse {
@@ -325,7 +356,21 @@ where
             }),
         });
     };
-    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    let params = match obj.get("params") {
+        None => json!({}),
+        Some(p) if p.is_object() => p.clone(),
+        Some(_) => {
+            return Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: None,
+                error: Some(JsonRpcError {
+                    code: -32602,
+                    message: "Invalid params: expected JSON object".into(),
+                }),
+            });
+        }
+    };
 
     match method {
         "initialize" => Some(JsonRpcResponse {
@@ -497,7 +542,10 @@ fn execute_stdio_tool(name: &str, args: &Value) -> Result<Value, String> {
                             && !app.process_name.eq_ignore_ascii_case("openscreen.exe")
                     })
                     .collect();
-                Ok(json!(apps))
+                Ok(json!({
+                    "guiRunning": false,
+                    "apps": apps
+                }))
             }
         };
     }
@@ -518,7 +566,27 @@ pub fn run_stdio_server() {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
-    for line in stdin.lock().lines().map_while(Result::ok) {
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                let err_resp = JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: Value::Null,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32700,
+                        message: format!("Parse error: invalid UTF-8 input ({err})"),
+                    }),
+                };
+                if let Ok(json_line) = serde_json::to_string(&err_resp) {
+                    let _ = writeln!(stdout, "{json_line}");
+                    let _ = stdout.flush();
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

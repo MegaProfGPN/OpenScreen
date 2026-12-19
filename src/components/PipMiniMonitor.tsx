@@ -148,19 +148,19 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
               const ctx = canvas.getContext("2d", { alpha: false });
               if (ctx) {
                 ctx.drawImage(bitmap, 0, 0);
+                lastSeq = packet.seq;
+                gotFirstFrame = true;
+                setPaintedFrame((prev) =>
+                  prev &&
+                  prev.audienceView === audienceView &&
+                  prev.panicBlackout === effectiveBlackout
+                    ? prev
+                    : { audienceView, panicBlackout: effectiveBlackout }
+                );
+                setMaskedRegions((prev) =>
+                  prev === packet.maskedRegions ? prev : packet.maskedRegions
+                );
               }
-              lastSeq = packet.seq;
-              gotFirstFrame = true;
-              setPaintedFrame((prev) =>
-                prev &&
-                prev.audienceView === audienceView &&
-                prev.panicBlackout === effectiveBlackout
-                  ? prev
-                  : { audienceView, panicBlackout: effectiveBlackout }
-              );
-              setMaskedRegions((prev) =>
-                prev === packet.maskedRegions ? prev : packet.maskedRegions
-              );
             }
           } finally {
             // Always release decoded image memory immediately so WebView2 never bloats!

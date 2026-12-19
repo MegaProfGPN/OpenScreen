@@ -236,6 +236,37 @@ pub fn taskbar_button_matches_rule(button: &TaskbarAppButton, rule: &ProtectionR
 /// Extended taskbar matcher that also incorporates live `detected_apps` window titles for
 /// `RuleCategory::App` rules whose executable name differs from their taskbar button label
 /// (e.g. `bitter-ai.exe` -> `"Bitter AI"`, `KOS-PostInstall.exe` -> `"KernelOS Toolbox"`).
+fn taskbar_aliases_for_stem(stem: &str) -> &'static [&'static str] {
+    match stem {
+        "code" => &["visual studio code"],
+        "devenv" => &["visual studio"],
+        "msedge" => &["microsoft edge"],
+        "chrome" => &["google chrome"],
+        "explorer" => &["file explorer"],
+        "firefox" => &["mozilla firefox"],
+        "winword" => &["word"],
+        "powerpnt" => &["powerpoint"],
+        "excel" => &["excel"],
+        "obs64" | "obs32" => &["obs studio"],
+        "acrobat" | "acrord32" => &["adobe acrobat"],
+        "soffice" => &["libreoffice"],
+        "windowsterminal" => &["terminal"],
+        "ms-teams" | "teams" => &["microsoft teams"],
+        "zoom" | "cpthost" => &["zoom workplace", "zoom"],
+        _ => &[],
+    }
+}
+
+fn stem_from_process(proc_name: &str) -> String {
+    let lower = proc_name.trim().to_lowercase();
+    let stripped = lower
+        .strip_suffix(".root.exe")
+        .or_else(|| lower.strip_suffix(".exe"))
+        .or_else(|| lower.strip_suffix(".root"))
+        .unwrap_or(&lower);
+    stripped.trim().to_string()
+}
+
 pub fn taskbar_button_matches_rule_with_apps(
     button: &TaskbarAppButton,
     rule: &ProtectionRule,
@@ -257,33 +288,10 @@ pub fn taskbar_button_matches_rule_with_apps(
 
     let mut keywords: Vec<String> = Vec::new();
     if let Some(ref p) = rule.match_process {
-        let stem = p
-            .trim()
-            .to_lowercase()
-            .trim_end_matches(".exe")
-            .trim_end_matches(".root")
-            .to_string();
+        let stem = stem_from_process(p);
         if stem.len() >= 2 {
-            match stem.as_str() {
-                "code" => keywords.push("visual studio code".into()),
-                "devenv" => keywords.push("visual studio".into()),
-                "msedge" => keywords.push("microsoft edge".into()),
-                "chrome" => keywords.push("google chrome".into()),
-                "explorer" => keywords.push("file explorer".into()),
-                "firefox" => keywords.push("mozilla firefox".into()),
-                "winword" => keywords.push("word".into()),
-                "powerpnt" => keywords.push("powerpoint".into()),
-                "excel" => keywords.push("excel".into()),
-                "obs64" | "obs32" => keywords.push("obs studio".into()),
-                "acrobat" | "acrord32" => keywords.push("adobe acrobat".into()),
-                "soffice" => keywords.push("libreoffice".into()),
-                "windowsterminal" => keywords.push("terminal".into()),
-                "ms-teams" | "teams" => keywords.push("microsoft teams".into()),
-                "zoom" | "cpthost" => {
-                    keywords.push("zoom workplace".into());
-                    keywords.push("zoom".into());
-                }
-                _ => {}
+            for alias in taskbar_aliases_for_stem(&stem) {
+                keywords.push((*alias).into());
             }
             keywords.push(stem);
         }
@@ -314,32 +322,48 @@ pub fn taskbar_button_matches_rule_with_apps(
             let title = app.window_title.trim();
             if !crate::models::is_browser_process(&app.process_name) && title.len() >= 3 {
                 keywords.push(title.to_lowercase());
-                // Only extract trailing app-name segment for non-browser apps when it doesn't
-                // collide with another unrelated app's name/process (e.g. `"notes | Discord"` or
-                // `"main.rs - OpenScreen"` must never hide Discord's or OpenScreen's taskbar icon).
-                for sep in [" - ", " — ", " – ", " | "] {
-                    if let Some((_, tail)) = title.rsplit_once(sep) {
-                        let tail = tail.trim();
-                        if tail.len() >= 3 {
-                            let tail_lower = tail.to_lowercase();
-                            let collides_with_other = tail_lower == "openscreen"
-                                || detected_apps.iter().any(|other| {
-                                    if other.hwnd == app.hwnd || rule.matches_app_identity(other) {
-                                        return false;
-                                    }
-                                    let o_stem = other
-                                        .process_name
-                                        .trim()
-                                        .to_lowercase()
-                                        .trim_end_matches(".exe")
-                                        .to_string();
-                                    tail_lower == o_stem
-                                        || tail_lower == other.display_name.trim().to_lowercase()
-                                });
-                            if !collides_with_other {
-                                keywords.push(tail_lower);
+                // Only extract the single rightmost trailing segment for non-browser apps when it
+                // cannot collide (exact, substring, space-normalized, or compact) with OpenScreen
+                // or another distinct app's stem, display name, or known taskbar alias.
+                let rightmost_tail = [" - ", " — ", " – ", " | "]
+                    .iter()
+                    .filter_map(|sep| {
+                        title
+                            .rfind(sep)
+                            .map(|pos| (pos, title[pos + sep.len()..].trim()))
+                    })
+                    .max_by_key(|(pos, _)| *pos)
+                    .map(|(_, tail)| tail);
+                if let Some(tail) = rightmost_tail.filter(|t| t.len() >= 3) {
+                    let tail_lower = tail.to_lowercase();
+                    let matches_haystack = |cand: &str| {
+                        let c_lower = cand.to_lowercase();
+                        let c_spaces = normalize_taskbar_spaces(&c_lower);
+                        let c_compact = normalize_taskbar_compact(&c_lower);
+                        taskbar_haystack_matches_keyword(
+                            &c_lower,
+                            "",
+                            &c_spaces,
+                            "",
+                            &c_compact,
+                            "",
+                            &tail_lower,
+                        )
+                    };
+                    let collides_with_other = matches_haystack("openscreen")
+                        || detected_apps.iter().any(|other| {
+                            if other.hwnd == app.hwnd || rule.matches_app_identity(other) {
+                                return false;
                             }
-                        }
+                            let o_stem = stem_from_process(&other.process_name);
+                            matches_haystack(&o_stem)
+                                || matches_haystack(other.display_name.trim())
+                                || taskbar_aliases_for_stem(&o_stem)
+                                    .iter()
+                                    .any(|alias| matches_haystack(alias))
+                        });
+                    if !collides_with_other {
+                        keywords.push(tail_lower);
                     }
                 }
             }

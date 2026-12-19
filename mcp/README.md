@@ -7,7 +7,7 @@ OpenScreen ships as **one unified Windows executable (`openscreen.exe`)** with a
 
 ## Connect to Antigravity
 
-1. Open **OpenScreen** and click **Copy MCP** inside the flyout — OpenScreen automatically generates the JSON config with your exact local `openscreen.exe` path:
+1. Add the OpenScreen server entry to your MCP config using your local `openscreen.exe` path:
 
 ```json
 {
@@ -20,7 +20,7 @@ OpenScreen ships as **one unified Windows executable (`openscreen.exe`)** with a
 }
 ```
 
-*(Install paths: MSI installs to `C:/Program Files/OpenScreen/openscreen.exe`; NSIS per-user installs to `%LOCALAPPDATA%/OpenScreen/openscreen.exe`. Use **Copy MCP** inside OpenScreen to auto-fill your exact path.)*
+*(Install paths: MSI installs to `C:/Program Files/OpenScreen/openscreen.exe`; NSIS per-user installs to `%LOCALAPPDATA%/OpenScreen/openscreen.exe`.)*
 
 *(Alternative Streamable HTTP while `openscreen.exe` is open: `"openscreen": { "url": "http://127.0.0.1:17420/mcp", "headers": { "Authorization": "Bearer <token-from-%LOCALAPPDATA%/com.openscreen.privacy/bridge.token>" } }`)*
 

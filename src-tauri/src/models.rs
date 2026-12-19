@@ -241,10 +241,17 @@ impl ProtectionRule {
 
         if is_store_multi {
             if self.match_title_contains.is_none() {
-                let kw = self
+                let proc_kw = self
                     .match_process
                     .clone()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && s != "applicationframehost");
+                let icon_kw = matches!(
+                    icon_lower.as_str(),
+                    "whatsapp" | "discord" | "telegram" | "zoom"
+                )
+                .then(|| icon_lower.clone());
+                let kw = proc_kw
+                    .or(icon_kw)
                     .unwrap_or_else(|| self.name.trim().to_lowercase());
                 if !kw.is_empty() {
                     self.match_title_contains = Some(kw);
@@ -310,7 +317,14 @@ impl ProtectionRule {
                 }
             }
             (Some(p), None) => p,
-            (None, Some(t)) => t,
+            (None, Some(t)) => {
+                // Enforce the same browser/UWP title-fallback guard for unscoped `App` rules
+                // so unrelated desktop apps editing files named e.g. `telegram-bot.ts` never match.
+                let allow_title_fallback = self.category != RuleCategory::App
+                    || proc_lower == "applicationframehost.exe"
+                    || is_browser_process(&proc_lower);
+                allow_title_fallback && t
+            }
             (None, None) => false,
         }
     }
@@ -980,5 +994,43 @@ mod tests {
         };
         legacy_calc.normalize();
         assert!(!legacy_calc.match_any);
+    }
+
+    #[test]
+    fn test_uwp_backfill_uses_icon_not_applicationframehost_and_unscoped_app_guards_titles() {
+        let mut rule = ProtectionRule {
+            id: "app-telegram".into(),
+            name: "Telegram".into(),
+            short_name: "Telegram".into(),
+            source_label: "ApplicationFrameHost.exe".into(),
+            match_process: Some("applicationframehost".into()),
+            match_title_contains: None,
+            match_any: false,
+            category: RuleCategory::App,
+            icon_key: "Telegram".into(),
+            enabled: true,
+            allowlisted: false,
+            mode: RedactionMode::Hide,
+            pinned: false,
+        };
+        rule.normalize();
+        assert!(rule.match_any);
+        assert_eq!(rule.match_title_contains.as_deref(), Some("telegram"));
+
+        // Unscoped `App` rule `(None, Some("telegram"))` must NOT match VS Code editing a file
+        let unscoped = ProtectionRule {
+            match_process: None,
+            ..rule
+        };
+        assert!(!unscoped.matches_app_identity(&sample_app(
+            "Code.exe",
+            "telegram-bot.ts - Visual Studio Code",
+            false
+        )));
+        assert!(unscoped.matches_app_identity(&sample_app(
+            "chrome.exe",
+            "Telegram Web - Google Chrome",
+            false
+        )));
     }
 }

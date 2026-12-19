@@ -95,14 +95,42 @@ export function useOpenScreenState() {
   >({});
   const snapshotEpochRef = useRef(0);
   const hasSnapshotRef = useRef(false);
-  const pendingFlagsRef = useRef<
-    Partial<
-      Pick<
-        EngineSnapshot,
-        "panicBlackout" | "captureBypassEnabled" | "screenFrozen"
-      >
-    >
-  >({});
+  const pendingFlagsRef = useRef<{
+    panicBlackout?: { value: boolean; seq: number };
+    captureBypassEnabled?: { value: boolean; seq: number };
+    screenFrozen?: { value: boolean; seq: number };
+  }>({});
+  const flagSeqRef = useRef(0);
+  const applySnapshotWithPendingFlags = useCallback(
+    (data: EngineSnapshot, reqFlagSeq: number) => {
+      const merged: EngineSnapshot = { ...data };
+      const pending = pendingFlagsRef.current;
+      if (pending.panicBlackout) {
+        if (pending.panicBlackout.seq > reqFlagSeq) {
+          merged.panicBlackout = pending.panicBlackout.value;
+        } else {
+          delete pending.panicBlackout;
+        }
+      }
+      if (pending.captureBypassEnabled) {
+        if (pending.captureBypassEnabled.seq > reqFlagSeq) {
+          merged.captureBypassEnabled = pending.captureBypassEnabled.value;
+        } else {
+          delete pending.captureBypassEnabled;
+        }
+      }
+      if (pending.screenFrozen) {
+        if (pending.screenFrozen.seq > reqFlagSeq) {
+          merged.screenFrozen = pending.screenFrozen.value;
+        } else {
+          delete pending.screenFrozen;
+        }
+      }
+      hasSnapshotRef.current = true;
+      setSnapshot(merged);
+    },
+    []
+  );
   const pollInFlightRef = useRef(false);
   const togglingAppsRef = useRef<Set<string>>(new Set());
   const pendingActionRef = useRef<Set<string>>(new Set());
@@ -135,28 +163,26 @@ export function useOpenScreenState() {
 
   const refreshSnapshot = useCallback(async () => {
     const epoch = ++snapshotEpochRef.current;
+    const reqFlagSeq = flagSeqRef.current;
     try {
       const next = await openscreenBridge.getSnapshot();
       if (snapshotEpochRef.current === epoch) {
-        hasSnapshotRef.current = true;
-        setSnapshot(next);
+        applySnapshotWithPendingFlags(next, reqFlagSeq);
       }
     } catch {
       // Ignore transient IPC refresh failures
     }
-  }, []);
+  }, [applySnapshotWithPendingFlags]);
 
   useEffect(() => {
     let active = true;
     const initialEpoch = ++snapshotEpochRef.current;
+    const initialFlagSeq = flagSeqRef.current;
     openscreenBridge
       .getSnapshot()
       .then((data) => {
         if (active && snapshotEpochRef.current === initialEpoch) {
-          hasSnapshotRef.current = true;
-          const overrides = pendingFlagsRef.current;
-          pendingFlagsRef.current = {};
-          setSnapshot({ ...data, ...overrides });
+          applySnapshotWithPendingFlags(data, initialFlagSeq);
         }
       })
       .catch(() => {});
@@ -164,10 +190,10 @@ export function useOpenScreenState() {
     const unlistenPromises = [
       openscreenBridge.onPanicChanged((enabled) => {
         if (!active) return;
+        const seq = ++flagSeqRef.current;
+        pendingFlagsRef.current.panicBlackout = { value: enabled, seq };
         if (hasSnapshotRef.current) {
           snapshotEpochRef.current += 1;
-        } else {
-          pendingFlagsRef.current.panicBlackout = enabled;
         }
         setSnapshot((prev) =>
           prev ? { ...prev, panicBlackout: enabled } : prev
@@ -175,10 +201,10 @@ export function useOpenScreenState() {
       }),
       openscreenBridge.onBypassChanged((enabled) => {
         if (!active) return;
+        const seq = ++flagSeqRef.current;
+        pendingFlagsRef.current.captureBypassEnabled = { value: enabled, seq };
         if (hasSnapshotRef.current) {
           snapshotEpochRef.current += 1;
-        } else {
-          pendingFlagsRef.current.captureBypassEnabled = enabled;
         }
         setSnapshot((prev) =>
           prev ? { ...prev, captureBypassEnabled: enabled } : prev
@@ -186,24 +212,24 @@ export function useOpenScreenState() {
       }),
       openscreenBridge.onFreezeChanged((frozen) => {
         if (!active) return;
+        const seq = ++flagSeqRef.current;
+        pendingFlagsRef.current.screenFrozen = { value: frozen, seq };
         if (hasSnapshotRef.current) {
           snapshotEpochRef.current += 1;
-        } else {
-          pendingFlagsRef.current.screenFrozen = frozen;
         }
         setSnapshot((prev) =>
           prev ? { ...prev, screenFrozen: frozen } : prev
         );
       }),
       openscreenBridge.onStateChanged(() => {
+        if (!active) return;
         const epoch = ++snapshotEpochRef.current;
+        const reqFlagSeq = flagSeqRef.current;
         openscreenBridge
           .getSnapshot()
           .then((data) => {
             if (active && snapshotEpochRef.current === epoch) {
-              hasSnapshotRef.current = true;
-              pendingFlagsRef.current = {};
-              setSnapshot(data);
+              applySnapshotWithPendingFlags(data, reqFlagSeq);
             }
           })
           .catch(() => {});
@@ -216,7 +242,7 @@ export function useOpenScreenState() {
         p.then((unlisten) => unlisten()).catch(() => {})
       );
     };
-  }, []);
+  }, [applySnapshotWithPendingFlags]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -242,18 +268,20 @@ export function useOpenScreenState() {
   useEffect(() => {
     let active = true;
     const id = window.setInterval(() => {
-      if (document.visibilityState !== "visible" || pollInFlightRef.current)
+      if (
+        document.visibilityState !== "visible" ||
+        pollInFlightRef.current ||
+        !hasSnapshotRef.current
+      )
         return;
       pollInFlightRef.current = true;
       const epoch = snapshotEpochRef.current;
+      const reqFlagSeq = flagSeqRef.current;
       openscreenBridge
         .getSnapshot()
         .then((next) => {
           if (active && snapshotEpochRef.current === epoch) {
-            hasSnapshotRef.current = true;
-            const overrides = pendingFlagsRef.current;
-            pendingFlagsRef.current = {};
-            setSnapshot({ ...next, ...overrides });
+            applySnapshotWithPendingFlags(next, reqFlagSeq);
           }
         })
         .catch(() => {})
@@ -265,7 +293,7 @@ export function useOpenScreenState() {
       active = false;
       window.clearInterval(id);
     };
-  }, []);
+  }, [applySnapshotWithPendingFlags]);
 
   useEffect(() => {
     if (!recordingFreezeKey) return;

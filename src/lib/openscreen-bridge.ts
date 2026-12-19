@@ -468,7 +468,7 @@ function classifyNonUwpProcessName(stem: string, rawStem: string, fallbackDispla
   if (stem === "discord" || stem.startsWith("discord.") || stem === "discordcanary" || stem === "discordptb") {
     return { name: "Discord", iconKey: "discord" };
   }
-  if (stem === "telegram" || stem.startsWith("telegram.")) return { name: "Telegram", iconKey: "appWindow" };
+  if (stem === "telegram" || stem.startsWith("telegram.")) return { name: "Telegram", iconKey: "telegram" };
   if (stem === "zoom" || stem === "cpthost") return { name: "Zoom", iconKey: "zoom" };
   if (stem === "code" || stem === "cursor" || stem === "windowsterminal" || stem.startsWith("code-") || stem.startsWith("code.")) {
     return { name: "VS Code", iconKey: "code" };
@@ -566,27 +566,33 @@ const BROWSER_NAMES_PATTERN =
   "(?:google chrome|chrome|brave|microsoft edge|edge|mozilla firefox|firefox|opera|vivaldi|arc|zen(?: browser)?|waterfox|librewolf|floorp|chromium|thorium|yandex(?: browser)?|whale|internet explorer)";
 
 const PRIVATE_MODE_PATTERN =
-  "(?:\\s*\\((?:incognito|inprivate|private(?:\\s+browsing)?)\\)|\\s*[-–—]\\s*(?:incognito|inprivate|private(?:\\s+browsing)?)|\\s+private\\s+browsing)?";
+  "(?:\\s*\\((?:incognito|inprivate|private(?:\\s+browsing)?|profile\\s+\\d+)\\)|\\s*[-–—]\\s*(?:incognito|inprivate|private(?:\\s+browsing)?)|\\s+private\\s+browsing)?";
 
 const PROFILE_OR_MODE_PATTERN =
   "(?:work|personal|guest|inprivate|incognito|private(?:\\s+browsing)?|profile\\s+\\d+)";
 
+const TRAILING_MORE_PAGES_PATTERN = "(?:\\s+and\\s+\\d+\\s+more\\s+pages?)?";
+
 const BROWSER_SUFFIX_RE = new RegExp(
-  `(?:\\s+and\\s+\\d+\\s+more\\s+pages?)?(?:\\s*[-–—]\\s*${PROFILE_OR_MODE_PATTERN})?\\s*[-–—]\\s*${BROWSER_NAMES_PATTERN}${PRIVATE_MODE_PATTERN}\\s*$`,
+  `${TRAILING_MORE_PAGES_PATTERN}(?:\\s*[-–—]\\s*${PROFILE_OR_MODE_PATTERN})?\\s*[-–—]\\s*${BROWSER_NAMES_PATTERN}${PRIVATE_MODE_PATTERN}${TRAILING_MORE_PAGES_PATTERN}\\s*$`,
   "i"
 );
 
 const BARE_BROWSER_NAME_RE = new RegExp(
-  `^${BROWSER_NAMES_PATTERN}${PRIVATE_MODE_PATTERN}$`,
+  `^${BROWSER_NAMES_PATTERN}${PRIVATE_MODE_PATTERN}${TRAILING_MORE_PAGES_PATTERN}$`,
   "i"
 );
+
+const FULL_BROWSER_NAME_RE =
+  /^(?:google chrome|microsoft edge|mozilla firefox|zen browser|yandex browser|internet explorer)$/i;
 
 const GENERIC_TAB_SEGMENT_RE =
   /^(?:new tab|new incognito tab|new inprivate tab|new private tab|private browsing|inprivate|incognito|private|guest|untitled|about:blank|work|personal|profile \d+)$/i;
 
 export function extractTabKeyword(windowTitle: string): string | null {
-  const cleaned = windowTitle
-    .replace(/\u200B/g, "")
+  const withoutZwsp = windowTitle.replace(/\u200B/g, "");
+  const suffixMatch = withoutZwsp.match(BROWSER_SUFFIX_RE);
+  const cleaned = withoutZwsp
     .replace(BROWSER_SUFFIX_RE, "")
     .replace(/^\(\d+\)\s*/, "")
     .trim();
@@ -598,22 +604,31 @@ export function extractTabKeyword(windowTitle: string): string | null {
     return null;
   }
 
+  // Only treat a bare browser word inside the body as browser chrome if it matches the host
+  // browser suffix (so e.g. `"Edge - Wikipedia - Google Chrome"` keeps `"Edge"` intact!).
+  const hostSuffix = suffixMatch ? suffixMatch[0].toLowerCase() : "";
+  const isHostBrowserSegment = (seg: string): boolean => {
+    const s = seg.toLowerCase();
+    if (FULL_BROWSER_NAME_RE.test(s) || GENERIC_TAB_SEGMENT_RE.test(s)) {
+      return true;
+    }
+    if (hostSuffix && BARE_BROWSER_NAME_RE.test(s)) {
+      return hostSuffix.includes(s);
+    }
+    return false;
+  };
+
   // Prefer recognizable site/app suffix after " - " or " | " (e.g. "Lofi - YouTube" -> "YouTube")
   const segments = cleaned
     .split(/\s+[-–—|]\s+/)
     .map((s) => s.trim())
-    .filter(
-      (s) =>
-        s.length >= 2 &&
-        !BARE_BROWSER_NAME_RE.test(s) &&
-        !GENERIC_TAB_SEGMENT_RE.test(s)
-    );
+    .filter((s) => s.length >= 2 && !isHostBrowserSegment(s));
   if (segments.length === 0) return null;
   const candidate =
     segments.length >= 2 ? segments[segments.length - 1] : segments[0];
   if (
     GENERIC_TAB_SEGMENT_RE.test(candidate) ||
-    BARE_BROWSER_NAME_RE.test(candidate)
+    isHostBrowserSegment(candidate)
   ) {
     return null;
   }

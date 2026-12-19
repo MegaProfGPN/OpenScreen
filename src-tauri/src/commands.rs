@@ -392,7 +392,10 @@ pub(crate) async fn capture_safe_frame(
             })
             .await
             .map_err(|e| e.to_string())?;
-            return Ok(encoded);
+            return Ok(encoded.filter(|_| {
+                !audience_view
+                    || (!*lock_safe(&state.panic_blackout) && *lock_safe(&state.live) == live)
+            }));
         }
     }
 
@@ -407,6 +410,16 @@ pub(crate) async fn capture_safe_frame(
         return Ok(capture::encode_bgra_to_preview_scaled(
             &black, target_w, th, target_w, 1, 0.1,
         ));
+    }
+
+    // Re-read live/blackout/freeze alongside `captured_gen` right before fallback capture so
+    // any transition during prior `.await`s never leaks a Pass-Through or post-freeze frame.
+    let captured_gen = state.scene_gen.load(Ordering::Acquire);
+    let live = *lock_safe(&state.live);
+    let panic_blackout = *lock_safe(&state.panic_blackout);
+    let screen_frozen = *lock_safe(&state.screen_frozen);
+    if audience_view && (panic_blackout || (live && screen_frozen)) {
+        return Ok(None);
     }
 
     let rules = lock_safe(&state.rules).clone();
@@ -426,7 +439,6 @@ pub(crate) async fn capture_safe_frame(
     let fps_arc = Arc::clone(&state.fps_tracker);
     let latency_arc = Arc::clone(&state.last_latency_ms);
     let scene_gen_arc = Arc::clone(&state.scene_gen);
-    let captured_gen = scene_gen_arc.load(Ordering::Acquire);
 
     let frame = tauri::async_runtime::spawn_blocking(move || {
         let taskbar_rect = win32_apps::get_taskbar_rect();
@@ -499,6 +511,15 @@ pub(crate) async fn capture_safe_frame(
     .await
     .map_err(|e| e.to_string())?;
 
+    if audience_view
+        && (state.scene_gen.load(Ordering::Acquire) != captured_gen
+            || *lock_safe(&state.panic_blackout) != panic_blackout
+            || *lock_safe(&state.live) != live
+            || *lock_safe(&state.screen_frozen) != screen_frozen)
+    {
+        return Ok(None);
+    }
+
     Ok(frame)
 }
 
@@ -529,7 +550,9 @@ pub(crate) async fn capture_safe_frame_binary(
                     let (_, changed) = capture::refresh_frozen_frame_with_dirty(frozen);
                     let seq = if changed {
                         frozen_present_arc.store(true, Ordering::Release);
-                        frozen_seq_arc.fetch_add(1, Ordering::AcqRel) + 1
+                        frozen_seq_arc
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1)
                     } else {
                         frozen_seq_arc.load(Ordering::Acquire)
                     };
@@ -742,11 +765,12 @@ pub(crate) async fn capture_safe_frame_binary(
     .await
     .map_err(|e| e.to_string())?;
 
-    // Drop stale fallback preview if rules/strategy/blackout/live mutated mid-capture
+    // Drop stale fallback preview if rules/strategy/blackout/live/freeze mutated mid-capture
     if audience_view
         && (state.scene_gen.load(Ordering::Acquire) != fallback_scene_gen
             || *lock_safe(&state.panic_blackout) != panic_blackout
-            || *lock_safe(&state.live) != live)
+            || *lock_safe(&state.live) != live
+            || *lock_safe(&state.screen_frozen) != screen_frozen)
     {
         return Ok(tauri::ipc::Response::new(Vec::new()));
     }

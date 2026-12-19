@@ -619,24 +619,31 @@ pub(crate) fn render_native_safe_screen_frame(
 
 /// Toggles live privacy redaction (`live = true`) vs Pass-Through (`live = false`).
 pub(crate) fn set_live_inner(app: &AppHandle, state: &AppState, live: bool) -> bool {
-    *lock_safe(&state.live) = live;
-    // Immediately bump scene_gen so any in-flight capture taken under the old `live` flag
-    // is invalidated right away instead of racing past during `open_background()` / bypass sync.
-    state.invalidate_frame_caches();
-    if live {
-        state.invalidate_clean_background();
-        if !state.safe_screen.is_open() {
-            let _ = state.safe_screen.open_background(app.clone());
-        }
-    } else {
-        lock_safe(&state.fps_tracker).smoothed_fps = 0.0;
-        // Release active freeze cleanly when pausing engine to Standby
+    let mut emitted_unfreeze = false;
+    {
+        // Hold `freeze_transition_lock -> publish_lock` (consistent with `shortcuts.rs`) so
+        // flipping `live`, tearing down freeze, and bumping `scene_gen` are atomic with respect
+        // to `render_native_safe_screen_frame`.
         let _freeze_guard = lock_safe(&state.freeze_transition_lock);
-        if *lock_safe(&state.screen_frozen) {
-            *lock_safe(&state.screen_frozen) = false;
-            *lock_safe(&state.frozen_state) = None;
-            let _ = app.emit("openscreen://freeze-changed", false);
+        let _pub_guard = lock_safe(&state.publish_lock);
+        *lock_safe(&state.live) = live;
+        if live {
+            state.invalidate_clean_background();
+        } else {
+            lock_safe(&state.fps_tracker).smoothed_fps = 0.0;
+            if *lock_safe(&state.screen_frozen) {
+                *lock_safe(&state.screen_frozen) = false;
+                *lock_safe(&state.frozen_state) = None;
+                emitted_unfreeze = true;
+            }
         }
+        state.invalidate_frame_caches();
+    }
+    if emitted_unfreeze {
+        let _ = app.emit("openscreen://freeze-changed", false);
+    }
+    if live && !state.safe_screen.is_open() {
+        let _ = state.safe_screen.open_background(app.clone());
     }
     let _ = sync_main_capture_bypass(app, state);
     state.invalidate_frame_caches();
