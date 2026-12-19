@@ -100,7 +100,7 @@ export function StudioHeader({
             className="flex size-7 items-center justify-center rounded-[7px] text-secondary-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
           >
             <TablerIcon
-              name={isMaximized ? "restore" : "expand"}
+              name={isMaximized ? "windowRestore" : "windowMaximize"}
               size={14}
               stroke={2}
             />

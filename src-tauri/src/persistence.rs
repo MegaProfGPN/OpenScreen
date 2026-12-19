@@ -69,6 +69,11 @@ pub fn load_settings_from_path(path: &Path) -> PersistedSettings {
         }
     };
 
+    // Migrate legacy `Paused` cover style (with pause icon) to pure solid black (`Solid`)
+    if parsed.cover_style == CoverStyle::Paused {
+        parsed.cover_style = CoverStyle::Solid;
+    }
+
     // Strip obsolete OCR and system-toast rules, normalize `.root` UWP rules, and deduplicate
     parsed
         .rules
@@ -197,7 +202,7 @@ mod tests {
         assert!(loaded.freeze_enabled);
         assert_eq!(loaded.freeze_shortcut, "Alt+F9");
         assert_eq!(loaded.strategy, ProtectionStrategy::Allowlist);
-        assert_eq!(loaded.cover_style, CoverStyle::Paused);
+        assert_eq!(loaded.cover_style, CoverStyle::Solid);
         assert!(!loaded.hide_notifications);
         assert_eq!(loaded.rules.len(), 1);
         assert_eq!(loaded.rules[0].mode, RedactionMode::Cover);

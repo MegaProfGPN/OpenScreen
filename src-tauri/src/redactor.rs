@@ -358,7 +358,7 @@ fn apply_cover_with_style_inner(
         }
     };
     match style {
-        CoverStyle::Solid => apply_cover(buf, width, height, rect),
+        CoverStyle::Solid | CoverStyle::Paused => apply_cover(buf, width, height, rect),
         CoverStyle::Frosted => {
             let Some((x0, y0, x1, y1)) = clamp_rect(rect, width, height) else {
                 return;
@@ -382,55 +382,6 @@ fn apply_cover_with_style_inner(
                         buf[idx + 2] =
                             ((buf[idx + 2] as u32 * 92 + tint[2] as u32 * 164) >> 8) as u8;
                         buf[idx + 3] = 255;
-                    }
-                }
-            }
-        }
-        CoverStyle::Paused => {
-            let Some((x0, y0, x1, y1)) = clamp_rect(rect, width, height) else {
-                return;
-            };
-            let border = color(38, 42, 50);
-            let bar_col = color(212, 216, 224);
-            let ring_col = color(74, 80, 92);
-            let bg_col = color(17, 19, 23);
-            let stride = width as usize;
-            let rw = x1 - x0;
-            let rh = y1 - y0;
-            let cx = x0 + rw / 2;
-            let cy = y0 + rh / 2;
-            let badge_r = (rw.min(rh) / 10).clamp(14, 28) as isize;
-            let r_outer_sq = badge_r * badge_r;
-            let r_inner_sq = (badge_r - 2).max(1) * (badge_r - 2).max(1);
-            let bar_h = (badge_r * 45 / 100).max(5);
-            let bar_w = (badge_r / 5).max(2);
-            let bar_gap = (badge_r / 4).max(3);
-
-            for y in y0..y1 {
-                let border_y = y == y0 || y + 1 == y1;
-                let dy = y as isize - cy as isize;
-                for x in x0..x1 {
-                    let idx = (y * stride + x) * 4;
-                    if border_y || x == x0 || x + 1 == x1 {
-                        buf[idx..idx + 4].copy_from_slice(&border);
-                        continue;
-                    }
-
-                    let dx = x as isize - cx as isize;
-                    let d2 = dx * dx + dy * dy;
-                    let in_ring = rw >= 80 && rh >= 60 && d2 <= r_outer_sq && d2 >= r_inner_sq;
-                    let in_bars = rw >= 80
-                        && rh >= 60
-                        && dy.abs() <= bar_h
-                        && ((dx >= -bar_gap - bar_w && dx <= -bar_gap)
-                            || (dx >= bar_gap && dx <= bar_gap + bar_w));
-
-                    if in_bars {
-                        buf[idx..idx + 4].copy_from_slice(&bar_col);
-                    } else if in_ring {
-                        buf[idx..idx + 4].copy_from_slice(&ring_col);
-                    } else {
-                        buf[idx..idx + 4].copy_from_slice(&bg_col);
                     }
                 }
             }
@@ -851,12 +802,14 @@ mod tests {
         let mut paused = vec![240u8; 120 * 90 * 4];
         apply_cover_with_style(&mut paused, 120, 90, rect, CoverStyle::Paused);
         let corner_bg = (5 * 120 + 5) * 4;
-        assert_eq!(&paused[corner_bg..corner_bg + 3], &[17, 19, 23]);
+        assert_eq!(&paused[corner_bg..corner_bg + 4], &[0, 0, 0, 255]);
+        assert_eq!(&paused[mid..mid + 4], &[0, 0, 0, 255]);
 
-        // Native BGRA variant must match exact R<->B swapped constants
+        // Native BGRA variant must also render pure solid black without any pause icon
         let mut paused_bgra = vec![240u8; 120 * 90 * 4];
         apply_cover_with_style_bgra(&mut paused_bgra, 120, 90, rect, CoverStyle::Paused);
-        assert_eq!(&paused_bgra[corner_bg..corner_bg + 3], &[23, 19, 17]);
+        assert_eq!(&paused_bgra[corner_bg..corner_bg + 4], &[0, 0, 0, 255]);
+        assert_eq!(&paused_bgra[mid..mid + 4], &[0, 0, 0, 255]);
     }
 
     #[test]

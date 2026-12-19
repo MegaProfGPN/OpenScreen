@@ -49,7 +49,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 
 ## Get Started in 30 Seconds
 
-1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_5.0.20_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v5.0.20`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
+1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_5.0.21_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v5.0.21`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
 2. **Share Safe Screen** — In **Discord, Zoom, Google Meet, or OBS**, choose **Share Window / Application → `OpenScreen Safe Screen`**.
 3. **Multitask with Confidence** — Pick **Blur**, **Cover**, or **Hide** per app, click **`+ Tab`** on browsers, or switch to **`Show only`** mode while checking the live **Audience / My screen** monitor.
 

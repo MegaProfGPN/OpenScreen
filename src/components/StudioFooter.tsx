@@ -44,7 +44,7 @@ export function StudioFooter({
         <button
           type="button"
           onClick={onCycleCoverStyle}
-          title="Cycle Cover style: Black / Paused / Frosted"
+          title="Cycle Cover style: Black / Frosted"
           className="rounded-[6px] px-2 py-1 text-[11px] text-secondary-foreground transition-colors duration-fast hover:bg-foreground/[0.06] hover:text-foreground"
         >
           Cover: {COVER_STYLE_LABEL[coverStyle]}

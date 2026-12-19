@@ -20,11 +20,11 @@ import type {
   RedactionMode,
 } from "@/types/openscreen";
 
-const COVER_STYLE_ORDER: CoverStyle[] = ["solid", "paused", "frosted"];
+const COVER_STYLE_ORDER: CoverStyle[] = ["solid", "frosted"];
 
 export const COVER_STYLE_LABEL: Record<CoverStyle, string> = {
   solid: "Black",
-  paused: "Paused",
+  paused: "Black",
   frosted: "Frosted",
 };
 

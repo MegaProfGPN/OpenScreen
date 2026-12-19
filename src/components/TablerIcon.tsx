@@ -20,6 +20,8 @@ import {
   IconEyeOff,
   IconKey,
   IconKeyboard,
+  IconMaximize,
+  IconMinimize,
   IconMinus,
   IconPin,
   IconPinnedOff,
@@ -98,6 +100,10 @@ export function TablerIcon({
     case "minus":
       return <IconMinus {...props} />;
     case "expand":
+      return <IconMaximize {...props} />;
+    case "restore":
+      return <IconMinimize {...props} />;
+    case "windowMaximize":
       return (
         <svg
           width={size}
@@ -114,7 +120,7 @@ export function TablerIcon({
           <rect x="4" y="4" width="16" height="16" rx="3" />
         </svg>
       );
-    case "restore":
+    case "windowRestore":
       return (
         <svg
           width={size}

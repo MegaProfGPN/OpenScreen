@@ -766,11 +766,15 @@ pub(crate) fn set_cover_style(
     state: State<'_, AppState>,
     style: CoverStyle,
 ) -> CoverStyle {
-    *lock_safe(&state.cover_style) = style;
+    let effective = match style {
+        CoverStyle::Paused => CoverStyle::Solid,
+        other => other,
+    };
+    *lock_safe(&state.cover_style) = effective;
     state.invalidate_frame_caches();
     persist_current_settings(&app, &state);
     let _ = app.emit("openscreen://state-changed", ());
-    style
+    effective
 }
 
 #[tauri::command]
