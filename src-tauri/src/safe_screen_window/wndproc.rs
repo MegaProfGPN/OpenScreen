@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, PostQuitMessage, SetWindowLongPtrW, SetWindowPos, GWLP_USERDATA, HWND_BOTTOM,
-    HWND_TOP, SC_MINIMIZE, SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    GetWindowRect, IsIconic, PostQuitMessage, SetWindowLongPtrW, SetWindowPos, GWLP_USERDATA,
+    HWND_BOTTOM, HWND_TOP, SC_MINIMIZE, SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, WA_INACTIVE, WM_ACTIVATE,
     WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT,
     WM_SIZE, WM_SYSCOMMAND,
@@ -156,6 +156,9 @@ unsafe fn paint_frame_to_hdc_at(
         || frame.height <= 0
         || expected_len.is_none_or(|len| frame.bgra.len() < len)
     {
+        let black = CreateSolidBrush(COLORREF(0x0000_0000));
+        let _ = FillRect(hdc, &target_rect, black);
+        let _ = DeleteObject(black);
         return;
     }
 
@@ -164,10 +167,10 @@ unsafe fn paint_frame_to_hdc_at(
     let (dx, dy, dw, dh) = if (src_aspect - dst_aspect).abs() < 0.01 {
         (0, 0, cw, ch)
     } else if dst_aspect > src_aspect {
-        let w = ((ch as f32) * src_aspect).round().max(1.0) as i32;
+        let w = ((ch as f32) * src_aspect).round().clamp(1.0, cw as f32) as i32;
         ((cw - w) / 2, 0, w, ch)
     } else {
-        let h = ((cw as f32) / src_aspect).round().max(1.0) as i32;
+        let h = ((cw as f32) / src_aspect).round().clamp(1.0, ch as f32) as i32;
         (0, (ch - h) / 2, cw, h)
     };
 
@@ -293,9 +296,12 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                 let ((px, py), is_parked) = current_background_origin();
                 if !ctx_ptr.is_null() {
                     let ctx = &mut *ctx_ptr;
-                    if !ctx.parked {
+                    if !ctx.parked && !IsIconic(hwnd).as_bool() {
                         let mut rc = RECT::default();
-                        if GetWindowRect(hwnd, &mut rc).is_ok() {
+                        if GetWindowRect(hwnd, &mut rc).is_ok()
+                            && rc.left > -16000
+                            && rc.top > -16000
+                        {
                             ctx.saved_pos = (rc.left, rc.top);
                         }
                     }
@@ -341,9 +347,9 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
             let ((px, py), is_parked) = current_background_origin();
             if !ctx_ptr.is_null() {
                 let ctx = &mut *ctx_ptr;
-                if !ctx.parked {
+                if !ctx.parked && !IsIconic(hwnd).as_bool() {
                     let mut rc = RECT::default();
-                    if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    if GetWindowRect(hwnd, &mut rc).is_ok() && rc.left > -16000 && rc.top > -16000 {
                         ctx.saved_pos = (rc.left, rc.top);
                     }
                 }
@@ -599,6 +605,7 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                         ctx.handle.open.store(false, Ordering::SeqCst);
                         ctx.handle.minimized.store(false, Ordering::SeqCst);
                         ctx.handle.parked.store(false, Ordering::SeqCst);
+                        ctx.handle.using_d3d11.store(false, Ordering::SeqCst);
                         ctx.handle.frame_pending.store(false, Ordering::SeqCst);
                         ctx.handle.hwnd.store(0, Ordering::SeqCst);
                         *ctx.handle

@@ -331,7 +331,7 @@ pub fn apply_cover_with_style_bgra(
     apply_cover_with_style_inner(bgra, width, height, rect, style, true);
 }
 
-/// Applies the selected `CoverStyle` (`Solid`, `Frosted`, or `Paused`) over a protected rectangle.
+/// Applies the selected `CoverStyle` (`Solid` pure black — including legacy `Paused` — or `Frosted`) over a protected rectangle.
 pub fn apply_cover_with_style(
     rgba: &mut [u8],
     width: u32,

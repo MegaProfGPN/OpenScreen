@@ -198,11 +198,12 @@ export const openscreenBridge = {
   },
 
   async setCoverStyle(style: CoverStyle): Promise<CoverStyle> {
+    const normalized: CoverStyle = style === "paused" ? "solid" : style;
     if (isTauriRuntime()) {
-      return invoke<CoverStyle>("set_cover_style", { style });
+      return invoke<CoverStyle>("set_cover_style", { style: normalized });
     }
-    mockState.coverStyle = style;
-    return style;
+    mockState.coverStyle = normalized;
+    return normalized;
   },
 
   async setHideNotifications(enabled: boolean): Promise<boolean> {
@@ -526,7 +527,7 @@ export function buildRuleForDetectedApp(
     shortName: displayName,
     sourceLabel: app.processName,
     matchProcess: isUwpHost ? "applicationframehost" : stem || null,
-    matchTitleContains: isUwpHost || isExplicitMultiApp ? titleKw || stem || null : null,
+    matchTitleContains: isUwpHost || isExplicitMultiApp ? titleKw || null : null,
     matchAny: isExplicitMultiApp,
     category: "app",
     iconKey,
@@ -562,12 +563,16 @@ export function isBrowserApp(app: DetectedApp): boolean {
 }
 
 const BROWSER_NAMES_PATTERN =
-  "(?:google chrome|brave|microsoft edge|mozilla firefox|opera|vivaldi|arc|zen(?: browser)?|waterfox|librewolf|floorp|chromium|thorium|yandex(?: browser)?|whale|internet explorer)";
+  "(?:google chrome|chrome|brave|microsoft edge|edge|mozilla firefox|firefox|opera|vivaldi|arc|zen(?: browser)?|waterfox|librewolf|floorp|chromium|thorium|yandex(?: browser)?|whale|internet explorer)";
 
-const PRIVATE_MODE_PATTERN = "(?:\\s*\\((?:incognito|inprivate|private(?:\\s+browsing)?)\\)|\\s+private\\s+browsing)?";
+const PRIVATE_MODE_PATTERN =
+  "(?:\\s*\\((?:incognito|inprivate|private(?:\\s+browsing)?)\\)|\\s*[-–—]\\s*(?:incognito|inprivate|private(?:\\s+browsing)?)|\\s+private\\s+browsing)?";
+
+const PROFILE_OR_MODE_PATTERN =
+  "(?:work|personal|guest|inprivate|incognito|private(?:\\s+browsing)?|profile\\s+\\d+)";
 
 const BROWSER_SUFFIX_RE = new RegExp(
-  `(?:\\s+and\\s+\\d+\\s+more\\s+pages?)?(?:\\s*[-–—]\\s*(?:work|personal|guest|inprivate|profile\\s+\\d+))?\\s*[-–—]\\s*${BROWSER_NAMES_PATTERN}${PRIVATE_MODE_PATTERN}\\s*$`,
+  `(?:\\s+and\\s+\\d+\\s+more\\s+pages?)?(?:\\s*[-–—]\\s*${PROFILE_OR_MODE_PATTERN})?\\s*[-–—]\\s*${BROWSER_NAMES_PATTERN}${PRIVATE_MODE_PATTERN}\\s*$`,
   "i"
 );
 
@@ -576,25 +581,38 @@ const BARE_BROWSER_NAME_RE = new RegExp(
   "i"
 );
 
+const GENERIC_TAB_SEGMENT_RE =
+  /^(?:new tab|new incognito tab|new inprivate tab|new private tab|private browsing|inprivate|incognito|private|guest|untitled|about:blank|work|personal|profile \d+)$/i;
+
 export function extractTabKeyword(windowTitle: string): string | null {
   const cleaned = windowTitle
     .replace(/\u200B/g, "")
     .replace(BROWSER_SUFFIX_RE, "")
     .replace(/^\(\d+\)\s*/, "")
     .trim();
-  if (cleaned.length < 2 || BARE_BROWSER_NAME_RE.test(cleaned)) return null;
+  if (
+    cleaned.length < 2 ||
+    BARE_BROWSER_NAME_RE.test(cleaned) ||
+    GENERIC_TAB_SEGMENT_RE.test(cleaned)
+  ) {
+    return null;
+  }
 
   // Prefer recognizable site/app suffix after " - " or " | " (e.g. "Lofi - YouTube" -> "YouTube")
   const segments = cleaned
     .split(/\s+[-–—|]\s+/)
     .map((s) => s.trim())
-    .filter((s) => s.length >= 2 && !BARE_BROWSER_NAME_RE.test(s));
+    .filter(
+      (s) =>
+        s.length >= 2 &&
+        !BARE_BROWSER_NAME_RE.test(s) &&
+        !GENERIC_TAB_SEGMENT_RE.test(s)
+    );
+  if (segments.length === 0) return null;
   const candidate =
-    segments.length >= 2 ? segments[segments.length - 1] : cleaned;
+    segments.length >= 2 ? segments[segments.length - 1] : segments[0];
   if (
-    /^(new tab|new incognito tab|new inprivate tab|new private tab|private browsing|inprivate|incognito|private|guest|untitled|about:blank|work|personal|profile \d+)$/i.test(
-      candidate
-    ) ||
+    GENERIC_TAB_SEGMENT_RE.test(candidate) ||
     BARE_BROWSER_NAME_RE.test(candidate)
   ) {
     return null;

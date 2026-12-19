@@ -814,16 +814,23 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                 return err_json("Target app or tab keyword cannot be empty".into());
             }
 
+            let explicit_proc_target = !by_title
+                && (normalized_raw.ends_with(".exe")
+                    || normalized_raw.ends_with(".root")
+                    || normalized_raw == "cpthost");
             let clean_slug = slugify_id(&normalized);
-            let explicit_category = match_type.as_deref().and_then(|m| {
-                if m.eq_ignore_ascii_case("title") {
-                    Some(RuleCategory::Tab)
-                } else if m.eq_ignore_ascii_case("process") {
-                    Some(RuleCategory::App)
-                } else {
-                    None
-                }
-            });
+            let explicit_category = match_type
+                .as_deref()
+                .and_then(|m| {
+                    if m.eq_ignore_ascii_case("title") {
+                        Some(RuleCategory::Tab)
+                    } else if m.eq_ignore_ascii_case("process") {
+                        Some(RuleCategory::App)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| explicit_proc_target.then_some(RuleCategory::App));
 
             let strategy = *lock_safe(&state.strategy);
             {
@@ -932,7 +939,7 @@ fn find_rule_index_for_set_app_rule(
         let id_match = r.id.to_lowercase() == normalized
             || (check_app && r.id.to_lowercase() == format!("app-{clean_slug}"));
         id_match
-            || r.name.to_lowercase() == normalized
+            || r.name.trim().to_lowercase() == normalized
             || (check_app
                 && r.match_process
                     .as_ref()
@@ -1124,6 +1131,16 @@ mod tests {
                 Some(RuleCategory::Tab)
             ),
             Some(0)
+        );
+        // Explicit `.exe` targets resolve as `RuleCategory::App` and must never hit a `Tab` rule.
+        assert_eq!(
+            find_rule_index_for_set_app_rule(
+                &rules[..1],
+                "whatsapp",
+                "whatsapp",
+                Some(RuleCategory::App)
+            ),
+            None
         );
     }
 }

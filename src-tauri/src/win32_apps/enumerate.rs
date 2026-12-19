@@ -469,23 +469,32 @@ pub fn is_rect_occluded_by_popup_or_window(rect: WindowRect) -> bool {
     }
 
     // Preferred path: walk Z-order strictly above `Shell_TrayWnd` so windows buried behind the
-    // taskbar never cause false-positive occlusion.
+    // taskbar never cause false-positive occlusion. Fail CLOSED if the walk hits the loop guard
+    // or a concurrent window-destruction error.
     unsafe {
         if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
             if !tray.is_invalid() {
-                let mut cur = GetWindow(tray, GW_HWNDPREV).ok();
+                let mut cur_res = GetWindow(tray, GW_HWNDPREV);
                 let mut guard = 0usize;
-                while let Some(hwnd) = cur {
-                    if hwnd.is_invalid() || guard >= 512 {
-                        break;
+                loop {
+                    let hwnd = match cur_res {
+                        Ok(h) if !h.is_invalid() => h,
+                        Ok(_) => return false,
+                        Err(err) => {
+                            // `GetWindow` returns null/zero-code at the top of Z-order; any real
+                            // Win32 error (e.g. ERROR_INVALID_WINDOW_HANDLE) fails closed.
+                            return err.code().0 != 0;
+                        }
+                    };
+                    if guard >= 512 {
+                        return true;
                     }
                     guard += 1;
                     if window_occludes(hwnd, rect.x, rect.y, x1, y1) {
                         return true;
                     }
-                    cur = GetWindow(hwnd, GW_HWNDPREV).ok();
+                    cur_res = GetWindow(hwnd, GW_HWNDPREV);
                 }
-                return false;
             }
         }
     }

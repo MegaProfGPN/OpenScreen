@@ -50,6 +50,11 @@ impl TaskbarButtonCache {
                     fn drop(&mut self) {
                         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
                         inner.refreshing = false;
+                        if std::thread::panicking() {
+                            // Apply normal 2s backoff so a persistently panicking UIA call cannot
+                            // spawn a new OS thread on every capture frame.
+                            inner.last_scan = Some(Instant::now());
+                        }
                     }
                 }
                 let _reset = ResetRefreshing(std::sync::Arc::clone(&shared));

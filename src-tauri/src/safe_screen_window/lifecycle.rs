@@ -97,45 +97,75 @@ pub fn open_or_focus(
     app: AppHandle,
     background: bool,
 ) -> Result<bool, String> {
-    let _guard = handle.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let focus_hwnd = {
+        let _guard = handle.open_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    if handle.is_open() {
-        let existing = handle.hwnd();
-        if existing != 0 {
-            unsafe {
-                let hwnd = HWND(existing as *mut core::ffi::c_void);
-                if IsWindow(hwnd).as_bool() {
-                    if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindowAsync(
-                            hwnd,
-                            if background {
-                                SW_SHOWNOACTIVATE
-                            } else {
-                                SW_RESTORE
-                            },
-                        );
-                        handle.minimized.store(false, Ordering::SeqCst);
-                    } else if !background {
-                        let _ = ShowWindowAsync(hwnd, SW_SHOW);
-                    }
-                    if background {
-                        let _ = PostMessageW(hwnd, WM_APP_PARK_BACKGROUND, WPARAM(0), LPARAM(0));
+        if handle.is_open() {
+            let existing = handle.hwnd();
+            if existing != 0 {
+                unsafe {
+                    let hwnd = HWND(existing as *mut core::ffi::c_void);
+                    if IsWindow(hwnd).as_bool() {
+                        if IsIconic(hwnd).as_bool() {
+                            let _ = ShowWindowAsync(
+                                hwnd,
+                                if background {
+                                    SW_SHOWNOACTIVATE
+                                } else {
+                                    SW_RESTORE
+                                },
+                            );
+                            handle.minimized.store(false, Ordering::SeqCst);
+                        } else if !background {
+                            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+                        }
+                        if background {
+                            let _ =
+                                PostMessageW(hwnd, WM_APP_PARK_BACKGROUND, WPARAM(0), LPARAM(0));
+                            return Ok(true);
+                        } else {
+                            let _ =
+                                PostMessageW(hwnd, WM_APP_RESTORE_ON_SCREEN, WPARAM(0), LPARAM(0));
+                            Some(existing)
+                        }
                     } else {
-                        let _ = PostMessageW(hwnd, WM_APP_RESTORE_ON_SCREEN, WPARAM(0), LPARAM(0));
-                        let _ = SetForegroundWindow(hwnd);
+                        None
                     }
-                    return Ok(true);
                 }
+            } else {
+                // Window thread is still starting up: remember foreground request so it shows
+                // visibly once created instead of silently dropping it.
+                if !background {
+                    handle.pending_foreground.store(true, Ordering::SeqCst);
+                }
+                return Ok(true);
             }
         } else {
-            return Ok(true);
+            None
         }
+    };
+
+    if let Some(raw_hwnd) = focus_hwnd {
+        // Call `SetForegroundWindow` strictly outside `open_lock` to avoid latent AB-BA
+        // deadlocks when input queues are attached via IME/accessibility hooks.
+        unsafe {
+            let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+            if IsWindow(hwnd).as_bool() {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        return Ok(true);
     }
 
-    let gen = handle.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    handle.frame_pending.store(false, Ordering::SeqCst);
-    handle.open.store(true, Ordering::SeqCst);
-    handle.minimized.store(false, Ordering::SeqCst);
+    let gen = {
+        let _guard = handle.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = handle.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        handle.frame_pending.store(false, Ordering::SeqCst);
+        handle.pending_foreground.store(false, Ordering::SeqCst);
+        handle.open.store(true, Ordering::SeqCst);
+        handle.minimized.store(false, Ordering::SeqCst);
+        g
+    };
 
     let gui_handle = Arc::clone(&handle);
     let gui_app = app.clone();
@@ -335,7 +365,12 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
 
-        if background {
+        let open_foreground =
+            !background || handle.pending_foreground.swap(false, Ordering::SeqCst);
+        if open_foreground {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        } else {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
                 hwnd,
@@ -346,9 +381,6 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
                 0,
                 SWP_NOSIZE | SWP_NOACTIVATE,
             );
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
         }
 
         let should_destroy = {
@@ -385,6 +417,7 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
                 handle.hwnd.store(0, Ordering::SeqCst);
                 handle.open.store(false, Ordering::SeqCst);
                 handle.minimized.store(false, Ordering::SeqCst);
+                handle.using_d3d11.store(false, Ordering::SeqCst);
                 *handle
                     .renderer_name
                     .lock()

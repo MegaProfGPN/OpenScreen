@@ -952,6 +952,80 @@ fn test_semi_transparent_unprotected_overlay_does_not_punch_hole_in_redaction() 
     assert_eq!(out_opaque.masked_regions, 0);
 }
 
+#[test]
+fn test_merge_heartbeat_paired_apps_preserves_post_z_order_rect_and_tab_title() {
+    let rect_old = WindowRect {
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 300,
+    };
+    let rect_new = WindowRect {
+        x: 500,
+        y: 500,
+        width: 400,
+        height: 300,
+    };
+    let protected = DetectedApp {
+        hwnd: 10,
+        pid: 100,
+        process_name: "chrome.exe".into(),
+        display_name: "WhatsApp".into(),
+        window_title: "WhatsApp - Google Chrome".into(),
+        rect: rect_old,
+        is_minimized: false,
+        icon_key: "whatsapp".into(),
+        is_semi_transparent: false,
+    };
+    let opaque_below = DetectedApp {
+        hwnd: 20,
+        pid: 200,
+        process_name: "explorer.exe".into(),
+        display_name: "Explorer".into(),
+        window_title: "Files".into(),
+        rect: rect_old,
+        is_minimized: false,
+        icon_key: "appWindow".into(),
+        is_semi_transparent: false,
+    };
+    // `last_paired.1` owns `last_bgra`: protected window `10` is ON TOP of `20` showing WhatsApp.
+    let last_paired = (Vec::new(), vec![protected.clone(), opaque_below.clone()]);
+
+    // Before the next GPU frame, tab switched to "Google", moved to `rect_new`, and `opaque_below`
+    // stayed at `rect_old` (plus a brand-new window `30` opened).
+    let mut switched = protected.clone();
+    switched.window_title = "Google - Google Chrome".into();
+    switched.rect = rect_new;
+    let brand_new = DetectedApp {
+        hwnd: 30,
+        pid: 300,
+        process_name: "notepad.exe".into(),
+        display_name: "Notepad".into(),
+        window_title: "notes.txt".into(),
+        rect: rect_new,
+        is_minimized: false,
+        icon_key: "appWindow".into(),
+        is_semi_transparent: false,
+    };
+
+    let (pre, post) = super::pipeline::merge_heartbeat_paired_apps(
+        &last_paired,
+        vec![opaque_below, switched.clone(), brand_new.clone()],
+    );
+
+    // `post` must stay strictly untouched: `protected` (hwnd 10, WhatsApp, rect_old) remains z=0!
+    assert_eq!(post.len(), 2);
+    assert_eq!(post[0].hwnd, 10);
+    assert_eq!(post[0].window_title, "WhatsApp - Google Chrome");
+    assert_eq!(post[0].rect, rect_old);
+    assert_eq!(post[1].hwnd, 20);
+
+    // `pre` contains the changed & newly opened windows (not the unchanged `opaque_below`).
+    assert!(pre.iter().any(|a| a.hwnd == 30));
+    assert!(pre.iter().any(|a| a.hwnd == 10 && a.rect == rect_new));
+    assert!(!pre.iter().any(|a| a.hwnd == 20));
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore]

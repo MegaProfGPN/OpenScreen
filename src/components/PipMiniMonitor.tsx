@@ -40,10 +40,11 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
   const isFrozenView = Boolean(
     live && screenFrozen && audienceView && !panicBlackout
   );
+  const effectiveBlackout = audienceView && panicBlackout;
   const showFrame = Boolean(
     paintedFrame &&
       paintedFrame.audienceView === audienceView &&
-      (!audienceView || paintedFrame.panicBlackout === panicBlackout)
+      paintedFrame.panicBlackout === effectiveBlackout
   );
 
   // Immediately clear the canvas and hide stale frames when switching between Audience and
@@ -137,31 +138,34 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
         if (!cancelled && packet && !packet.unchanged && packet.jpeg.byteLength > 0) {
           const blob = new Blob([packet.jpeg], { type: "image/jpeg" });
           const bitmap = await createImageBitmap(blob);
-          const canvas = canvasRef.current;
-          if (!cancelled && canvas) {
-            if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-              canvas.width = bitmap.width;
-              canvas.height = bitmap.height;
+          try {
+            const canvas = canvasRef.current;
+            if (!cancelled && canvas) {
+              if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+                canvas.width = bitmap.width;
+                canvas.height = bitmap.height;
+              }
+              const ctx = canvas.getContext("2d", { alpha: false });
+              if (ctx) {
+                ctx.drawImage(bitmap, 0, 0);
+              }
+              lastSeq = packet.seq;
+              gotFirstFrame = true;
+              setPaintedFrame((prev) =>
+                prev &&
+                prev.audienceView === audienceView &&
+                prev.panicBlackout === effectiveBlackout
+                  ? prev
+                  : { audienceView, panicBlackout: effectiveBlackout }
+              );
+              setMaskedRegions((prev) =>
+                prev === packet.maskedRegions ? prev : packet.maskedRegions
+              );
             }
-            const ctx = canvas.getContext("2d", { alpha: false });
-            if (ctx) {
-              ctx.drawImage(bitmap, 0, 0);
-            }
-            lastSeq = packet.seq;
-            gotFirstFrame = true;
-            setPaintedFrame((prev) =>
-              prev &&
-              prev.audienceView === audienceView &&
-              prev.panicBlackout === panicBlackout
-                ? prev
-                : { audienceView, panicBlackout }
-            );
-            setMaskedRegions((prev) =>
-              prev === packet.maskedRegions ? prev : packet.maskedRegions
-            );
+          } finally {
+            // Always release decoded image memory immediately so WebView2 never bloats!
+            bitmap.close();
           }
-          // Release decoded image memory immediately so WebView2 never bloats!
-          bitmap.close();
         }
       } catch {
         // Ignore transient decode/IPC errors
@@ -219,7 +223,7 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
     };
-  }, [audienceView, screenFrozen, panicBlackout, live, isMaximized, isExpanded]);
+  }, [audienceView, screenFrozen, effectiveBlackout, live, isMaximized, isExpanded]);
 
   return (
     <div

@@ -1,6 +1,6 @@
 [package]
 name = "openscreen"
-version = "5.0.21"
+version = "5.0.25"
 description = "OpenScreen — Local real-time screen-sharing privacy engine with capture-bypass flyout"
 authors = ["OpenScreen"]
 edition = "2021"

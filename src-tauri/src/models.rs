@@ -222,6 +222,7 @@ impl ProtectionRule {
 
         let is_uwp_or_unscoped = self.match_process.is_none()
             || self.match_process.as_deref() == Some("applicationframehost");
+        let icon_lower = self.icon_key.to_ascii_lowercase();
         let is_store_multi = self.category == RuleCategory::App
             && (was_root_proc
                 || was_zoom_helper
@@ -230,10 +231,13 @@ impl ProtectionRule {
                     Some("whatsapp" | "discord" | "telegram" | "zoom")
                 )
                 || (is_uwp_or_unscoped
-                    && matches!(
-                        self.icon_key.as_str(),
+                    && (matches!(
+                        icon_lower.as_str(),
                         "whatsapp" | "discord" | "telegram" | "zoom"
-                    )));
+                    ) || matches!(
+                        self.match_title_contains.as_deref(),
+                        Some("whatsapp" | "discord" | "telegram" | "zoom")
+                    ))));
 
         if is_store_multi {
             if self.match_title_contains.is_none() {

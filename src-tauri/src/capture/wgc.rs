@@ -473,19 +473,11 @@ impl WgcDesktopCapturer {
                 return Ok(None);
             }
             let paired = if scene_gen != self.last_scene_gen || heartbeat_due {
-                // Keep `last_post_apps` untouched when no new GPU frame arrived so `pre_apps`
-                // retention and `last_bgra` protection remain airtight; only union in newly
-                // detected windows for the heartbeat emit!
-                // Start from `latest` to preserve current Z-order & fresh titles/rects,
-                // then keep any HWND owned by `last_paired_apps.1` so `last_bgra` stays protected.
+                // Never overwrite `last_paired_apps.1` without a new GPU frame; keep `post` intact
+                // so Z-order/rects/titles owned by `last_bgra` cannot invert or leak, and merge
+                // new/changed windows from `latest` into `pre`.
                 let latest = crate::win32_apps::enumerate_detected_apps(std::process::id());
-                let mut union_post = latest;
-                for prev in &self.last_paired_apps.1 {
-                    if !union_post.iter().any(|u| u.hwnd == prev.hwnd) {
-                        union_post.push(prev.clone());
-                    }
-                }
-                (self.last_paired_apps.0.clone(), union_post)
+                super::pipeline::merge_heartbeat_paired_apps(&self.last_paired_apps, latest)
             } else {
                 self.last_paired_apps.clone()
             };

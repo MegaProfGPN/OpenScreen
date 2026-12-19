@@ -314,12 +314,31 @@ pub fn taskbar_button_matches_rule_with_apps(
             let title = app.window_title.trim();
             if !crate::models::is_browser_process(&app.process_name) && title.len() >= 3 {
                 keywords.push(title.to_lowercase());
-                // Also extract trailing app-name segment from `"Document - App Name"` titles
+                // Only extract trailing app-name segment for non-browser apps when it doesn't
+                // collide with another unrelated app's name/process (e.g. `"notes | Discord"` or
+                // `"main.rs - OpenScreen"` must never hide Discord's or OpenScreen's taskbar icon).
                 for sep in [" - ", " — ", " – ", " | "] {
                     if let Some((_, tail)) = title.rsplit_once(sep) {
                         let tail = tail.trim();
                         if tail.len() >= 3 {
-                            keywords.push(tail.to_lowercase());
+                            let tail_lower = tail.to_lowercase();
+                            let collides_with_other = tail_lower == "openscreen"
+                                || detected_apps.iter().any(|other| {
+                                    if other.hwnd == app.hwnd || rule.matches_app_identity(other) {
+                                        return false;
+                                    }
+                                    let o_stem = other
+                                        .process_name
+                                        .trim()
+                                        .to_lowercase()
+                                        .trim_end_matches(".exe")
+                                        .to_string();
+                                    tail_lower == o_stem
+                                        || tail_lower == other.display_name.trim().to_lowercase()
+                                });
+                            if !collides_with_other {
+                                keywords.push(tail_lower);
+                            }
                         }
                     }
                 }

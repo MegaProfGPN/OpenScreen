@@ -26,6 +26,7 @@ pub struct SafeScreenHandle {
     parked: AtomicBool,
     using_d3d11: AtomicBool,
     frame_pending: AtomicBool,
+    pending_foreground: AtomicBool,
     hwnd: AtomicIsize,
     pub(crate) generation: AtomicU64,
     renderer_name: Mutex<String>,
@@ -41,6 +42,7 @@ impl Default for SafeScreenHandle {
             parked: AtomicBool::new(false),
             using_d3d11: AtomicBool::new(false),
             frame_pending: AtomicBool::new(false),
+            pending_foreground: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
             generation: AtomicU64::new(0),
             renderer_name: Mutex::new("stopped".into()),
@@ -144,19 +146,22 @@ impl SafeScreenHandle {
     pub fn close(&self, app: &AppHandle) -> Result<bool, String> {
         #[cfg(windows)]
         {
-            let _guard = self.open_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let raw = self.hwnd();
-            self.generation.fetch_add(1, Ordering::SeqCst);
-            self.open.store(false, Ordering::SeqCst);
-            self.minimized.store(false, Ordering::SeqCst);
-            self.parked.store(false, Ordering::SeqCst);
-            self.using_d3d11.store(false, Ordering::SeqCst);
-            self.frame_pending.store(false, Ordering::SeqCst);
-            self.hwnd.store(0, Ordering::SeqCst);
-            *self.renderer_name.lock().unwrap_or_else(|e| e.into_inner()) = "stopped".into();
-            *self.latest_frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            if raw != 0 {
-                lifecycle::request_close(raw);
+            {
+                let _guard = self.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let raw = self.hwnd();
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                self.open.store(false, Ordering::SeqCst);
+                self.minimized.store(false, Ordering::SeqCst);
+                self.parked.store(false, Ordering::SeqCst);
+                self.using_d3d11.store(false, Ordering::SeqCst);
+                self.frame_pending.store(false, Ordering::SeqCst);
+                self.pending_foreground.store(false, Ordering::SeqCst);
+                self.hwnd.store(0, Ordering::SeqCst);
+                *self.renderer_name.lock().unwrap_or_else(|e| e.into_inner()) = "stopped".into();
+                *self.latest_frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if raw != 0 {
+                    lifecycle::request_close(raw);
+                }
             }
             let _ = app.emit("openscreen://state-changed", ());
             Ok(false)

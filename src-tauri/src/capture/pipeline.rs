@@ -161,6 +161,37 @@ pub fn merge_bracketed_apps_with_strategy(
     }
 }
 
+/// Conservatively merges `latest` desktop windows onto `last_paired` when re-emitting `last_bgra`
+/// on heartbeat or `scene_gen` bump WITHOUT a new GPU frame:
+/// - `post` stays strictly equal to `last_paired.1` so Z-order, `is_minimized`, `rect`, and
+///   `window_title` owned by `last_bgra` can NEVER invert or be overwritten.
+/// - `pre` keeps `last_paired.0` and adds any window from `latest` that is new or changed in
+///   rect / visibility / title so newly opened apps are still seen by auto-protect & redaction.
+pub(super) fn merge_heartbeat_paired_apps(
+    last_paired: &(Vec<DetectedApp>, Vec<DetectedApp>),
+    latest: Vec<DetectedApp>,
+) -> (Vec<DetectedApp>, Vec<DetectedApp>) {
+    let mut union_pre = last_paired.0.clone();
+    for app in latest {
+        let already_same_in_post = last_paired.1.iter().any(|p| {
+            p.hwnd == app.hwnd
+                && p.rect == app.rect
+                && p.is_minimized == app.is_minimized
+                && p.window_title == app.window_title
+        });
+        let already_same_in_pre = union_pre.iter().any(|p| {
+            p.hwnd == app.hwnd
+                && p.rect == app.rect
+                && p.is_minimized == app.is_minimized
+                && p.window_title == app.window_title
+        });
+        if !already_same_in_post && !already_same_in_pre {
+            union_pre.push(app);
+        }
+    }
+    (union_pre, last_paired.1.clone())
+}
+
 /// High-FPS native-BGRA redaction pipeline operating on an already-captured `RawDesktopFrame`.
 /// Skips BGRA<->RGBA conversions, JPEG encoding, and synchronous `PrintWindow`/GDI stalls so
 /// the Safe Screen mirror sustains up to 120 FPS with minimal CPU & zero 144Hz desktop lag!

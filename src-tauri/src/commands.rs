@@ -673,8 +673,16 @@ pub(crate) async fn capture_safe_frame_binary(
         return Ok(tauri::ipc::Response::new(bytes));
     }
 
-    // Fallback on-demand capture when Safe Screen is closed or cache was just invalidated
+    // Fallback on-demand capture when Safe Screen is closed or cache was just invalidated.
+    // Re-read live/blackout/freeze right alongside `fallback_scene_gen` after prior `.await`s
+    // so a concurrent mode flip can never feed stale `live = false` into desktop capture.
     let fallback_scene_gen = state.scene_gen.load(Ordering::Acquire);
+    let live = *lock_safe(&state.live);
+    let panic_blackout = *lock_safe(&state.panic_blackout);
+    let screen_frozen = *lock_safe(&state.screen_frozen);
+    if audience_view && (panic_blackout || (live && screen_frozen)) {
+        return Ok(tauri::ipc::Response::new(Vec::new()));
+    }
     let rules = lock_safe(&state.rules).clone();
     let strategy = *lock_safe(&state.strategy);
     let cover_style = *lock_safe(&state.cover_style);
@@ -734,10 +742,11 @@ pub(crate) async fn capture_safe_frame_binary(
     .await
     .map_err(|e| e.to_string())?;
 
-    // Drop stale fallback preview if rules/strategy/blackout mutated mid-capture
+    // Drop stale fallback preview if rules/strategy/blackout/live mutated mid-capture
     if audience_view
         && (state.scene_gen.load(Ordering::Acquire) != fallback_scene_gen
-            || *lock_safe(&state.panic_blackout) != panic_blackout)
+            || *lock_safe(&state.panic_blackout) != panic_blackout
+            || *lock_safe(&state.live) != live)
     {
         return Ok(tauri::ipc::Response::new(Vec::new()));
     }

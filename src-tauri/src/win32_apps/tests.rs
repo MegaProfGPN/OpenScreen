@@ -599,10 +599,18 @@ fn test_classify_process_checks_exe_before_title_keywords() {
         classify_process("explorer.exe", "WhatsApp Backup"),
         ("Explorer".into(), "appWindow".into())
     );
-    // UWP host still honors title hints
+    // UWP host still honors title hints (including Telegram)
     assert_eq!(
         classify_process("ApplicationFrameHost.exe", "WhatsApp"),
         ("WhatsApp".into(), "whatsapp".into())
+    );
+    assert_eq!(
+        classify_process("ApplicationFrameHost.exe", "Telegram"),
+        ("Telegram".into(), "telegram".into())
+    );
+    assert_eq!(
+        classify_process("Telegram.exe", "Telegram"),
+        ("Telegram".into(), "telegram".into())
     );
 }
 
@@ -654,5 +662,59 @@ fn test_browser_window_title_tail_does_not_match_other_app_taskbar_button() {
         &discord_btn,
         &chrome_rule,
         &[chrome_with_discord_tab]
+    ));
+
+    // Non-browser app whose title ends in `" | Discord"` must NOT hide Discord's taskbar button
+    let notepad_rule = ProtectionRule {
+        id: "app-notepad".into(),
+        name: "Notepad".into(),
+        short_name: "Notepad".into(),
+        source_label: "notepad.exe".into(),
+        match_process: Some("notepad".into()),
+        match_title_contains: None,
+        match_any: false,
+        category: crate::models::RuleCategory::App,
+        icon_key: "appWindow".into(),
+        enabled: true,
+        allowlisted: false,
+        mode: RedactionMode::Hide,
+        pinned: false,
+    };
+    let notepad_with_discord_title = DetectedApp {
+        hwnd: 100,
+        pid: 2000,
+        process_name: "notepad.exe".into(),
+        display_name: "Notepad".into(),
+        window_title: "notes | Discord".into(),
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+        is_minimized: false,
+        icon_key: "appWindow".into(),
+        is_semi_transparent: false,
+    };
+    let real_discord = DetectedApp {
+        hwnd: 101,
+        pid: 2001,
+        process_name: "Discord.exe".into(),
+        display_name: "Discord".into(),
+        window_title: "Discord".into(),
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+        is_minimized: false,
+        icon_key: "discord".into(),
+        is_semi_transparent: false,
+    };
+    assert!(!taskbar_button_matches_rule_with_apps(
+        &discord_btn,
+        &notepad_rule,
+        &[notepad_with_discord_title, real_discord]
     ));
 }

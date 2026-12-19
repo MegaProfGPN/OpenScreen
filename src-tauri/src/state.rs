@@ -424,22 +424,34 @@ pub(crate) fn render_native_safe_screen_frame(
             if !changed && !force_present {
                 return None;
             }
-            if changed {
-                state.frozen_frame_seq.fetch_add(1, Ordering::AcqRel);
-            }
+            let captured_frozen_seq = if changed {
+                state
+                    .frozen_frame_seq
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1)
+            } else {
+                state.frozen_frame_seq.load(Ordering::Acquire)
+            };
             let bgra = Arc::new(frozen.bgra.clone());
             let w = frozen.width;
             let h = frozen.height;
             drop(guard);
             let _pub_guard = lock_safe(&state.publish_lock);
-            // Re-check blackout, live, and frozen state before publishing the frozen frame
+            // Re-check blackout, live, frozen state, AND frozen_frame_seq atomically so an
+            // older freeze or clock-patch tick can never overwrite a newer freeze (ABA race).
+            let still_frozen = *lock_safe(&state.screen_frozen);
+            let seq_matches = state.frozen_frame_seq.load(Ordering::Acquire) == captured_frozen_seq;
             if *lock_safe(&state.panic_blackout)
                 || !*lock_safe(&state.live)
-                || !*lock_safe(&state.screen_frozen)
+                || !still_frozen
+                || !seq_matches
             {
-                if *lock_safe(&state.screen_frozen) {
+                if still_frozen && seq_matches {
                     state.frozen_needs_present.store(true, Ordering::Release);
                 }
+                return None;
+            }
+            if state.safe_screen.generation.load(Ordering::SeqCst) != expected_gen {
                 return None;
             }
             *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
@@ -448,9 +460,7 @@ pub(crate) fn render_native_safe_screen_frame(
                 source_seq: 0,
                 frame: preview,
             });
-            if state.safe_screen.generation.load(Ordering::SeqCst) == expected_gen {
-                state.safe_screen.push_frame_shared(Arc::clone(&bgra), w, h);
-            }
+            state.safe_screen.push_frame_shared(Arc::clone(&bgra), w, h);
             return Some((bgra, w, h));
         }
     }
@@ -552,7 +562,9 @@ pub(crate) fn render_native_safe_screen_frame(
         if *lock_safe(&state.panic_blackout) {
             return None;
         }
-        if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen {
+        if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen
+            || *lock_safe(&state.live) != live
+        {
             return None;
         }
 
@@ -608,6 +620,9 @@ pub(crate) fn render_native_safe_screen_frame(
 /// Toggles live privacy redaction (`live = true`) vs Pass-Through (`live = false`).
 pub(crate) fn set_live_inner(app: &AppHandle, state: &AppState, live: bool) -> bool {
     *lock_safe(&state.live) = live;
+    // Immediately bump scene_gen so any in-flight capture taken under the old `live` flag
+    // is invalidated right away instead of racing past during `open_background()` / bypass sync.
+    state.invalidate_frame_caches();
     if live {
         state.invalidate_clean_background();
         if !state.safe_screen.is_open() {

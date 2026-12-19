@@ -5,6 +5,7 @@ import {
   IconBlur,
   IconBrandChrome,
   IconBrandDiscord,
+  IconBrandTelegram,
   IconBrandWhatsapp,
   IconBrandYoutube,
   IconBrandZoom,
@@ -16,6 +17,7 @@ import {
   IconDeviceDesktop,
   IconDotsVertical,
   IconDualScreen,
+  IconExternalLink,
   IconEye,
   IconEyeOff,
   IconKey,
@@ -55,6 +57,8 @@ export function TablerIcon({
       return <IconBrandYoutube {...props} />;
     case "discord":
       return <IconBrandDiscord {...props} />;
+    case "telegram":
+      return <IconBrandTelegram {...props} />;
     case "zoom":
       return <IconBrandZoom {...props} />;
     case "chrome":
@@ -85,6 +89,8 @@ export function TablerIcon({
       return <IconDotsVertical {...props} />;
     case "dualScreen":
       return <IconDualScreen {...props} />;
+    case "externalLink":
+      return <IconExternalLink {...props} />;
     case "shieldLock":
       return <IconShieldLock {...props} />;
     case "refresh":

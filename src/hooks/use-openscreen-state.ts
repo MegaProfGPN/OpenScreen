@@ -95,6 +95,14 @@ export function useOpenScreenState() {
   >({});
   const snapshotEpochRef = useRef(0);
   const hasSnapshotRef = useRef(false);
+  const pendingFlagsRef = useRef<
+    Partial<
+      Pick<
+        EngineSnapshot,
+        "panicBlackout" | "captureBypassEnabled" | "screenFrozen"
+      >
+    >
+  >({});
   const pollInFlightRef = useRef(false);
   const togglingAppsRef = useRef<Set<string>>(new Set());
   const pendingActionRef = useRef<Set<string>>(new Set());
@@ -146,7 +154,9 @@ export function useOpenScreenState() {
       .then((data) => {
         if (active && snapshotEpochRef.current === initialEpoch) {
           hasSnapshotRef.current = true;
-          setSnapshot(data);
+          const overrides = pendingFlagsRef.current;
+          pendingFlagsRef.current = {};
+          setSnapshot({ ...data, ...overrides });
         }
       })
       .catch(() => {});
@@ -156,6 +166,8 @@ export function useOpenScreenState() {
         if (!active) return;
         if (hasSnapshotRef.current) {
           snapshotEpochRef.current += 1;
+        } else {
+          pendingFlagsRef.current.panicBlackout = enabled;
         }
         setSnapshot((prev) =>
           prev ? { ...prev, panicBlackout: enabled } : prev
@@ -165,6 +177,8 @@ export function useOpenScreenState() {
         if (!active) return;
         if (hasSnapshotRef.current) {
           snapshotEpochRef.current += 1;
+        } else {
+          pendingFlagsRef.current.captureBypassEnabled = enabled;
         }
         setSnapshot((prev) =>
           prev ? { ...prev, captureBypassEnabled: enabled } : prev
@@ -174,6 +188,8 @@ export function useOpenScreenState() {
         if (!active) return;
         if (hasSnapshotRef.current) {
           snapshotEpochRef.current += 1;
+        } else {
+          pendingFlagsRef.current.screenFrozen = frozen;
         }
         setSnapshot((prev) =>
           prev ? { ...prev, screenFrozen: frozen } : prev
@@ -186,6 +202,7 @@ export function useOpenScreenState() {
           .then((data) => {
             if (active && snapshotEpochRef.current === epoch) {
               hasSnapshotRef.current = true;
+              pendingFlagsRef.current = {};
               setSnapshot(data);
             }
           })
@@ -233,7 +250,10 @@ export function useOpenScreenState() {
         .getSnapshot()
         .then((next) => {
           if (active && snapshotEpochRef.current === epoch) {
-            setSnapshot(next);
+            hasSnapshotRef.current = true;
+            const overrides = pendingFlagsRef.current;
+            pendingFlagsRef.current = {};
+            setSnapshot({ ...next, ...overrides });
           }
         })
         .catch(() => {})
@@ -559,7 +579,9 @@ export function useOpenScreenState() {
     pendingActionRef.current.add("coverStyle");
     const epoch = ++snapshotEpochRef.current;
     try {
-      const idx = COVER_STYLE_ORDER.indexOf(snapshot.coverStyle);
+      const normalizedCurrent: CoverStyle =
+        snapshot.coverStyle === "paused" ? "solid" : snapshot.coverStyle;
+      const idx = COVER_STYLE_ORDER.indexOf(normalizedCurrent);
       const next = COVER_STYLE_ORDER[(idx + 1) % COVER_STYLE_ORDER.length];
       const applied = await openscreenBridge.setCoverStyle(next);
       if (snapshotEpochRef.current === epoch) {

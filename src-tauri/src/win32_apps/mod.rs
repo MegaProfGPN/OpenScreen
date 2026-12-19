@@ -110,7 +110,7 @@ pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) 
         return ("Discord".into(), "discord".into());
     }
     if stem == "telegram" || stem.starts_with("telegram.") {
-        return ("Telegram".into(), "appWindow".into());
+        return ("Telegram".into(), "telegram".into());
     }
     if is_zoom_process(&lower) {
         return ("Zoom".into(), "zoom".into());
@@ -133,6 +133,9 @@ pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) 
         }
         if title_lower.contains("discord") {
             return ("Discord".into(), "discord".into());
+        }
+        if title_lower.contains("telegram") {
+            return ("Telegram".into(), "telegram".into());
         }
         if title_lower.contains("zoom workplace") || title_lower.contains("zoom meeting") {
             return ("Zoom".into(), "zoom".into());

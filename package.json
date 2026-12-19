@@ -1,7 +1,7 @@
 {
   "name": "project-sharescreen-gpn-beginner",
   "private": true,
-  "version": "5.0.21",
+  "version": "5.0.25",
   "type": "module",
   "scripts": {
     "dev": "vite",

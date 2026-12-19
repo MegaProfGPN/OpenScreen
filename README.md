@@ -49,7 +49,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 
 ## Get Started in 30 Seconds
 
-1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_5.0.21_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v5.0.21`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
+1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_5.0.25_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v5.0.25`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
 2. **Share Safe Screen** — In **Discord, Zoom, Google Meet, or OBS**, choose **Share Window / Application → `OpenScreen Safe Screen`**.
 3. **Multitask with Confidence** — Pick **Blur**, **Cover**, or **Hide** per app, click **`+ Tab`** on browsers, or switch to **`Show only`** mode while checking the live **Audience / My screen** monitor.
 
@@ -77,7 +77,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 # Install frontend dependencies
 npm install
 
-# Run Rust linter & unit tests (77 tests)
+# Run Rust linter & unit tests (78 tests)
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 
@@ -110,7 +110,7 @@ flowchart TB
         STATE["state.rs + shortcuts.rs<br/>AppState, Freeze Lock & Global Hotkeys"]
         WIN32["win32_apps/<br/>enumerate · affinity · wallpaper · taskbar"]
         CAP["capture/<br/>wgc · dxgi · gdi · gpu_downscaler · cursor · clock · taskbar · encode · pipeline"]
-        RED["redactor.rs<br/>Blur, Cover, Stealth Hide & CleanBackground"]
+        RED["redactor.rs<br/>Blur, Black/Frosted Cover, Stealth Hide & CleanBackground"]
         SAFE["safe_screen_window/<br/>d3d11 · lifecycle · wndproc"]
         MOD["models.rs & persistence.rs<br/>Rule Matching & Atomic settings.json"]
 
@@ -124,7 +124,7 @@ flowchart TB
     end
 
     subgraph MCP["Built-in MCP Server (Single Binary)"]
-        STDIO["mcp_server.rs<br/>openscreen.exe --mcp (JSON-RPC 2.0 Stdio)"]
+        STDIO["mcp_server.rs<br/>openscreen.exe --mcp (JSON-RPC 2.0 Stdio · 11 Annotated Tools)"]
         HTTP["mcp_bridge.rs<br/>127.0.0.1:17420 (/mcp & /command, Token Auth)"]
         STDIO <--> HTTP
         HTTP <--> STATE
@@ -155,12 +155,12 @@ flowchart TB
 | [`src-tauri/src/shortcuts.rs`](./src-tauri/src/shortcuts.rs) | Shortcut parser, global shortcut plugin handler, and serialized Screen Freeze transitions |
 | [`src-tauri/src/tray.rs`](./src-tauri/src/tray.rs) | Windows System Tray menu & quick-control event handlers |
 | [`src-tauri/src/capture/`](./src-tauri/src/capture/) | Modular desktop capture & redaction pipeline (`mod.rs`, `wgc.rs`, `dxgi.rs`, `gdi.rs`, `gpu_downscaler.rs`, `cursor.rs`, `clock.rs`, `taskbar.rs`, `encode.rs`, `pipeline.rs`, `tests.rs`) |
-| [`src-tauri/src/redactor.rs`](./src-tauri/src/redactor.rs) | Fast 4× pyramid Blur, Solid/Paused/Frosted Cover, Stealth Hide, and `CleanBackground` snapshot tracker |
+| [`src-tauri/src/redactor.rs`](./src-tauri/src/redactor.rs) | Fast 4× pyramid Blur, Pure Black / Frosted Cover, Stealth Hide, and `CleanBackground` snapshot tracker |
 | [`src-tauri/src/safe_screen_window/`](./src-tauri/src/safe_screen_window/) | Modular native Win32 Safe Screen window (`mod.rs`, `d3d11.rs`, `lifecycle.rs`, `wndproc.rs`) |
 | [`src-tauri/src/win32_apps/`](./src-tauri/src/win32_apps/) | Modular Win32 subsystem (`mod.rs`, `enumerate.rs`, `affinity.rs`, `wallpaper.rs`, `taskbar.rs`, `tests.rs`) |
 | [`src-tauri/src/models.rs`](./src-tauri/src/models.rs) | Core domain models (`ProtectionRule`, `DetectedApp`, `EngineSnapshot`), normalization, and auto-registration |
 | [`src-tauri/src/persistence.rs`](./src-tauri/src/persistence.rs) | Atomic `settings.json` persistence with corruption backup and rule deduplication |
-| [`src-tauri/src/mcp_server.rs`](./src-tauri/src/mcp_server.rs) | MCP JSON-RPC 2.0 router & stdio transport (`openscreen.exe --mcp`, 11 tools) |
+| [`src-tauri/src/mcp_server.rs`](./src-tauri/src/mcp_server.rs) | MCP JSON-RPC 2.0 router & stdio transport (`openscreen.exe --mcp`, 11 annotated tools) |
 | [`src-tauri/src/mcp_bridge.rs`](./src-tauri/src/mcp_bridge.rs) | Loopback-only HTTP bridge (`127.0.0.1:17420`) with per-session token auth, CSRF/host checks, and worker cap |
 | [`mcp/`](./mcp/) | MCP configuration template ([`mcp_config.json`](./mcp/mcp_config.json)) and setup guide ([`mcp/README.md`](./mcp/README.md)) |
 

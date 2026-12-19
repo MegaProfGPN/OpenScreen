@@ -10,7 +10,7 @@ use std::time::Duration;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "openscreen";
-pub const SERVER_VERSION: &str = "5.0.21";
+pub const SERVER_VERSION: &str = "5.0.25";
 
 #[derive(Debug, Serialize)]
 pub struct JsonRpcResponse {
@@ -34,6 +34,12 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "openscreen_launch",
                 "description": "Launch the OpenScreen desktop app if it is not already running and verify connection.",
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -43,6 +49,12 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "openscreen_status",
                 "description": "Get live OpenScreen status: redaction live state, capture bypass (WDA_EXCLUDEFROMCAPTURE), Panic Blackout, Safe Screen window status, and all active rules.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -52,6 +64,12 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "openscreen_list_detected_apps",
                 "description": "List all visible desktop applications and browser windows currently open on this Windows device (WhatsApp, YouTube tabs, Discord, VS Code, etc.).",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -61,6 +79,12 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "openscreen_set_app_rule",
                 "description": "Protect or unprotect a specific app or browser tab in OpenScreen using Blur, Cover, or Hide mode.",
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -90,6 +114,12 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "openscreen_set_capture_bypass",
                 "description": "Enable or disable WDA_EXCLUDEFROMCAPTURE on the OpenScreen flyout so only the local user sees OpenScreen during recording or screen sharing.",
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -105,6 +135,12 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "openscreen_set_freeze_enabled",
                 "description": "Arm or disarm the Freeze Safe Screen & cursor keybind feature in Windows (when ON, pressing the custom keybind toggles frozen/live without turning this switch off).",
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -120,6 +156,12 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "openscreen_set_screen_freeze",
                 "description": "Freeze or unfreeze the Safe Screen audience view (including the mouse cursor position) while the local user continues moving their mouse and using apps freely.",
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -135,6 +177,12 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "openscreen_set_freeze_shortcut",
                 "description": "Configure the custom global Windows keybind used to toggle Safe Screen + cursor freeze (e.g. 'Ctrl+Shift+F', 'Alt+F9', 'F8').",
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -150,6 +198,12 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "openscreen_set_panic_blackout",
                 "description": "Instantly black out or uncover the Safe Screen audience feed.",
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -165,6 +219,12 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "openscreen_set_safe_screen",
                 "description": "Open or close the shareable 'OpenScreen Safe Screen' mirror window used for Share Window in Zoom, Discord, Google Meet, or OBS.",
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -180,6 +240,12 @@ pub fn tool_definitions() -> Value {
             {
                 "name": "openscreen_set_live",
                 "description": "Start or pause the live OpenScreen privacy redaction engine.",
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {

@@ -260,7 +260,10 @@ impl D3D11Presenter {
     pub(super) unsafe fn present_bgra(&mut self, frame: &NativeFrameBuffer) -> bool {
         let fw = frame.width.max(0) as u32;
         let fh = frame.height.max(0) as u32;
-        if fw == 0 || fh == 0 || frame.bgra.len() < (fw * fh * 4) as usize {
+        let expected_len = (fw as usize)
+            .checked_mul(fh as usize)
+            .and_then(|n| n.checked_mul(4));
+        if fw == 0 || fh == 0 || expected_len.is_none_or(|len| frame.bgra.len() < len) {
             return false;
         }
 

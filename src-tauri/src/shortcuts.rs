@@ -343,26 +343,27 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                 {
                     *lock_safe(&state.screen_frozen) = false;
                     *lock_safe(&state.frozen_state) = None;
-                    return false;
-                }
-                *lock_safe(&state.frozen_state) = Some(fs);
-                *lock_safe(&state.latest_local_raw) = None;
-                state.frozen_frame_seq.fetch_add(1, Ordering::AcqRel);
-                // Set `screen_frozen = true` BEFORE pushing so no live producer frame can race past!
-                *lock_safe(&state.screen_frozen) = true;
-                if !*lock_safe(&state.panic_blackout) {
-                    *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
-                        captured_at: Instant::now(),
-                        max_width: 1280,
-                        source_seq: 0,
-                        frame: preview,
-                    });
-                    state.safe_screen.push_frame(bgra, w, h);
-                    state.frozen_needs_present.store(false, Ordering::Release);
+                    false
                 } else {
-                    state.frozen_needs_present.store(true, Ordering::Release);
+                    *lock_safe(&state.frozen_state) = Some(fs);
+                    *lock_safe(&state.latest_local_raw) = None;
+                    state.frozen_frame_seq.fetch_add(1, Ordering::AcqRel);
+                    // Set `screen_frozen = true` BEFORE pushing so no live producer frame can race past!
+                    *lock_safe(&state.screen_frozen) = true;
+                    if !*lock_safe(&state.panic_blackout) {
+                        *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
+                            captured_at: Instant::now(),
+                            max_width: 1280,
+                            source_seq: 0,
+                            frame: preview,
+                        });
+                        state.safe_screen.push_frame(bgra, w, h);
+                        state.frozen_needs_present.store(false, Ordering::Release);
+                    } else {
+                        state.frozen_needs_present.store(true, Ordering::Release);
+                    }
+                    true
                 }
-                true
             } else {
                 // Capture failed: do not report Frozen while live stream continues
                 let _pub_guard = lock_safe(&state.publish_lock);
