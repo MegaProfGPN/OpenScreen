@@ -245,8 +245,8 @@ pub fn taskbar_button_matches_rule_with_apps(
         return false;
     }
 
-    let name_lower = button.name.to_ascii_lowercase();
-    let id_lower = button.automation_id.to_ascii_lowercase();
+    let name_lower = button.name.to_lowercase();
+    let id_lower = button.automation_id.to_lowercase();
     if name_lower.is_empty() && id_lower.is_empty() {
         return false;
     }
@@ -259,7 +259,7 @@ pub fn taskbar_button_matches_rule_with_apps(
     if let Some(ref p) = rule.match_process {
         let stem = p
             .trim()
-            .to_ascii_lowercase()
+            .to_lowercase()
             .trim_end_matches(".exe")
             .trim_end_matches(".root")
             .to_string();
@@ -289,16 +289,16 @@ pub fn taskbar_button_matches_rule_with_apps(
         }
     }
     if let Some(ref t) = rule.match_title_contains {
-        let kw = t.trim().to_ascii_lowercase();
+        let kw = t.trim().to_lowercase();
         if kw.len() >= 2 {
             keywords.push(kw);
         }
     }
-    let display_kw = rule.name.trim().to_ascii_lowercase();
+    let display_kw = rule.name.trim().to_lowercase();
     if display_kw.len() >= 2 {
         keywords.push(display_kw);
     }
-    let short_kw = rule.short_name.trim().to_ascii_lowercase();
+    let short_kw = rule.short_name.trim().to_lowercase();
     if short_kw.len() >= 2 {
         keywords.push(short_kw);
     }
@@ -313,20 +313,20 @@ pub fn taskbar_button_matches_rule_with_apps(
             }
             let title = app.window_title.trim();
             if title.len() >= 3 {
-                keywords.push(title.to_ascii_lowercase());
+                keywords.push(title.to_lowercase());
                 // Also extract trailing app-name segment from `"Document - App Name"` titles
                 for sep in [" - ", " — ", " – ", " | "] {
                     if let Some((_, tail)) = title.rsplit_once(sep) {
                         let tail = tail.trim();
                         if tail.len() >= 3 {
-                            keywords.push(tail.to_ascii_lowercase());
+                            keywords.push(tail.to_lowercase());
                         }
                     }
                 }
             }
             let disp = app.display_name.trim();
             if disp.len() >= 3 {
-                keywords.push(disp.to_ascii_lowercase());
+                keywords.push(disp.to_lowercase());
             }
         }
     }
@@ -350,8 +350,8 @@ pub fn is_openscreen_taskbar_button(button: &TaskbarAppButton) -> bool {
     if !button.is_app {
         return false;
     }
-    let name_lower = button.name.to_ascii_lowercase();
-    let id_lower = button.automation_id.to_ascii_lowercase();
+    let name_lower = button.name.to_lowercase();
+    let id_lower = button.automation_id.to_lowercase();
     name_lower.contains("openscreen") || id_lower.contains("openscreen")
 }
 
@@ -468,21 +468,25 @@ pub fn enumerate_taskbar_app_buttons() -> Vec<TaskbarAppButton> {
                 continue;
             }
 
-            let is_structural_cluster_btn = matches!(
-                name_lower.as_str(),
-                "start" | "search" | "type here to search" | "task view" | "copilot"
-            ) || auto_lower == "startbutton"
-                || auto_lower == "searchbutton"
-                || auto_lower == "taskviewbutton"
-                || auto_lower.contains("copilot")
-                || auto_lower.contains("start")
-                || auto_lower.contains("search");
-
             let is_win11_app_btn =
                 auto_lower.starts_with("appid:") || class_name.contains("TaskListButton");
 
-            // On non-English Windows, only classify as an app button when it carries an
-            // explicit `Appid:`/`TaskListButton` marker or isn't a system shell button ID.
+            // Check `is_win11_app_btn` FIRST so real apps whose AUMID contains `"copilot"`,
+            // `"start"`, or `"search"` (e.g. `Microsoft.Copilot`, `Research*`, `Start11`)
+            // are NEVER misclassified as shell chrome and remain hideable!
+            let is_structural_cluster_btn = !is_win11_app_btn
+                && (matches!(
+                    name_lower.as_str(),
+                    "start" | "search" | "type here to search" | "task view" | "copilot"
+                ) || matches!(
+                    auto_lower.as_str(),
+                    "startbutton"
+                        | "searchbutton"
+                        | "searchboxbutton"
+                        | "taskviewbutton"
+                        | "copilotbutton"
+                ));
+
             let is_app = !is_structural_cluster_btn
                 && (is_win11_app_btn
                     || (!name_lower.is_empty() && !auto_lower.ends_with("button")));

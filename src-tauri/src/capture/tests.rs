@@ -209,6 +209,7 @@ fn test_merge_bracketed_apps_catches_mid_capture_discord_unminimize() {
         },
         is_minimized: true,
         icon_key: "discord".into(),
+        is_semi_transparent: false,
     }];
     let post = vec![DetectedApp {
         hwnd: 1001,
@@ -224,6 +225,7 @@ fn test_merge_bracketed_apps_catches_mid_capture_discord_unminimize() {
         },
         is_minimized: false,
         icon_key: "discord".into(),
+        is_semi_transparent: false,
     }];
 
     let merged = merge_bracketed_apps(&pre, &post, std::slice::from_ref(&discord_rule));
@@ -280,6 +282,7 @@ fn test_merge_bracketed_apps_preserves_z_order_when_protected_minimizes_over_ful
         },
         is_minimized: false,
         icon_key: "discord".into(),
+        is_semi_transparent: false,
     };
     let vscode_fullscreen = DetectedApp {
         hwnd: 501,
@@ -295,6 +298,7 @@ fn test_merge_bracketed_apps_preserves_z_order_when_protected_minimizes_over_ful
         },
         is_minimized: false,
         icon_key: "code".into(),
+        is_semi_transparent: false,
     };
 
     let pre = vec![discord_pre.clone(), vscode_fullscreen.clone()];
@@ -473,6 +477,7 @@ fn test_resolve_effective_mode_handles_allowlist_tab_priority_and_toast_shield()
         },
         is_minimized: false,
         icon_key: "chrome".into(),
+        is_semi_transparent: false,
     };
     let chrome_yt = DetectedApp {
         window_title: "Music - YouTube - Google Chrome".into(),
@@ -492,6 +497,7 @@ fn test_resolve_effective_mode_handles_allowlist_tab_priority_and_toast_shield()
         },
         is_minimized: false,
         icon_key: "whatsapp".into(),
+        is_semi_transparent: false,
     };
     let toast = DetectedApp {
         hwnd: 3,
@@ -507,6 +513,7 @@ fn test_resolve_effective_mode_handles_allowlist_tab_priority_and_toast_shield()
         },
         is_minimized: false,
         icon_key: "appWindow".into(),
+        is_semi_transparent: false,
     };
 
     assert_eq!(
@@ -551,6 +558,7 @@ fn test_resolve_effective_mode_handles_allowlist_tab_priority_and_toast_shield()
         },
         is_minimized: false,
         icon_key: "discord".into(),
+        is_semi_transparent: false,
     };
     assert_eq!(
         resolve_effective_redaction_mode(&discord, &rules, ProtectionStrategy::Allowlist, true),
@@ -616,6 +624,7 @@ fn test_hide_mode_does_not_leak_unprotected_pixels_from_clean_bg() {
         },
         is_minimized: false,
         icon_key: "discord".into(),
+        is_semi_transparent: false,
     };
     let mut rule = ProtectionRule::from_detected_app(&app, RedactionMode::Hide);
     rule.enabled = false;
@@ -798,6 +807,7 @@ fn test_panic_blackout_short_circuits_before_mid_capture_drop() {
         },
         is_minimized: false,
         icon_key: "discord".into(),
+        is_semi_transparent: false,
     };
     let rule = ProtectionRule::from_detected_app(&discord, RedactionMode::Hide);
     let req = CaptureRequest {
@@ -837,6 +847,109 @@ fn test_panic_blackout_short_circuits_before_mid_capture_drop() {
         .0
         .iter()
         .all(|px| px == &[0, 0, 0, 255]));
+}
+
+#[test]
+fn test_semi_transparent_unprotected_overlay_does_not_punch_hole_in_redaction() {
+    let mut bg = crate::redactor::CleanBackground::new_bgra();
+    let overlay = DetectedApp {
+        hwnd: 1,
+        pid: 1,
+        process_name: "overlay.exe".into(),
+        display_name: "Overlay".into(),
+        window_title: "Overlay".into(),
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        },
+        is_minimized: false,
+        icon_key: "appWindow".into(),
+        is_semi_transparent: true,
+    };
+    let secret = DetectedApp {
+        hwnd: 2,
+        pid: 2,
+        process_name: "Discord.exe".into(),
+        display_name: "Discord".into(),
+        window_title: "Discord".into(),
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        },
+        is_minimized: false,
+        icon_key: "discord".into(),
+        is_semi_transparent: false,
+    };
+    let secret_rule = ProtectionRule::from_detected_app(&secret, RedactionMode::Cover);
+    let apps = vec![overlay, secret];
+    let req = CaptureRequest {
+        rules: std::slice::from_ref(&secret_rule),
+        detected_apps: &apps,
+        safe_screen_visible_rects: &[],
+        taskbar_rect: None,
+        taskbar_clock_rect: None,
+        taskbar_buttons: &[],
+        hide_openscreen_taskbar: false,
+        strategy: ProtectionStrategy::Blacklist,
+        cover_style: crate::models::CoverStyle::Solid,
+        hide_notifications: false,
+        drop_if_mid_capture_appearance: false,
+        capture_unredacted_local_max_width: 0,
+        live: true,
+        panic_blackout: false,
+        audience_view: true,
+        max_width: 320,
+    };
+    let mut magenta = vec![0u8; 4 * 4 * 4];
+    for px in magenta.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[255, 0, 255, 255]);
+    }
+    let raw = RawDesktopFrame {
+        bgra: magenta.clone(),
+        width: 4,
+        height: 4,
+        phys_width: 4,
+        phys_height: 4,
+        work_started: Instant::now(),
+        paired_apps: Some((apps.clone(), apps.clone())),
+    };
+    let out = super::pipeline::redact_raw_bgra_frame(raw, &req, &mut bg, Instant::now())
+        .expect("frame should render");
+    assert_eq!(out.masked_regions, 1);
+    // Check no unredacted magenta remains (mouse cursor overlay may paint over a tiny corner)
+    assert!(
+        out.bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px != &[255, 0, 255, 255]),
+        "Semi-transparent overlay must NOT leave underlying protected app pixels unredacted"
+    );
+
+    // Sanity check: an OPAQUE unprotected overlay DOES occlude the protected app underneath.
+    let mut opaque_apps = apps.clone();
+    opaque_apps[0].is_semi_transparent = false;
+    let req_opaque = CaptureRequest {
+        detected_apps: &opaque_apps,
+        ..req
+    };
+    let raw_opaque = RawDesktopFrame {
+        bgra: magenta,
+        width: 4,
+        height: 4,
+        phys_width: 4,
+        phys_height: 4,
+        work_started: Instant::now(),
+        paired_apps: Some((opaque_apps.clone(), opaque_apps.clone())),
+    };
+    let out_opaque =
+        super::pipeline::redact_raw_bgra_frame(raw_opaque, &req_opaque, &mut bg, Instant::now())
+            .expect("opaque frame should render");
+    assert_eq!(out_opaque.masked_regions, 0);
 }
 
 #[cfg(windows)]

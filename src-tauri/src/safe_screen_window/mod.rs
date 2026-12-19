@@ -27,7 +27,7 @@ pub struct SafeScreenHandle {
     using_d3d11: AtomicBool,
     frame_pending: AtomicBool,
     hwnd: AtomicIsize,
-    generation: AtomicU64,
+    pub(crate) generation: AtomicU64,
     renderer_name: Mutex<String>,
     latest_frame: Mutex<Option<NativeFrameBuffer>>,
     open_lock: Mutex<()>,

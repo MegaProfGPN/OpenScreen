@@ -1,8 +1,8 @@
 use crate::capture;
 use crate::models::{ProtectionStrategy, RedactionMode};
 use crate::state::{
-    lock_safe, persist_current_settings, set_capture_bypass_inner, set_panic_blackout_inner,
-    should_hide_openscreen_from_audience, AppState, CachedFrame,
+    auto_protect_detected_apps, lock_safe, persist_current_settings, set_capture_bypass_inner,
+    set_panic_blackout_inner, should_hide_openscreen_from_audience, AppState, CachedFrame,
 };
 use crate::win32_apps;
 use std::sync::atomic::Ordering;
@@ -282,19 +282,21 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
         if !live {
             false
         } else {
-            let rules = lock_safe(&state.rules).clone();
             let strategy = *lock_safe(&state.strategy);
             let cover_style = *lock_safe(&state.cover_style);
             let hide_notifications = *lock_safe(&state.hide_notifications);
             let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
+            let taskbar_rect = win32_apps::get_taskbar_rect();
+            let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
+            let detected = win32_apps::enumerate_detected_apps(std::process::id());
+            // Auto-protect any newly opened multitasking app before capturing the frozen frame
+            let rules = auto_protect_detected_apps(app, state, &detected);
             let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
                 || should_hide_openscreen_from_audience(
                     *lock_safe(&state.capture_bypass_enabled),
                     live,
                     &rules,
                 );
-            let taskbar_rect = win32_apps::get_taskbar_rect();
-            let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
             let any_taskbar_hide = live
                 && (hide_openscreen_taskbar
                     || strategy == ProtectionStrategy::Allowlist
@@ -302,7 +304,6 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                         .iter()
                         .any(|r| r.enabled && r.mode == RedactionMode::Hide));
             let taskbar_buttons = lock_safe(&state.taskbar_cache).get_or_refresh(any_taskbar_hide);
-            let detected = win32_apps::enumerate_detected_apps(std::process::id());
             let captured = {
                 let mut bg = lock_safe(&state.clean_bg);
                 let req = capture::CaptureRequest {
@@ -331,9 +332,12 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                 let bgra = fs.bgra.clone();
                 let w = fs.width;
                 let h = fs.height;
+                let _pub_guard = lock_safe(&state.publish_lock);
                 *lock_safe(&state.frozen_state) = Some(fs);
                 *lock_safe(&state.latest_local_raw) = None;
                 state.frozen_frame_seq.fetch_add(1, Ordering::AcqRel);
+                // Set `screen_frozen = true` BEFORE pushing so no live producer frame can race past!
+                *lock_safe(&state.screen_frozen) = true;
                 if !*lock_safe(&state.panic_blackout) {
                     *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
                         captured_at: Instant::now(),
@@ -342,16 +346,10 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                         frame: preview,
                     });
                     state.safe_screen.push_frame(bgra, w, h);
-                    // Re-check blackout after push_frame in case Panic Blackout flipped concurrently
-                    if *lock_safe(&state.panic_blackout) {
-                        state.frozen_needs_present.store(true, Ordering::Release);
-                    } else {
-                        state.frozen_needs_present.store(false, Ordering::Release);
-                    }
+                    state.frozen_needs_present.store(false, Ordering::Release);
                 } else {
                     state.frozen_needs_present.store(true, Ordering::Release);
                 }
-                *lock_safe(&state.screen_frozen) = true;
                 true
             } else {
                 // Capture failed: do not report Frozen while live stream continues
@@ -395,7 +393,13 @@ pub(crate) fn update_freeze_shortcut_inner(
             if !is_recording {
                 let _ = app.global_shortcut().unregister(old_sc);
                 if let Err(err) = app.global_shortcut().register(new_sc) {
-                    let _ = app.global_shortcut().register(old_sc);
+                    if app.global_shortcut().register(old_sc).is_err() {
+                        *lock_safe(&state.freeze_enabled) = false;
+                        drop(_cfg_guard);
+                        let _ = set_screen_freeze_inner(app, state, false);
+                        persist_current_settings(app, state);
+                        let _ = app.emit("openscreen://state-changed", ());
+                    }
                     return Err(format!("Could not register shortcut {canonical}: {err}"));
                 }
             } else {

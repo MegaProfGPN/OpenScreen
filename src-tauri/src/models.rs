@@ -62,6 +62,11 @@ pub struct DetectedApp {
     pub rect: WindowRect,
     pub is_minimized: bool,
     pub icon_key: String,
+    /// `true` when the window uses `WS_EX_LAYERED` + `LWA_ALPHA` with `alpha < 240`.
+    /// Semi-transparent unprotected windows must NOT be treated as opaque occluders
+    /// (otherwise they would punch unredacted holes through protected windows beneath them).
+    #[serde(default)]
+    pub is_semi_transparent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,20 +104,30 @@ fn fnv1a_32(input: &str) -> u32 {
 }
 
 pub(crate) fn slugify_id(input: &str) -> String {
-    let mut slug = String::with_capacity(input.len());
+    let input_trimmed = input.trim();
+    let lower = input_trimmed.to_lowercase();
+    let mut slug = String::with_capacity(lower.len());
     let mut prev_dash = false;
-    for c in input.trim().to_ascii_lowercase().chars() {
+    let mut had_non_ascii = false;
+    for c in lower.chars() {
         if c.is_ascii_alphanumeric() {
             slug.push(c);
             prev_dash = false;
-        } else if !prev_dash && !slug.is_empty() {
-            slug.push('-');
-            prev_dash = true;
+        } else {
+            if !c.is_ascii() {
+                had_non_ascii = true;
+            }
+            if !prev_dash && !slug.is_empty() {
+                slug.push('-');
+                prev_dash = true;
+            }
         }
     }
     let trimmed = slug.trim_matches('-');
     if trimmed.is_empty() {
-        format!("u-{:08x}", fnv1a_32(input.trim()))
+        format!("u-{:08x}", fnv1a_32(&lower))
+    } else if had_non_ascii {
+        format!("{trimmed}-{:08x}", fnv1a_32(&lower))
     } else {
         trimmed.to_string()
     }
@@ -174,7 +189,7 @@ impl ProtectionRule {
         let mut was_root_proc = false;
         let mut was_zoom_helper = false;
         if let Some(proc_kw) = self.match_process.take() {
-            let lower = proc_kw.trim().to_ascii_lowercase();
+            let lower = proc_kw.trim().to_lowercase();
             let stripped_exe = lower.strip_suffix(".exe").unwrap_or(&lower);
             let stripped = if let Some(base) = stripped_exe.strip_suffix(".root") {
                 was_root_proc = true;
@@ -241,7 +256,7 @@ impl ProtectionRule {
         if self.category == RuleCategory::Ocr || self.category == RuleCategory::System {
             return false;
         }
-        let proc_lower = app.process_name.trim().to_ascii_lowercase();
+        let proc_lower = app.process_name.trim().to_lowercase();
         let title_lower = app.window_title.to_lowercase();
 
         let proc_match = self
@@ -249,7 +264,7 @@ impl ProtectionRule {
             .as_ref()
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
-            .map(|p| process_matches_keyword(&proc_lower, &p.to_ascii_lowercase()));
+            .map(|p| process_matches_keyword(&proc_lower, &p.to_lowercase()));
 
         // Per-tab browser rules without an explicit process must only match browser processes,
         // never non-browser desktop apps (even if `match_process` was whitespace-only).
@@ -289,7 +304,7 @@ impl ProtectionRule {
 
     /// Builds a normalized enabled protection rule for a newly detected desktop application.
     pub fn from_detected_app(app: &DetectedApp, mode: RedactionMode) -> Self {
-        let proc_lower = app.process_name.trim().to_ascii_lowercase();
+        let proc_lower = app.process_name.trim().to_lowercase();
         let is_uwp_host = proc_lower == "applicationframehost.exe";
         let stem = proc_lower
             .strip_suffix(".root.exe")
@@ -308,13 +323,17 @@ impl ProtectionRule {
         let slug = slugify_id(&slug_base);
         let display_kw = rule_name.trim().to_lowercase();
 
+        // Generic UWP apps (e.g. Settings, Calculator, Photos) MUST use `match_any: false`
+        // scoped strictly to `ApplicationFrameHost.exe` so they never match browser tabs like
+        // `"AWS Account Settings - Google Chrome"`. Only explicit multi-surface apps
+        // (whatsapp, discord, telegram, zoom) are promoted to `match_any: true` by `normalize()`.
         let mut rule = Self {
             id: format!("app-{slug}"),
             name: rule_name.clone(),
             short_name: rule_name,
             source_label: app.process_name.clone(),
             match_process: if is_uwp_host {
-                (!display_kw.is_empty()).then_some(display_kw.clone())
+                Some("applicationframehost".to_string())
             } else {
                 (!stem.is_empty()).then_some(stem.to_string())
             },
@@ -323,7 +342,7 @@ impl ProtectionRule {
             } else {
                 None
             },
-            match_any: is_uwp_host,
+            match_any: false,
             category: RuleCategory::App,
             icon_key: rule_icon,
             enabled: true,
@@ -378,7 +397,7 @@ pub fn auto_register_new_apps(
         if app.process_name.eq_ignore_ascii_case("unknown.exe") {
             continue;
         }
-        let proc_lower = app.process_name.trim().to_ascii_lowercase();
+        let proc_lower = app.process_name.trim().to_lowercase();
         let is_uwp_host = proc_lower == "applicationframehost.exe";
         let already_known = rules.iter().any(|r| {
             if r.category != RuleCategory::App {
@@ -391,9 +410,7 @@ pub fn auto_register_new_apps(
                     .as_deref()
                     .map(str::trim)
                     .filter(|kw| !kw.is_empty())
-                    .is_some_and(|kw| {
-                        process_matches_keyword(&proc_lower, &kw.to_ascii_lowercase())
-                    })
+                    .is_some_and(|kw| process_matches_keyword(&proc_lower, &kw.to_lowercase()))
             }
         });
         if !already_known {
@@ -466,6 +483,7 @@ mod tests {
             },
             is_minimized: minimized,
             icon_key: "appWindow".into(),
+            is_semi_transparent: false,
         }
     }
 
@@ -886,5 +904,40 @@ mod tests {
             ProtectionStrategy::Blacklist
         ));
         assert!(rules.is_empty());
+    }
+
+    #[test]
+    fn test_generic_uwp_rule_does_not_match_browser_tabs() {
+        let mut settings = sample_app("ApplicationFrameHost.exe", "Settings", false);
+        settings.display_name = "Settings".into();
+        let mut rule = ProtectionRule::from_detected_app(&settings, RedactionMode::Hide);
+        rule.allowlisted = true;
+
+        assert_eq!(rule.match_process.as_deref(), Some("applicationframehost"));
+        assert!(!rule.match_any);
+        assert!(rule.matches_allowlisted_app(&settings));
+        // Must NEVER allowlist or hide Chrome tabs like "AWS Account Settings - Google Chrome"
+        assert!(!rule.matches_allowlisted_app(&sample_app(
+            "chrome.exe",
+            "AWS Account Settings - Google Chrome",
+            false
+        )));
+    }
+
+    #[test]
+    fn test_unicode_process_name_matching_and_mixed_slugify() {
+        let app = sample_app("Блокнот.exe", "Заметка", false);
+        let rule = ProtectionRule::from_detected_app(&app, RedactionMode::Hide);
+        assert!(rule.matches_app(&app));
+
+        let mut jp = sample_app("ApplicationFrameHost.exe", "メモ帳 2", false);
+        jp.display_name = "メモ帳 2".into();
+        let mut kr = sample_app("ApplicationFrameHost.exe", "메모장 2", false);
+        kr.display_name = "메모장 2".into();
+        let r_jp = ProtectionRule::from_detected_app(&jp, RedactionMode::Hide);
+        let r_kr = ProtectionRule::from_detected_app(&kr, RedactionMode::Hide);
+        assert_ne!(r_jp.id, "app-2");
+        assert_ne!(r_kr.id, "app-2");
+        assert_ne!(r_jp.id, r_kr.id);
     }
 }

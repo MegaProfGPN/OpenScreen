@@ -39,7 +39,7 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
   );
 
   // Immediately clear the canvas and hide stale frames when switching between Audience and
-  // My screen OR toggling Panic Blackout so old frames never flash beneath the new label.
+  // My screen so old frames never flash beneath the new label.
   useEffect(() => {
     setHasFrame(false);
     setMaskedRegions(0);
@@ -51,7 +51,23 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
         ctx.fillRect(0, 0, canvas.width, canvas.height);
       }
     }
-  }, [audienceView, panicBlackout]);
+  }, [audienceView]);
+
+  // Clear the Audience canvas immediately when Panic Blackout flips, without disturbing
+  // the local `My screen` preview (which is never blacked out).
+  useEffect(() => {
+    if (!audienceView) return;
+    setHasFrame(false);
+    setMaskedRegions(0);
+    const canvas = canvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext("2d", { alpha: false });
+      if (ctx) {
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+    }
+  }, [panicBlackout, audienceView]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;

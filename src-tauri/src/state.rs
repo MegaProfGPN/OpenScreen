@@ -77,6 +77,9 @@ pub struct AppState {
     pub audience_frame_seq: std::sync::atomic::AtomicU64,
     pub local_frame_seq: std::sync::atomic::AtomicU64,
     pub scene_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// Separate wakeup counter for idle-skipping WGC/DXGI when local preview requests frames;
+    /// NEVER invalidates `effective_scene_gen` or `last_blackout_gen`.
+    pub capture_wake_gen: std::sync::atomic::AtomicU64,
     pub last_blackout_gen: std::sync::atomic::AtomicU64,
     pub last_local_preview_request: Mutex<Option<Instant>>,
     pub frozen_state: Arc<Mutex<Option<FrozenState>>>,
@@ -85,6 +88,9 @@ pub struct AppState {
     pub freeze_transition_lock: Mutex<()>,
     /// Serializes global-shortcut registration/unregistration across recording, arming, and rebinding.
     pub shortcut_config_lock: Mutex<()>,
+    /// Serializes final frame publication (`latest_audience_raw` + `SafeScreenHandle::push_frame_shared`)
+    /// so in-flight live/frozen frames can NEVER overwrite an active Panic Blackout (or vice versa).
+    pub publish_lock: Mutex<()>,
     pub fps_tracker: Arc<Mutex<FpsTracker>>,
     pub last_latency_ms: Arc<Mutex<f32>>,
     pub quitting: AtomicBool,
@@ -113,31 +119,34 @@ pub(crate) fn resume_from_tray(state: &AppState) {
 }
 
 /// Centralized Panic Blackout toggle used by UI commands, global shortcut, tray, and MCP.
-/// Immediately pushes a solid black frame into Safe Screen when activated so blackout
-/// never waits for or fails on desktop capture.
+/// Serialized via `publish_lock` so concurrent `true`/`false` calls or in-flight producer/freeze
+/// frames can NEVER overwrite an active solid-black blackout frame!
 pub(crate) fn set_panic_blackout_inner(app: &AppHandle, state: &AppState, enabled: bool) -> bool {
-    *lock_safe(&state.panic_blackout) = enabled;
-    state.invalidate_frame_caches();
-    if enabled {
-        let (w, h) = (1280u32, 720u32);
-        let mut black = vec![0u8; (w * h * 4) as usize];
-        for px in black.as_chunks_mut::<4>().0 {
-            px[3] = 255;
+    {
+        let _pub_guard = lock_safe(&state.publish_lock);
+        *lock_safe(&state.panic_blackout) = enabled;
+        state.invalidate_frame_caches();
+        if enabled {
+            let (w, h) = (1280u32, 720u32);
+            let mut black = vec![0u8; (w as usize) * (h as usize) * 4];
+            for px in black.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            let bgra = Arc::new(black);
+            let seq = state.audience_frame_seq.fetch_add(1, Ordering::Relaxed);
+            let gen = state.scene_gen.load(Ordering::Acquire);
+            *lock_safe(&state.latest_audience_raw) = Some(LatestRawAudienceFrame {
+                seq,
+                captured_at: Instant::now(),
+                bgra: Arc::clone(&bgra),
+                width: w,
+                height: h,
+                masked_regions: 1,
+                latency_ms: 0.1,
+            });
+            state.last_blackout_gen.store(gen, Ordering::Release);
+            state.safe_screen.push_frame_shared(bgra, w, h);
         }
-        let bgra = Arc::new(black);
-        let seq = state.audience_frame_seq.fetch_add(1, Ordering::Relaxed);
-        let gen = state.scene_gen.load(Ordering::Acquire);
-        *lock_safe(&state.latest_audience_raw) = Some(LatestRawAudienceFrame {
-            seq,
-            captured_at: Instant::now(),
-            bgra: Arc::clone(&bgra),
-            width: w,
-            height: h,
-            masked_regions: 1,
-            latency_ms: 0.1,
-        });
-        state.last_blackout_gen.store(gen, Ordering::Release);
-        state.safe_screen.push_frame_shared(bgra, w, h);
     }
     let _ = app.emit("openscreen://panic-changed", enabled);
     let _ = app.emit("openscreen://state-changed", ());
@@ -192,6 +201,7 @@ impl Default for AppState {
             audience_frame_seq: std::sync::atomic::AtomicU64::new(1),
             local_frame_seq: std::sync::atomic::AtomicU64::new(1),
             scene_gen: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            capture_wake_gen: std::sync::atomic::AtomicU64::new(1),
             last_blackout_gen: std::sync::atomic::AtomicU64::new(0),
             last_local_preview_request: Mutex::new(None),
             frozen_state: Arc::new(Mutex::new(None)),
@@ -199,6 +209,7 @@ impl Default for AppState {
             frozen_needs_present: Arc::new(AtomicBool::new(false)),
             freeze_transition_lock: Mutex::new(()),
             shortcut_config_lock: Mutex::new(()),
+            publish_lock: Mutex::new(()),
             fps_tracker: Arc::new(Mutex::new(FpsTracker::default())),
             last_latency_ms: Arc::new(Mutex::new(0.0)),
             quitting: AtomicBool::new(false),
@@ -360,7 +371,10 @@ pub(crate) fn build_snapshot_with_detected(
 /// Renders one fresh audience frame (or live-clock-patched frozen frame) directly for the
 /// native Win32 `OpenScreen Safe Screen` window, skipping JPEG encoding on the hot path and
 /// sharing the zero-copy BGRA `Arc` with the Broadcast Studio preview monitor.
-pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Vec<u8>>, u32, u32)> {
+pub(crate) fn render_native_safe_screen_frame(
+    app: &AppHandle,
+    expected_gen: u64,
+) -> Option<(Arc<Vec<u8>>, u32, u32)> {
     let state = app.state::<AppState>();
     let live = *lock_safe(&state.live);
     let panic_blackout = *lock_safe(&state.panic_blackout);
@@ -369,6 +383,10 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
     // Panic Blackout short-circuit: NEVER depend on desktop capture, never drop on mid-capture
     // window appearance, and never let Freeze or Pass-Through supersede solid black output.
     if panic_blackout {
+        let _pub_guard = lock_safe(&state.publish_lock);
+        if !*lock_safe(&state.panic_blackout) {
+            return None;
+        }
         let gen = state.scene_gen.load(Ordering::Acquire);
         if state.last_blackout_gen.load(Ordering::Acquire) == gen
             && lock_safe(&state.latest_audience_raw).is_some()
@@ -376,14 +394,11 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
             return None;
         }
         let (w, h) = (1280u32, 720u32);
-        let mut black = vec![0u8; (w * h * 4) as usize];
+        let mut black = vec![0u8; (w as usize) * (h as usize) * 4];
         for px in black.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         let bgra = Arc::new(black);
-        if !*lock_safe(&state.panic_blackout) {
-            return None;
-        }
         let seq = state.audience_frame_seq.fetch_add(1, Ordering::Relaxed);
         *lock_safe(&state.latest_audience_raw) = Some(LatestRawAudienceFrame {
             seq,
@@ -395,6 +410,9 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
             latency_ms: 0.1,
         });
         state.last_blackout_gen.store(gen, Ordering::Release);
+        if state.safe_screen.generation.load(Ordering::SeqCst) == expected_gen {
+            state.safe_screen.push_frame_shared(Arc::clone(&bgra), w, h);
+        }
         return Some((bgra, w, h));
     }
 
@@ -413,6 +431,7 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
             let w = frozen.width;
             let h = frozen.height;
             drop(guard);
+            let _pub_guard = lock_safe(&state.publish_lock);
             // Re-check blackout and live state before publishing the frozen frame
             if *lock_safe(&state.panic_blackout) || !*lock_safe(&state.live) {
                 state.frozen_needs_present.store(true, Ordering::Release);
@@ -424,15 +443,21 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
                 source_seq: 0,
                 frame: preview,
             });
+            if state.safe_screen.generation.load(Ordering::SeqCst) == expected_gen {
+                state.safe_screen.push_frame_shared(Arc::clone(&bgra), w, h);
+            }
             return Some((bgra, w, h));
         }
     }
 
-    let scene_gen = state.scene_gen.load(Ordering::Acquire);
+    let capture_gen = state
+        .scene_gen
+        .load(Ordering::Acquire)
+        .wrapping_add(state.capture_wake_gen.load(Ordering::Acquire));
     // Event-driven WGC/DXGI capture + GPU VideoProcessor downscale FIRST:
     // If desktop pixels, cursor, and scene state did not change, skips all window enumeration,
     // redaction, and D3D11 presentation for near-0% idle CPU & zero 144Hz desktop jitter!
-    let raw_desktop = capture::capture_primary_desktop_bgra(1280, None, scene_gen, true)?;
+    let raw_desktop = capture::capture_primary_desktop_bgra(1280, None, capture_gen, true)?;
     let started = raw_desktop.work_started;
 
     let detected = if let Some((ref pre, ref post)) = raw_desktop.paired_apps {
@@ -448,16 +473,21 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
     } else {
         win32_apps::enumerate_detected_apps(std::process::id())
     };
-    // Auto-enable any newly opened multitasking app BEFORE redacting (Frame-0 zero-leak safety!)
-    let rules = auto_protect_detected_apps(app, &state, &detected);
+    // Auto-enable any newly opened multitasking app BEFORE reading effective_scene_gen / state!
+    let _ = auto_protect_detected_apps(app, &state, &detected);
+
+    // Load effective_scene_gen BEFORE snapshotting `live`, `strategy`, and `rules` so any
+    // concurrent mutation between reading state and publishing is guaranteed to abort publish.
     let effective_scene_gen = state.scene_gen.load(Ordering::Acquire);
+    let live = *lock_safe(&state.live);
+    let strategy = *lock_safe(&state.strategy);
+    let cover_style = *lock_safe(&state.cover_style);
+    let hide_notifications = *lock_safe(&state.hide_notifications);
+    let rules = lock_safe(&state.rules).clone();
 
     let safe_screen_visible = state.safe_screen.visible_rects_for_capture();
     let taskbar_rect = win32_apps::get_taskbar_rect();
     let taskbar_clock_rect = win32_apps::get_taskbar_clock_rect();
-    let strategy = *lock_safe(&state.strategy);
-    let cover_style = *lock_safe(&state.cover_style);
-    let hide_notifications = *lock_safe(&state.hide_notifications);
     let want_local_preview = lock_safe(&state.last_local_preview_request)
         .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
     let hide_openscreen_taskbar = (live && strategy == ProtectionStrategy::Allowlist)
@@ -505,21 +535,52 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
     // Native BGRA end-to-end: zero channel swizzle & zero extra 3.7MB copy!
     let bgra = Arc::new(raw.bgra);
 
-    // Re-check freeze, blackout, and scene_gen BEFORE writing shared preview caches or
-    // returning to Safe Screen so an in-flight pre-rule/pre-blackout frame can NEVER leak!
-    if *lock_safe(&state.screen_frozen) {
-        state.frozen_needs_present.store(true, Ordering::Release);
-        return None;
-    }
-    if *lock_safe(&state.panic_blackout) {
-        return None;
-    }
-    if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen {
-        return None;
+    let now = Instant::now();
+    {
+        let _pub_guard = lock_safe(&state.publish_lock);
+        // Re-check freeze, blackout, and scene_gen atomically under `publish_lock` BEFORE
+        // writing shared preview caches or pushing to Safe Screen!
+        if *lock_safe(&state.screen_frozen) {
+            state.frozen_needs_present.store(true, Ordering::Release);
+            return None;
+        }
+        if *lock_safe(&state.panic_blackout) {
+            return None;
+        }
+        if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen {
+            return None;
+        }
+
+        let seq = state.audience_frame_seq.fetch_add(1, Ordering::Relaxed);
+        *lock_safe(&state.latest_audience_raw) = Some(LatestRawAudienceFrame {
+            seq,
+            captured_at: now,
+            bgra: Arc::clone(&bgra),
+            width: w,
+            height: h,
+            masked_regions,
+            latency_ms,
+        });
+
+        if let Some((l_bgra, lw, lh)) = local_unredacted {
+            let l_seq = state.local_frame_seq.fetch_add(1, Ordering::Relaxed);
+            *lock_safe(&state.latest_local_raw) = Some(LatestRawAudienceFrame {
+                seq: l_seq,
+                captured_at: now,
+                bgra: Arc::new(l_bgra),
+                width: lw,
+                height: lh,
+                masked_regions: 0,
+                latency_ms,
+            });
+        }
+
+        if state.safe_screen.generation.load(Ordering::SeqCst) == expected_gen {
+            state.safe_screen.push_frame_shared(Arc::clone(&bgra), w, h);
+        }
     }
 
     *lock_safe(&state.last_latency_ms) = latency_ms;
-    let now = Instant::now();
     {
         let mut tracker = lock_safe(&state.fps_tracker);
         if let Some(prev) = tracker.last_tick {
@@ -534,30 +595,6 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
             }
         }
         tracker.last_tick = Some(now);
-    }
-
-    let seq = state.audience_frame_seq.fetch_add(1, Ordering::Relaxed);
-    *lock_safe(&state.latest_audience_raw) = Some(LatestRawAudienceFrame {
-        seq,
-        captured_at: now,
-        bgra: Arc::clone(&bgra),
-        width: w,
-        height: h,
-        masked_regions,
-        latency_ms,
-    });
-
-    if let Some((l_bgra, lw, lh)) = local_unredacted {
-        let l_seq = state.local_frame_seq.fetch_add(1, Ordering::Relaxed);
-        *lock_safe(&state.latest_local_raw) = Some(LatestRawAudienceFrame {
-            seq: l_seq,
-            captured_at: now,
-            bgra: Arc::new(l_bgra),
-            width: lw,
-            height: lh,
-            masked_regions: 0,
-            latency_ms,
-        });
     }
 
     Some((bgra, w, h))

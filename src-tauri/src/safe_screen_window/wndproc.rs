@@ -243,12 +243,14 @@ unsafe fn present_d3d11_or_fallback_gdi(
             return true;
         }
         ctx.presenter = None;
-        ctx.handle.using_d3d11.store(false, Ordering::SeqCst);
-        *ctx.handle
-            .renderer_name
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = "gdi-fallback".into();
-        let _ = ctx.app.emit("openscreen://state-changed", ());
+        if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+            ctx.handle.using_d3d11.store(false, Ordering::SeqCst);
+            *ctx.handle
+                .renderer_name
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = "gdi-fallback".into();
+            let _ = ctx.app.emit("openscreen://state-changed", ());
+        }
     }
     false
 }
@@ -279,7 +281,9 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                         }
                     }
                     ctx.parked = is_parked;
-                    ctx.handle.parked.store(is_parked, Ordering::SeqCst);
+                    if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+                        ctx.handle.parked.store(is_parked, Ordering::SeqCst);
+                    }
                 }
                 let _ = SetWindowPos(hwnd, HWND_BOTTOM, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 return LRESULT(0);
@@ -293,7 +297,9 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                 let ctx = &mut *ctx_ptr;
                 if ctx.parked {
                     ctx.parked = false;
-                    ctx.handle.parked.store(false, Ordering::SeqCst);
+                    if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+                        ctx.handle.parked.store(false, Ordering::SeqCst);
+                    }
                     let (sx, sy) = ctx.saved_pos;
                     let _ = SetWindowPos(hwnd, HWND_TOP, sx, sy, 0, 0, SWP_NOSIZE);
                 }
@@ -311,7 +317,9 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                     }
                 }
                 ctx.parked = is_parked;
-                ctx.handle.parked.store(is_parked, Ordering::SeqCst);
+                if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+                    ctx.handle.parked.store(is_parked, Ordering::SeqCst);
+                }
             }
             let _ = SetWindowPos(hwnd, HWND_BOTTOM, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             LRESULT(0)
@@ -321,7 +329,9 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                 let ctx = &mut *ctx_ptr;
                 if ctx.parked {
                     ctx.parked = false;
-                    ctx.handle.parked.store(false, Ordering::SeqCst);
+                    if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+                        ctx.handle.parked.store(false, Ordering::SeqCst);
+                    }
                     let (sx, sy) = ctx.saved_pos;
                     let _ = SetWindowPos(hwnd, HWND_TOP, sx, sy, 0, 0, SWP_NOSIZE);
                 }
@@ -333,12 +343,14 @@ pub(super) unsafe extern "system" fn safe_screen_wnd_proc(
                 let ctx = &mut *ctx_ptr;
                 if ctx.presenter.is_some() {
                     ctx.presenter = None;
-                    ctx.handle.using_d3d11.store(false, Ordering::SeqCst);
-                    *ctx.handle
-                        .renderer_name
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = "gdi-zoom-compat".into();
-                    let _ = ctx.app.emit("openscreen://state-changed", ());
+                    if ctx.handle.generation.load(Ordering::SeqCst) == ctx.gen {
+                        ctx.handle.using_d3d11.store(false, Ordering::SeqCst);
+                        *ctx.handle
+                            .renderer_name
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = "gdi-zoom-compat".into();
+                        let _ = ctx.app.emit("openscreen://state-changed", ());
+                    }
                 }
                 if ctx.parked {
                     // Move from far off-screen (x > virtual_w) to the hidden 2x2 taskbar corner

@@ -369,12 +369,27 @@ function fnv1a32(input: string): string {
 }
 
 function slugifyId(input: string): string {
-  const trimmed = input.trim();
-  const slug = trimmed
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return slug || `u-${fnv1a32(trimmed)}`;
+  const lower = input.trim().toLowerCase();
+  let slug = "";
+  let prevDash = false;
+  let hadNonAscii = false;
+  for (const ch of lower) {
+    if (/^[a-z0-9]$/.test(ch)) {
+      slug += ch;
+      prevDash = false;
+    } else {
+      if ((ch.codePointAt(0) ?? 0) > 0x7f) {
+        hadNonAscii = true;
+      }
+      if (!prevDash && slug.length > 0) {
+        slug += "-";
+        prevDash = true;
+      }
+    }
+  }
+  const trimmed = slug.replace(/^-+|-+$/g, "");
+  if (!trimmed) return `u-${fnv1a32(lower)}`;
+  return hadNonAscii ? `${trimmed}-${fnv1a32(lower)}` : trimmed;
 }
 
 export function processMatchesKeyword(procLower: string, kwLower: string): boolean {
@@ -444,19 +459,23 @@ export function canonicalBrowserName(procLower: string): string {
   }
 }
 
-function classifyNonUwpProcessName(stem: string, fallbackDisplay: string): {
+function classifyNonUwpProcessName(stem: string, rawStem: string, fallbackDisplay: string): {
   name: string;
   iconKey: string;
 } {
-  if (stem === "whatsapp") return { name: "WhatsApp", iconKey: "whatsapp" };
-  if (stem === "discord") return { name: "Discord", iconKey: "discord" };
-  if (stem === "telegram") return { name: "Telegram", iconKey: "appWindow" };
+  if (stem === "whatsapp" || stem.startsWith("whatsapp.")) return { name: "WhatsApp", iconKey: "whatsapp" };
+  if (stem === "discord" || stem.startsWith("discord.") || stem === "discordcanary" || stem === "discordptb") {
+    return { name: "Discord", iconKey: "discord" };
+  }
+  if (stem === "telegram" || stem.startsWith("telegram.")) return { name: "Telegram", iconKey: "appWindow" };
   if (stem === "zoom" || stem === "cpthost") return { name: "Zoom", iconKey: "zoom" };
-  if (stem === "code" || stem === "cursor" || stem === "windowsterminal") {
+  if (stem === "code" || stem === "cursor" || stem === "windowsterminal" || stem.startsWith("code-") || stem.startsWith("code.")) {
     return { name: "VS Code", iconKey: "code" };
   }
-  const friendly = stem
-    ? stem.charAt(0).toUpperCase() + stem.slice(1)
+  const source = rawStem || stem;
+  const chars = Array.from(source);
+  const friendly = chars.length > 0
+    ? chars[0].toUpperCase() + chars.slice(1).join("")
     : fallbackDisplay || "Application";
   return { name: friendly, iconKey: "appWindow" };
 }
@@ -466,23 +485,24 @@ export function buildRuleForDetectedApp(
   mode: RedactionMode,
   options?: { enabled?: boolean; allowlisted?: boolean }
 ): ProtectionRule {
-  const procLower = app.processName.trim().toLowerCase();
+  const procTrimmed = app.processName.trim();
+  const procLower = procTrimmed.toLowerCase();
   const browser = isBrowserApp(app);
   const isUwpHost = !browser && procLower === "applicationframehost.exe";
   const isRootProc = !browser && procLower.endsWith(".root.exe");
-  const rawStem = procLower.replace(/\.root\.exe$/i, "").replace(/\.exe$/i, "");
+  const rawStemCased = procTrimmed.replace(/\.root\.exe$/i, "").replace(/\.exe$/i, "");
+  const rawStem = rawStemCased.toLowerCase();
   const isZoomProc = !browser && (rawStem === "zoom" || rawStem === "cpthost");
   const stem = isZoomProc ? "zoom" : rawStem;
-  const isMultiProcessApp =
+  const isExplicitMultiApp =
     !browser &&
-    (isUwpHost ||
-      isRootProc ||
+    (isRootProc ||
       isZoomProc ||
       stem === "whatsapp" ||
       stem === "discord" ||
       stem === "telegram" ||
       stem === "zoom");
-  const nonUwpClassified = classifyNonUwpProcessName(stem, app.displayName);
+  const nonUwpClassified = classifyNonUwpProcessName(stem, rawStemCased, app.displayName);
   const displayName = browser
     ? canonicalBrowserName(procLower)
     : isUwpHost
@@ -493,17 +513,19 @@ export function buildRuleForDetectedApp(
     : isUwpHost
       ? app.iconKey
       : nonUwpClassified.iconKey;
-  const slug = slugifyId(isUwpHost ? displayName : stem || displayName);
   const titleKw = (isUwpHost ? displayName : stem).trim().toLowerCase();
+  const slug = slugifyId(isUwpHost ? titleKw : stem || titleKw);
 
+  // Generic UWP apps (e.g. Settings, Calculator, Photos) stay scoped to
+  // `applicationframehost` with `matchAny: false` so they never match browser tabs.
   return {
     id: `app-${slug}`,
     name: displayName,
     shortName: displayName,
     sourceLabel: app.processName,
-    matchProcess: isUwpHost ? titleKw || null : stem || null,
-    matchTitleContains: isMultiProcessApp ? titleKw || stem || null : null,
-    matchAny: isMultiProcessApp,
+    matchProcess: isUwpHost ? "applicationframehost" : stem || null,
+    matchTitleContains: isUwpHost || isExplicitMultiApp ? titleKw || stem || null : null,
+    matchAny: isExplicitMultiApp,
     category: "app",
     iconKey,
     enabled: options?.enabled ?? true,
@@ -538,15 +560,17 @@ export function isBrowserApp(app: DetectedApp): boolean {
 }
 
 const BROWSER_NAMES_PATTERN =
-  "(?:google chrome|brave|microsoft(?:\\u200b)? edge|mozilla firefox|opera|vivaldi|arc|zen(?: browser)?|waterfox|librewolf|floorp|chromium|thorium|yandex(?: browser)?|whale|internet explorer)";
+  "(?:google chrome|brave|microsoft edge|mozilla firefox|opera|vivaldi|arc|zen(?: browser)?|waterfox|librewolf|floorp|chromium|thorium|yandex(?: browser)?|whale|internet explorer)";
+
+const PRIVATE_MODE_PATTERN = "(?:\\s*\\((?:incognito|inprivate|private(?:\\s+browsing)?)\\)|\\s+private\\s+browsing)?";
 
 const BROWSER_SUFFIX_RE = new RegExp(
-  `(?:\\s+and\\s+\\d+\\s+more\\s+pages?)?(?:\\s*[-–—]\\s*[^-–—|]{1,24})?\\s*[-–—]\\s*${BROWSER_NAMES_PATTERN}(?:\\s*\\((?:incognito|inprivate|private)\\))?\\s*$`,
+  `(?:\\s+and\\s+\\d+\\s+more\\s+pages?)?(?:\\s*[-–—]\\s*(?:work|personal|guest|inprivate|profile\\s+\\d+))?\\s*[-–—]\\s*${BROWSER_NAMES_PATTERN}${PRIVATE_MODE_PATTERN}\\s*$`,
   "i"
 );
 
 const BARE_BROWSER_NAME_RE = new RegExp(
-  `^${BROWSER_NAMES_PATTERN}(?:\\s*\\((?:incognito|inprivate|private)\\))?$`,
+  `^${BROWSER_NAMES_PATTERN}${PRIVATE_MODE_PATTERN}$`,
   "i"
 );
 

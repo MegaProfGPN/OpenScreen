@@ -88,24 +88,37 @@ pub fn is_zoom_running() -> bool {
 /// Normalizes an executable filename (e.g. `WhatsApp.exe` -> `WhatsApp`, `Code.exe` -> `VS Code`)
 /// and picks a matching Tabler icon key.
 pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) {
-    let lower = exe_name.trim().to_ascii_lowercase();
+    let lower = exe_name.trim().to_lowercase();
+    let stem = lower
+        .strip_suffix(".root.exe")
+        .or_else(|| lower.strip_suffix(".exe"))
+        .or_else(|| lower.strip_suffix(".root"))
+        .unwrap_or(&lower);
     let title_lower = window_title.to_lowercase();
 
-    // Check explicit non-browser executable names BEFORE title keywords so e.g. Discord,
-    // Zoom, or VS Code viewing something titled "YouTube" or "WhatsApp" is never misclassified.
-    if lower.contains("whatsapp") {
+    // Check explicit non-browser executable stems BEFORE title keywords so e.g. Discord,
+    // Zoom, or VS Code viewing something titled "YouTube" or "WhatsApp" is never misclassified,
+    // and unrelated names like `codec.exe` / `monochrome.exe` never falsely match VS Code / Chrome.
+    if stem == "whatsapp" || stem.starts_with("whatsapp.") {
         return ("WhatsApp".into(), "whatsapp".into());
     }
-    if lower.contains("discord") {
+    if stem == "discord"
+        || stem.starts_with("discord.")
+        || stem == "discordcanary"
+        || stem == "discordptb"
+    {
         return ("Discord".into(), "discord".into());
     }
-    if lower.contains("telegram") {
+    if stem == "telegram" || stem.starts_with("telegram.") {
         return ("Telegram".into(), "appWindow".into());
     }
     if is_zoom_process(&lower) {
         return ("Zoom".into(), "zoom".into());
     }
-    if lower.contains("code") || lower.contains("cursor") || lower.contains("windowsterminal") {
+    if matches!(stem, "code" | "cursor" | "windowsterminal")
+        || stem.starts_with("code-")
+        || stem.starts_with("code.")
+    {
         return ("VS Code".into(), "code".into());
     }
 
@@ -122,21 +135,28 @@ pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) 
     if title_lower.contains("zoom workplace") || title_lower.contains("zoom meeting") {
         return ("Zoom".into(), "zoom".into());
     }
-    if lower.contains("chrome")
-        || lower.contains("msedge")
-        || lower.contains("brave")
-        || lower.contains("firefox")
-    {
-        let base = if lower.contains("chrome") {
-            "Chrome"
-        } else if lower.contains("msedge") {
-            "Edge"
-        } else if lower.contains("brave") {
-            "Brave"
-        } else {
-            "Firefox"
-        };
-        return (base.into(), "chrome".into());
+
+    let browser_name = match stem {
+        "chrome" => Some("Chrome"),
+        "msedge" => Some("Edge"),
+        "brave" => Some("Brave"),
+        "firefox" => Some("Firefox"),
+        "opera" => Some("Opera"),
+        "vivaldi" => Some("Vivaldi"),
+        "arc" => Some("Arc"),
+        "zen" => Some("Zen"),
+        "waterfox" => Some("Waterfox"),
+        "librewolf" => Some("LibreWolf"),
+        "floorp" => Some("Floorp"),
+        "chromium" => Some("Chromium"),
+        "thorium" => Some("Thorium"),
+        "yandex" => Some("Yandex"),
+        "whale" => Some("Whale"),
+        "iexplore" => Some("Internet Explorer"),
+        _ => None,
+    };
+    if let Some(name) = browser_name {
+        return (name.into(), "chrome".into());
     }
 
     let stripped = exe_name

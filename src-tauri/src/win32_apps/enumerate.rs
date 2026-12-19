@@ -237,6 +237,7 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             return BOOL(1);
         }
 
+        let mut is_semi_transparent = false;
         if (ex_style & WS_EX_LAYERED.0) != 0 {
             let mut alpha: u8 = 255;
             let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
@@ -244,9 +245,13 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             // protected windows and fade-in/out animations are still tracked and redacted.
             if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
                 && (flags.0 & LWA_ALPHA.0) != 0
-                && alpha <= 16
             {
-                return BOOL(1);
+                if alpha <= 16 {
+                    return BOOL(1);
+                }
+                if alpha < 240 {
+                    is_semi_transparent = true;
+                }
             }
         }
 
@@ -344,6 +349,7 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
             rect: win_rect,
             is_minimized,
             icon_key,
+            is_semi_transparent,
         });
 
         BOOL(1)

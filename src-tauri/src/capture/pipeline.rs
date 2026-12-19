@@ -279,14 +279,20 @@ pub fn redact_raw_bgra_frame(
                     visible_rects,
                 });
             }
-            upper_occluders.push(scaled);
+            if !app.is_semi_transparent {
+                upper_occluders.push(scaled);
+            }
         } else {
             unprotected_entries.push(UnprotectedEntry {
                 z_index,
                 hwnd: app.hwnd,
                 rect: scaled,
             });
-            upper_occluders.push(scaled);
+            // Only truly opaque unprotected windows may occlude protected windows beneath them;
+            // semi-transparent overlays (`alpha < 240`) must NOT punch unredacted holes!
+            if !app.is_semi_transparent {
+                upper_occluders.push(scaled);
+            }
         }
     }
 

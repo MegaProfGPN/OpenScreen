@@ -97,6 +97,7 @@ export function useOpenScreenState() {
   const pollInFlightRef = useRef(false);
   const togglingAppsRef = useRef<Set<string>>(new Set());
   const pendingActionRef = useRef<Set<string>>(new Set());
+  const recordingSyncRef = useRef<Promise<void>>(Promise.resolve());
   const refreshTimeoutRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -150,27 +151,24 @@ export function useOpenScreenState() {
     const unlistenPromises = [
       openscreenBridge.onPanicChanged((enabled) => {
         if (!active) return;
-        setSnapshot((prev) => {
-          if (!prev) return prev;
-          snapshotEpochRef.current += 1;
-          return { ...prev, panicBlackout: enabled };
-        });
+        snapshotEpochRef.current += 1;
+        setSnapshot((prev) =>
+          prev ? { ...prev, panicBlackout: enabled } : prev
+        );
       }),
       openscreenBridge.onBypassChanged((enabled) => {
         if (!active) return;
-        setSnapshot((prev) => {
-          if (!prev) return prev;
-          snapshotEpochRef.current += 1;
-          return { ...prev, captureBypassEnabled: enabled };
-        });
+        snapshotEpochRef.current += 1;
+        setSnapshot((prev) =>
+          prev ? { ...prev, captureBypassEnabled: enabled } : prev
+        );
       }),
       openscreenBridge.onFreezeChanged((frozen) => {
         if (!active) return;
-        setSnapshot((prev) => {
-          if (!prev) return prev;
-          snapshotEpochRef.current += 1;
-          return { ...prev, screenFrozen: frozen };
-        });
+        snapshotEpochRef.current += 1;
+        setSnapshot((prev) =>
+          prev ? { ...prev, screenFrozen: frozen } : prev
+        );
       }),
       openscreenBridge.onStateChanged(() => {
         const epoch = ++snapshotEpochRef.current;
@@ -244,7 +242,14 @@ export function useOpenScreenState() {
 
     let cancelled = false;
     let submitting = false;
-    void openscreenBridge.setFreezeRecording(true).catch(() => {});
+    // Serialize `setFreezeRecording(true/false)` through a promise chain so rapid toggles or
+    // React StrictMode double-mounts can never deliver `false` before `true` on the IPC pool.
+    const enqueueRecordingSync = (next: boolean) => {
+      recordingSyncRef.current = recordingSyncRef.current
+        .then(() => openscreenBridge.setFreezeRecording(next))
+        .catch(() => {});
+    };
+    enqueueRecordingSync(true);
 
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
@@ -310,7 +315,7 @@ export function useOpenScreenState() {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("blur", cancelRecording);
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      void openscreenBridge.setFreezeRecording(false).catch(() => {});
+      enqueueRecordingSync(false);
     };
   }, [recordingFreezeKey]);
 

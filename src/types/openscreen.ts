@@ -22,6 +22,7 @@ export interface DetectedApp {
   rect: WindowRect;
   isMinimized: boolean;
   iconKey: string;
+  isSemiTransparent?: boolean;
 }
 
 export interface ProtectionRule {

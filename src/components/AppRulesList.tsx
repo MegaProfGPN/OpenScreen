@@ -232,23 +232,32 @@ export function AppRulesList({
                           <span
                             className={cn(
                               "shrink-0 text-[10px]",
-                              effectiveAudienceMode === null
+                              !app.isMinimized &&
+                                effectiveAudienceMode === null
                                 ? "text-success-soft-foreground"
                                 : "text-muted-foreground"
                             )}
                             title={
-                              isSelected && effectiveAudienceMode !== null
-                                ? `Active tab rule overrides visibility (${effectiveAudienceMode})`
-                                : undefined
+                              app.isMinimized
+                                ? isSelected
+                                  ? "Allowed when restored"
+                                  : "Hidden when restored"
+                                : isSelected && effectiveAudienceMode !== null
+                                  ? `Active tab rule overrides visibility (${effectiveAudienceMode})`
+                                  : undefined
                             }
                           >
-                            {effectiveAudienceMode === null
-                              ? "Visible"
-                              : effectiveAudienceMode === "hide"
-                                ? "Hidden"
-                                : effectiveAudienceMode === "blur"
-                                  ? "Blurred"
-                                  : "Covered"}
+                            {app.isMinimized
+                              ? isSelected
+                                ? "Allowed"
+                                : "Hidden"
+                              : effectiveAudienceMode === null
+                                ? "Visible"
+                                : effectiveAudienceMode === "hide"
+                                  ? "Hidden"
+                                  : effectiveAudienceMode === "blur"
+                                    ? "Blurred"
+                                    : "Covered"}
                           </span>
                         ) : (
                           effectiveAudienceMode !== null &&

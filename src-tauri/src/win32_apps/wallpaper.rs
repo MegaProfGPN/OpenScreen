@@ -91,7 +91,16 @@ fn capture_real_desktop_with_icons_rgba(target_w: u32, target_h: u32) -> Option<
         .max(1);
 
         let src_dc = CreateCompatibleDC(screen_dc);
+        if src_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let src_bmp = CreateCompatibleBitmap(screen_dc, raw_w, raw_h);
+        if src_bmp.is_invalid() {
+            let _ = DeleteDC(src_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let old_src = SelectObject(src_dc, src_bmp);
 
         let ok = PrintWindow(host, src_dc, PRINT_WINDOW_FLAGS(2)).as_bool()
@@ -101,60 +110,74 @@ fn capture_real_desktop_with_icons_rgba(target_w: u32, target_h: u32) -> Option<
         if ok {
             let tw = target_w as i32;
             let th = target_h as i32;
+            let buf_len = (target_w as usize)
+                .checked_mul(target_h as usize)
+                .and_then(|n| n.checked_mul(4));
             let scaled_dc = CreateCompatibleDC(screen_dc);
-            let scaled_bmp = CreateCompatibleBitmap(screen_dc, tw, th);
-            let old_scaled = SelectObject(scaled_dc, scaled_bmp);
+            let scaled_bmp = if scaled_dc.is_invalid() {
+                windows::Win32::Graphics::Gdi::HBITMAP::default()
+            } else {
+                CreateCompatibleBitmap(screen_dc, tw, th)
+            };
+            if let (Some(len), false, false) =
+                (buf_len, scaled_dc.is_invalid(), scaled_bmp.is_invalid())
+            {
+                let old_scaled = SelectObject(scaled_dc, scaled_bmp);
 
-            let _ = SetStretchBltMode(scaled_dc, HALFTONE);
-            let _ = SetBrushOrgEx(scaled_dc, 0, 0, None);
-            let blt = StretchBlt(
-                scaled_dc, 0, 0, tw, th, src_dc, src_x, src_y, crop_w, crop_h, SRCCOPY,
-            )
-            .as_bool();
-            // Win32 GetDIBits requires the bitmap NOT to be selected into any DC.
-            SelectObject(scaled_dc, old_scaled);
+                let _ = SetStretchBltMode(scaled_dc, HALFTONE);
+                let _ = SetBrushOrgEx(scaled_dc, 0, 0, None);
+                let blt = StretchBlt(
+                    scaled_dc, 0, 0, tw, th, src_dc, src_x, src_y, crop_w, crop_h, SRCCOPY,
+                )
+                .as_bool();
+                // Win32 GetDIBits requires the bitmap NOT to be selected into any DC.
+                SelectObject(scaled_dc, old_scaled);
 
-            if blt {
-                let mut bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: tw,
-                        biHeight: -th,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
+                if blt {
+                    let mut bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: tw,
+                            biHeight: -th,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut buf = vec![0u8; (tw * th * 4) as usize];
-                let lines = GetDIBits(
-                    scaled_dc,
-                    scaled_bmp,
-                    0,
-                    target_h,
-                    Some(buf.as_mut_ptr().cast()),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                );
-                let has_content = lines == th
-                    && buf
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .step_by(16)
-                        .any(|px| px[0] > 4 || px[1] > 4 || px[2] > 4);
-                if has_content {
-                    for px in buf.as_chunks_mut::<4>().0 {
-                        px.swap(0, 2);
-                        px[3] = 255;
+                    };
+                    let mut buf = vec![0u8; len];
+                    let lines = GetDIBits(
+                        scaled_dc,
+                        scaled_bmp,
+                        0,
+                        target_h,
+                        Some(buf.as_mut_ptr().cast()),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    );
+                    let has_content = lines == th
+                        && buf
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .step_by(16)
+                            .any(|px| px[0] > 4 || px[1] > 4 || px[2] > 4);
+                    if has_content {
+                        for px in buf.as_chunks_mut::<4>().0 {
+                            px.swap(0, 2);
+                            px[3] = 255;
+                        }
+                        result = Some(buf);
                     }
-                    result = Some(buf);
                 }
             }
-
-            let _ = DeleteObject(scaled_bmp);
-            let _ = DeleteDC(scaled_dc);
+            if !scaled_bmp.is_invalid() {
+                let _ = DeleteObject(scaled_bmp);
+            }
+            if !scaled_dc.is_invalid() {
+                let _ = DeleteDC(scaled_dc);
+            }
         }
 
         SelectObject(src_dc, old_src);

@@ -209,6 +209,7 @@ fn test_is_windows_notification_toast_catches_banners_and_skips_apps() {
         },
         is_minimized: false,
         icon_key: "appWindow".into(),
+        is_semi_transparent: false,
     };
     assert!(is_windows_notification_toast(&toast));
 
@@ -385,6 +386,7 @@ fn test_taskbar_button_matches_zoom_workplace_only_in_hide_mode() {
             },
             is_minimized: false,
             icon_key: "zoom".into(),
+            is_semi_transparent: false,
         },
         RedactionMode::Hide,
     );
@@ -470,6 +472,7 @@ fn test_taskbar_button_matches_hyphenated_and_custom_title_apps() {
             height: 925,
         },
         is_minimized: false,
+        is_semi_transparent: false,
     }];
     assert!(taskbar_button_matches_rule_with_apps(
         &kos_btn, &kos_rule, &detected
@@ -573,5 +576,18 @@ fn test_classify_process_checks_exe_before_title_keywords() {
     assert_eq!(
         classify_process("chrome.exe", "Lofi Beats - YouTube - Google Chrome"),
         ("YouTube".into(), "youtube".into())
+    );
+    // All 16 browsers + no loose substring false-positives (codec.exe != VS Code)
+    assert_eq!(
+        classify_process("arc.exe", "Arc"),
+        ("Arc".into(), "chrome".into())
+    );
+    assert_eq!(
+        classify_process("librewolf.exe", ""),
+        ("LibreWolf".into(), "chrome".into())
+    );
+    assert_eq!(
+        classify_process("codec.exe", "Video Codec"),
+        ("Codec".into(), "appWindow".into())
     );
 }

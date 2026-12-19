@@ -340,13 +340,36 @@ fn read_chunked_body<R: BufRead>(
     Ok(out)
 }
 
+struct DeadlineReader {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Request deadline exceeded",
+            ));
+        }
+        let remaining = (self.deadline - now).min(Duration::from_secs(2));
+        let _ = self.stream.set_read_timeout(Some(remaining));
+        self.stream.read(buf)
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, app: &AppHandle, expected_token: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
+        Ok(s) => DeadlineReader {
+            stream: s,
+            deadline,
+        },
         Err(_) => return,
     });
 
@@ -772,7 +795,7 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             let by_title = match_type
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case("title"));
-            let normalized_raw = trimmed.to_ascii_lowercase();
+            let normalized_raw = trimmed.to_lowercase();
             let normalized = if by_title {
                 normalized_raw.clone()
             } else {
@@ -816,25 +839,27 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                     }
                     let check_tab = explicit_category != Some(RuleCategory::App);
                     let check_app = explicit_category != Some(RuleCategory::Tab);
-                    let id_match = r.id.eq_ignore_ascii_case(&normalized)
-                        || (check_app && r.id.eq_ignore_ascii_case(&format!("app-{clean_slug}")));
+                    let id_match = r.id.to_lowercase() == normalized
+                        || (check_app && r.id.to_lowercase() == format!("app-{clean_slug}"));
                     id_match
-                        || r.name.eq_ignore_ascii_case(&normalized)
+                        || r.name.to_lowercase() == normalized
                         || (check_app
                             && r.match_process
                                 .as_ref()
-                                .is_some_and(|p| p.eq_ignore_ascii_case(&normalized)))
+                                .is_some_and(|p| p.trim().to_lowercase() == normalized))
                         || (check_tab
                             && r.match_title_contains
                                 .as_ref()
-                                .is_some_and(|t| t.eq_ignore_ascii_case(&normalized)))
+                                .is_some_and(|t| t.trim().to_lowercase() == normalized))
                 }) {
                     if rules[idx].category == RuleCategory::Tab && !enabled {
                         rules.remove(idx);
                     } else if strategy == ProtectionStrategy::Allowlist
                         && rules[idx].category == RuleCategory::App
                     {
-                        rules[idx].allowlisted = enabled;
+                        // Preserve MCP contract: `enabled = true` means PROTECT (hide),
+                        // so in Allowlist ("Show only") mode it sets `allowlisted = false`.
+                        rules[idx].allowlisted = !enabled;
                         rules[idx].normalize();
                     } else {
                         rules[idx].mode = mode;
@@ -843,7 +868,7 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                     }
                 } else if !by_title || enabled {
                     let display = capitalize(&normalized);
-                    let source_exe = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+                    let source_exe = if trimmed.to_lowercase().ends_with(".exe") {
                         trimmed.to_string()
                     } else {
                         format!("{normalized}.exe")
@@ -883,7 +908,8 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                         },
                         icon_key,
                         enabled: if is_allowlist_app { false } else { enabled },
-                        allowlisted: if is_allowlist_app { enabled } else { false },
+                        // Preserve MCP contract: `enabled = true` means PROTECT (hide -> allowlisted = false)
+                        allowlisted: if is_allowlist_app { !enabled } else { false },
                         mode,
                         pinned: false,
                     };

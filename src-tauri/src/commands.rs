@@ -254,6 +254,13 @@ pub(crate) fn upsert_rule(
                 }
             }
         } else {
+            if rule.category == RuleCategory::App {
+                if strategy == ProtectionStrategy::Blacklist {
+                    rule.allowlisted = false;
+                } else {
+                    rule.enabled = false;
+                }
+            }
             rules.push(rule);
         }
         rules.clone()
@@ -337,6 +344,7 @@ pub(crate) async fn capture_safe_frame(
         Arc::clone(&state.latest_local_raw)
     };
     {
+        let captured_gen = state.scene_gen.load(Ordering::Acquire);
         let shared = {
             let guard = lock_safe(&raw_source_arc);
             guard.as_ref().and_then(|raw| {
@@ -363,7 +371,6 @@ pub(crate) async fn capture_safe_frame(
             }
             let cache_clone = Arc::clone(&cache_arc);
             let scene_gen_arc = Arc::clone(&state.scene_gen);
-            let captured_gen = scene_gen_arc.load(Ordering::Acquire);
             let encoded = tauri::async_runtime::spawn_blocking(move || {
                 let frame = capture::encode_bgra_to_preview_scaled(
                     &bgra,
@@ -387,6 +394,19 @@ pub(crate) async fn capture_safe_frame(
             .map_err(|e| e.to_string())?;
             return Ok(encoded);
         }
+    }
+
+    // Short-circuit solid black preview when Panic Blackout is active so preview never stalls
+    // or falls back to desktop capture while Safe Screen is closed or during UAC/lock screen.
+    if panic_blackout && audience_view {
+        let th = ((target_w as f32) * (9.0 / 16.0)).round().max(1.0) as u32;
+        let mut black = vec![0u8; (target_w as usize) * (th as usize) * 4];
+        for px in black.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        return Ok(capture::encode_bgra_to_preview_scaled(
+            &black, target_w, th, target_w, 1, 0.1,
+        ));
     }
 
     let rules = lock_safe(&state.rules).clone();
@@ -546,7 +566,7 @@ pub(crate) async fn capture_safe_frame_binary(
         }
     }
 
-    if !audience_view {
+    if !audience_view && !panic_blackout && !(live && screen_frozen) {
         let needs_wake = {
             let mut req_guard = lock_safe(&state.last_local_preview_request);
             let was_inactive = req_guard.is_none_or(|t| t.elapsed() >= Duration::from_millis(800));
@@ -554,9 +574,12 @@ pub(crate) async fn capture_safe_frame_binary(
             was_inactive || lock_safe(&state.latest_local_raw).is_none()
         };
         if needs_wake {
-            // Wake idle-skipping WGC/DXGI loop immediately when user clicks `My screen`!
-            state.scene_gen.fetch_add(1, Ordering::AcqRel);
+            // Wake idle-skipping WGC/DXGI loop via dedicated wake counter so it never
+            // invalidates `effective_scene_gen` or causes blackout allocation churn!
+            state.capture_wake_gen.fetch_add(1, Ordering::AcqRel);
         }
+    } else if !audience_view {
+        *lock_safe(&state.last_local_preview_request) = Some(Instant::now());
     }
 
     let raw_source_arc = if audience_view {
@@ -574,6 +597,7 @@ pub(crate) async fn capture_safe_frame_binary(
     let producer_active_live = safe_screen_open
         && !state.safe_screen.is_minimized()
         && !(live && !panic_blackout && screen_frozen);
+    let captured_gen = state.scene_gen.load(Ordering::Acquire);
     let shared = {
         let guard = lock_safe(&raw_source_arc);
         guard.as_ref().and_then(|raw| {
@@ -610,7 +634,6 @@ pub(crate) async fn capture_safe_frame_binary(
         }
         let cache_clone = Arc::clone(&bin_cache_arc);
         let scene_gen_arc = Arc::clone(&state.scene_gen);
-        let captured_gen = scene_gen_arc.load(Ordering::Acquire);
         let bytes = tauri::async_runtime::spawn_blocking(move || {
             let encoded = capture::encode_bgra_to_binary_preview(
                 &bgra,
@@ -631,6 +654,23 @@ pub(crate) async fn capture_safe_frame_binary(
         if let Some(b) = bytes {
             return Ok(tauri::ipc::Response::new(b));
         }
+    }
+
+    // Short-circuit solid black binary preview when Panic Blackout is active
+    if panic_blackout && audience_view {
+        let th = ((target_w as f32) * (9.0 / 16.0)).round().max(1.0) as u32;
+        let mut black = vec![0u8; (target_w as usize) * (th as usize) * 4];
+        for px in black.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let seq_u32 = (state.audience_frame_seq.load(Ordering::Relaxed) as u32).max(1);
+        if last_seq == Some(seq_u32) {
+            return Ok(tauri::ipc::Response::new(Vec::new()));
+        }
+        let bytes =
+            capture::encode_bgra_to_binary_preview(&black, target_w, th, target_w, 1, 0.1, seq_u32)
+                .unwrap_or_default();
+        return Ok(tauri::ipc::Response::new(bytes));
     }
 
     // Fallback on-demand capture when Safe Screen is closed or cache was just invalidated

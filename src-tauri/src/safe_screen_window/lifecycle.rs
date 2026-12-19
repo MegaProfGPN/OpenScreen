@@ -193,15 +193,9 @@ pub fn open_or_focus(
             }
 
             let started = std::time::Instant::now();
-            let rendered =
-                if let Some((bgra, w, h)) = crate::render_native_safe_screen_frame(&prod_app) {
-                    if prod_handle.generation.load(Ordering::SeqCst) == gen {
-                        prod_handle.push_frame_shared(bgra, w, h);
-                    }
-                    true
-                } else {
-                    false
-                };
+            // `render_native_safe_screen_frame` pushes directly under `publish_lock`
+            // so in-flight frames can never overwrite a concurrent Panic Blackout!
+            let rendered = crate::render_native_safe_screen_frame(&prod_app, gen).is_some();
             let elapsed = started.elapsed();
             // 120 FPS (8.333ms) pacing with high-res waitable timer so high-refresh monitors
             // and OBS 120fps stay silky-smooth without oversleeping Windows' 15.6ms default tick!
@@ -276,7 +270,6 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
         } else {
             ((80, 60), false)
         };
-        handle.parked.store(init_parked, Ordering::SeqCst);
 
         let hwnd = match CreateWindowExW(
             WS_EX_APPWINDOW,
@@ -363,6 +356,7 @@ fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, ba
             if handle.generation.load(Ordering::SeqCst) != gen {
                 true
             } else {
+                handle.parked.store(init_parked, Ordering::SeqCst);
                 handle.using_d3d11.store(has_d3d11, Ordering::SeqCst);
                 *handle
                     .renderer_name

@@ -18,11 +18,12 @@ fn patch_live_clock_region(frozen: &mut FrozenState) -> bool {
         return false;
     }
 
-    // Privacy guard: if any visible window or notification toast overlaps the taskbar clock
-    // region while the screen is frozen, skip live clock patching so unredacted pixels never leak!
+    // Privacy guard: if any visible window (including OpenScreen's own windows and notification
+    // toasts) overlaps the taskbar clock region while frozen, skip live clock patching so
+    // unredacted pixels never leak into the frozen stream!
     let clock_x1 = clock_phys.x.saturating_add(clock_phys.width);
     let clock_y1 = clock_phys.y.saturating_add(clock_phys.height);
-    let occluded = crate::win32_apps::enumerate_detected_apps(std::process::id())
+    let occluded = crate::win32_apps::enumerate_detected_apps(0)
         .into_iter()
         .any(|app| {
             if app.is_minimized || !app.rect.is_valid() {

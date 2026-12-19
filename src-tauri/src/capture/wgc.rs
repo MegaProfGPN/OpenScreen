@@ -139,22 +139,6 @@ impl WgcDesktopCapturer {
         use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
         use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
         use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-        use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-
-        struct WinRtThreadGuard(bool);
-        impl Drop for WinRtThreadGuard {
-            fn drop(&mut self) {
-                if self.0 {
-                    unsafe { RoUninitialize() };
-                }
-            }
-        }
-        thread_local! {
-            static WINRT_INIT: WinRtThreadGuard = WinRtThreadGuard(
-                unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() }
-            );
-        }
-        WINRT_INIT.with(|_| {});
 
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             return None;
@@ -489,12 +473,17 @@ impl WgcDesktopCapturer {
                 return Ok(None);
             }
             let paired = if scene_gen != self.last_scene_gen || heartbeat_due {
+                // Keep `last_post_apps` untouched when no new GPU frame arrived so `pre_apps`
+                // retention and `last_bgra` protection remain airtight; only union in newly
+                // detected windows for the heartbeat emit!
                 let latest = crate::win32_apps::enumerate_detected_apps(std::process::id());
-                let p = (self.last_post_apps.clone(), latest.clone());
-                self.last_post_apps = latest;
-                self.last_post_at = Some(Instant::now());
-                self.last_paired_apps = p.clone();
-                p
+                let mut union_post = self.last_paired_apps.1.clone();
+                for app in latest {
+                    if !union_post.iter().any(|u| u.hwnd == app.hwnd) {
+                        union_post.push(app);
+                    }
+                }
+                (self.last_paired_apps.0.clone(), union_post)
             } else {
                 self.last_paired_apps.clone()
             };
@@ -627,9 +616,25 @@ impl WgcDesktopCapturer {
 }
 
 #[cfg(windows)]
+struct WinRtThreadGuard(bool);
+
+#[cfg(windows)]
+impl Drop for WinRtThreadGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::WinRT::RoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
 struct ThreadWgcState {
+    // IMPORTANT: `capturer` MUST be declared BEFORE `winrt_guard`!
+    // Rust drops struct fields top-to-bottom, guaranteeing all WinRT/COM objects inside
+    // `WgcDesktopCapturer` are released BEFORE `RoUninitialize()` is invoked.
     capturer: Option<WgcDesktopCapturer>,
     retry_after: Option<Instant>,
+    winrt_guard: Option<WinRtThreadGuard>,
 }
 
 #[cfg(windows)]
@@ -638,6 +643,7 @@ thread_local! {
         std::cell::RefCell::new(ThreadWgcState {
             capturer: None,
             retry_after: None,
+            winrt_guard: None,
         })
     };
 }
@@ -651,6 +657,15 @@ pub(super) fn capture_primary_desktop_wgc(
 ) -> (Option<RawDesktopFrame>, bool) {
     WGC_CAPTURER.with(|cell| {
         let mut st = cell.borrow_mut();
+        if st.winrt_guard.is_none() {
+            let ok = unsafe {
+                windows::Win32::System::WinRT::RoInitialize(
+                    windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+                )
+                .is_ok()
+            };
+            st.winrt_guard = Some(WinRtThreadGuard(ok));
+        }
         if st.capturer.is_none() {
             if let Some(until) = st.retry_after {
                 if Instant::now() < until {
