@@ -190,6 +190,7 @@ fn test_merge_bracketed_apps_catches_mid_capture_discord_unminimize() {
         category: RuleCategory::App,
         icon_key: "discord".into(),
         enabled: true,
+        allowlisted: false,
         mode: RedactionMode::Hide,
         pinned: false,
     };
@@ -261,6 +262,7 @@ fn test_merge_bracketed_apps_preserves_z_order_when_protected_minimizes_over_ful
         category: RuleCategory::App,
         icon_key: "discord".into(),
         enabled: true,
+        allowlisted: false,
         mode: RedactionMode::Hide,
         pinned: false,
     };
@@ -421,6 +423,22 @@ fn test_resolve_effective_mode_handles_allowlist_tab_priority_and_toast_shield()
         category: RuleCategory::App,
         icon_key: "chrome".into(),
         enabled: true,
+        allowlisted: true,
+        mode: RedactionMode::Hide,
+        pinned: false,
+    };
+    let discord_hide_only = ProtectionRule {
+        id: "app-discord".into(),
+        name: "Discord".into(),
+        short_name: "Discord".into(),
+        source_label: "Discord.exe".into(),
+        match_process: Some("discord".into()),
+        match_title_contains: None,
+        match_any: false,
+        category: RuleCategory::App,
+        icon_key: "discord".into(),
+        enabled: true,
+        allowlisted: false,
         mode: RedactionMode::Hide,
         pinned: false,
     };
@@ -435,10 +453,11 @@ fn test_resolve_effective_mode_handles_allowlist_tab_priority_and_toast_shield()
         category: RuleCategory::Tab,
         icon_key: "youtube".into(),
         enabled: true,
+        allowlisted: false,
         mode: RedactionMode::Blur,
         pinned: false,
     };
-    let rules = [chrome_allowed, yt_tab_blur];
+    let rules = [chrome_allowed, discord_hide_only, yt_tab_blur];
 
     let chrome_docs = DetectedApp {
         hwnd: 1,
@@ -514,6 +533,251 @@ fn test_resolve_effective_mode_handles_allowlist_tab_priority_and_toast_shield()
     assert_eq!(
         resolve_effective_redaction_mode(&toast, &rules, ProtectionStrategy::Blacklist, false),
         None
+    );
+
+    // A rule auto-enabled in Hide mode (`enabled: true, allowlisted: false`) MUST stay hidden
+    // when switching to Allowlist (`Show only`) until explicitly allowlisted!
+    let discord = DetectedApp {
+        hwnd: 4,
+        pid: 40,
+        process_name: "Discord.exe".into(),
+        display_name: "Discord".into(),
+        window_title: "Discord".into(),
+        rect: WindowRect {
+            x: 50,
+            y: 50,
+            width: 800,
+            height: 600,
+        },
+        is_minimized: false,
+        icon_key: "discord".into(),
+    };
+    assert_eq!(
+        resolve_effective_redaction_mode(&discord, &rules, ProtectionStrategy::Allowlist, true),
+        Some(RedactionMode::Hide)
+    );
+}
+
+#[test]
+fn test_panic_blackout_overrides_pass_through() {
+    let mut bg = crate::redactor::CleanBackground::new_bgra();
+    let req = CaptureRequest {
+        rules: &[],
+        detected_apps: &[],
+        safe_screen_visible_rects: &[],
+        taskbar_rect: None,
+        taskbar_clock_rect: None,
+        taskbar_buttons: &[],
+        hide_openscreen_taskbar: false,
+        strategy: ProtectionStrategy::Blacklist,
+        cover_style: crate::models::CoverStyle::Solid,
+        hide_notifications: true,
+        drop_if_mid_capture_appearance: false,
+        capture_unredacted_local_max_width: 0,
+        live: false, // Pass-Through active!
+        panic_blackout: true,
+        audience_view: true,
+        max_width: 320,
+    };
+    let raw = RawDesktopFrame {
+        bgra: vec![200u8; 4 * 4 * 4],
+        width: 4,
+        height: 4,
+        phys_width: 4,
+        phys_height: 4,
+        work_started: Instant::now(),
+        paired_apps: None,
+    };
+    let out = super::pipeline::redact_raw_bgra_frame(raw, &req, &mut bg, Instant::now())
+        .expect("panic blackout must still produce a black frame in Pass-Through");
+    assert_eq!(out.masked_regions, 1);
+    assert!(out
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|px| px == &[0, 0, 0, 255]));
+}
+
+#[test]
+fn test_hide_mode_does_not_leak_unprotected_pixels_from_clean_bg() {
+    let mut bg = crate::redactor::CleanBackground::new_bgra();
+    let app = DetectedApp {
+        hwnd: 77,
+        pid: 77,
+        process_name: "Discord.exe".into(),
+        display_name: "Discord".into(),
+        window_title: "Discord".into(),
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        },
+        is_minimized: false,
+        icon_key: "discord".into(),
+    };
+    let mut rule = ProtectionRule::from_detected_app(&app, RedactionMode::Hide);
+    rule.enabled = false;
+
+    // Frame 1: Discord is UNPROTECTED and drawn in bright red (BGRA 0, 0, 255, 255).
+    // CleanBackground must NOT absorb unprotected window pixels!
+    let req_unprotected = CaptureRequest {
+        rules: std::slice::from_ref(&rule),
+        detected_apps: std::slice::from_ref(&app),
+        safe_screen_visible_rects: &[],
+        taskbar_rect: None,
+        taskbar_clock_rect: None,
+        taskbar_buttons: &[],
+        hide_openscreen_taskbar: false,
+        strategy: ProtectionStrategy::Blacklist,
+        cover_style: crate::models::CoverStyle::Solid,
+        hide_notifications: false,
+        drop_if_mid_capture_appearance: false,
+        capture_unredacted_local_max_width: 0,
+        live: true,
+        panic_blackout: false,
+        audience_view: true,
+        max_width: 320,
+    };
+    let mut red_bgra = vec![0u8; 4 * 4 * 4];
+    for px in red_bgra.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[0, 0, 255, 255]);
+    }
+    let raw1 = RawDesktopFrame {
+        bgra: red_bgra.clone(),
+        width: 4,
+        height: 4,
+        phys_width: 4,
+        phys_height: 4,
+        work_started: Instant::now(),
+        paired_apps: Some((vec![app.clone()], vec![app.clone()])),
+    };
+    let _ = super::pipeline::redact_raw_bgra_frame(raw1, &req_unprotected, &mut bg, Instant::now());
+
+    // Frame 2: User turns Hide ON for Discord. Even without reset(), CleanBackground must NOT
+    // replay the bright-red Discord pixels from Frame 1!
+    let mut rule_hidden = rule.clone();
+    rule_hidden.enabled = true;
+    let req_hidden = CaptureRequest {
+        rules: std::slice::from_ref(&rule_hidden),
+        ..req_unprotected
+    };
+    let raw2 = RawDesktopFrame {
+        bgra: red_bgra,
+        width: 4,
+        height: 4,
+        phys_width: 4,
+        phys_height: 4,
+        work_started: Instant::now(),
+        paired_apps: Some((vec![app.clone()], vec![app.clone()])),
+    };
+    let out2 = super::pipeline::redact_raw_bgra_frame(raw2, &req_hidden, &mut bg, Instant::now())
+        .expect("hidden frame should render");
+    assert!(
+        out2.bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px != &[0, 0, 255, 255]),
+        "Hide mode must never replay stale unprotected window pixels from CleanBackground"
+    );
+}
+
+#[test]
+fn test_dxgi_rotate_bgra_strided_all_orientations() {
+    use super::dxgi::{rotate_bgra_strided, DisplayRotation};
+
+    // 2x1 scanout image with RowPitch = 12 (8px + 4 bytes padding):
+    // (0,0) = A (10,0,0,255), (1,0) = B (20,0,0,255)
+    let mut src = vec![0u8; 12];
+    src[0..4].copy_from_slice(&[10, 0, 0, 255]);
+    src[4..8].copy_from_slice(&[20, 0, 0, 255]);
+
+    let (r90, w90, h90) = rotate_bgra_strided(&src, 2, 1, 12, DisplayRotation::Rotate90);
+    assert_eq!((w90, h90), (1, 2));
+    assert_eq!(&r90[0..4], &[10, 0, 0, 255]);
+    assert_eq!(&r90[4..8], &[20, 0, 0, 255]);
+
+    let (r180, w180, h180) = rotate_bgra_strided(&src, 2, 1, 12, DisplayRotation::Rotate180);
+    assert_eq!((w180, h180), (2, 1));
+    assert_eq!(&r180[0..4], &[20, 0, 0, 255]);
+    assert_eq!(&r180[4..8], &[10, 0, 0, 255]);
+
+    let (r270, w270, h270) = rotate_bgra_strided(&src, 2, 1, 12, DisplayRotation::Rotate270);
+    assert_eq!((w270, h270), (1, 2));
+    assert_eq!(&r270[0..4], &[20, 0, 0, 255]);
+    assert_eq!(&r270[4..8], &[10, 0, 0, 255]);
+}
+
+#[test]
+fn test_compact_taskbar_icons_vertical_compacts_along_y() {
+    let mut rgba = vec![20u8; 10 * 60 * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    for x in 0..4 {
+        for y in 10..16 {
+            let idx = (y * 10 + x) * 4;
+            rgba[idx..idx + 4].copy_from_slice(&[240, 240, 240, 255]);
+        }
+        for y in 18..24 {
+            let idx = (y * 10 + x) * 4;
+            rgba[idx..idx + 4].copy_from_slice(&[88, 101, 242, 255]);
+        }
+        for y in 26..32 {
+            let idx = (y * 10 + x) * 4;
+            rgba[idx..idx + 4].copy_from_slice(&[234, 67, 53, 255]);
+        }
+    }
+    let taskbar = WindowRect {
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 60,
+    };
+    let buttons = [
+        (
+            WindowRect {
+                x: 0,
+                y: 10,
+                width: 4,
+                height: 6,
+            },
+            false,
+        ),
+        (
+            WindowRect {
+                x: 0,
+                y: 18,
+                width: 4,
+                height: 6,
+            },
+            true,
+        ),
+        (
+            WindowRect {
+                x: 0,
+                y: 26,
+                width: 4,
+                height: 6,
+            },
+            false,
+        ),
+    ];
+    compact_taskbar_icons(&mut rgba, 10, 60, &buttons, Some(taskbar));
+
+    assert_eq!(
+        &rgba[(12 * 10 + 2) * 4..(12 * 10 + 2) * 4 + 4],
+        &[240, 240, 240, 255]
+    );
+    assert_eq!(
+        &rgba[(20 * 10 + 2) * 4..(20 * 10 + 2) * 4 + 4],
+        &[234, 67, 53, 255]
+    );
+    assert_eq!(
+        &rgba[(28 * 10 + 2) * 4..(28 * 10 + 2) * 4 + 4],
+        &[20, 20, 20, 255]
     );
 }
 

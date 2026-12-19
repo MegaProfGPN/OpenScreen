@@ -726,7 +726,6 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                     let check_tab = explicit_category != Some(RuleCategory::App);
                     let check_app = explicit_category != Some(RuleCategory::Tab);
                     let id_match = r.id.eq_ignore_ascii_case(&normalized)
-                        || (check_tab && r.id.eq_ignore_ascii_case(&format!("tab-{clean_slug}")))
                         || (check_app && r.id.eq_ignore_ascii_case(&format!("app-{clean_slug}")));
                     id_match
                         || r.name.eq_ignore_ascii_case(&normalized)
@@ -753,7 +752,12 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
 
                     let mut rule = ProtectionRule {
                         id: if by_title {
-                            format!("tab-{clean_slug}")
+                            let mut h: u32 = 0x811c_9dc5;
+                            for b in normalized.as_bytes() {
+                                h ^= *b as u32;
+                                h = h.wrapping_mul(0x0100_0193);
+                            }
+                            format!("tab-{clean_slug}-{h:08x}")
                         } else {
                             format!("app-{clean_slug}")
                         },
@@ -778,6 +782,7 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                         },
                         icon_key,
                         enabled,
+                        allowlisted: false,
                         mode,
                         pinned: false,
                     };
@@ -787,6 +792,7 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             }
 
             let _ = sync_main_capture_bypass(app, &state);
+            state.invalidate_clean_background();
             state.invalidate_frame_caches();
             persist_current_settings(app, &state);
             let _ = app.emit("openscreen://state-changed", ());

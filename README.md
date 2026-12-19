@@ -2,7 +2,7 @@
 
 **Share your screen freely without ever leaking private apps, chats, or notifications.**
 
-OpenScreen is a **local, real-time screen-sharing & recording privacy studio for Windows** built for Discord, Zoom, Google Meet, OBS Studio, and screen recorders. Your own monitor stays 100% sharp and clickable while your audience sees only what you want them to see — powered by hardware **DXGI Desktop Duplication** and **Direct3D 11 Flip-Model** at **50–60+ FPS**.
+OpenScreen is a **local, real-time screen-sharing & recording privacy studio for Windows** built for Discord, Zoom, Google Meet, OBS Studio, and screen recorders. Your own monitor stays 100% sharp and clickable while your audience sees only what you want them to see — powered by hardware **Windows Graphics Capture (WGC)** / **DXGI Desktop Duplication** (with monitor rotation support) and **Direct3D 11 Flip-Model** at **50–60+ FPS**.
 
 > **100% Offline & Local** · Zero cloud uploads · Zero telemetry · Zero DLL injection · Built with **Rust + Tauri v2 + React 19**
 
@@ -49,7 +49,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 
 ## Get Started in 30 Seconds
 
-1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_5.0.0_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v5.0.0`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
+1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_5.0.10_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v5.0.10`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
 2. **Share Safe Screen** — In **Discord, Zoom, Google Meet, or OBS**, choose **Share Window / Application → `OpenScreen Safe Screen`**.
 3. **Multitask with Confidence** — Pick **Blur**, **Cover**, or **Hide** per app, click **`+ Tab`** on browsers, or switch to **`Show only`** mode while checking the live **Audience / My screen** monitor.
 
@@ -77,7 +77,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 # Install frontend dependencies
 npm install
 
-# Run Rust linter & unit tests (57 tests)
+# Run Rust linter & unit tests (64 tests)
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 
@@ -109,7 +109,7 @@ flowchart TB
         ENTRY["lib.rs + commands.rs + tray.rs<br/>24 IPC Commands & System Tray"]
         STATE["state.rs + shortcuts.rs<br/>AppState, Freeze Lock & Global Hotkeys"]
         WIN32["win32_apps/<br/>enumerate · affinity · wallpaper · taskbar"]
-        CAP["capture/<br/>wgc · dxgi · gdi · cursor · clock · taskbar · encode · pipeline"]
+        CAP["capture/<br/>wgc · dxgi · gdi · gpu_downscaler · cursor · clock · taskbar · encode · pipeline"]
         RED["redactor.rs<br/>Blur, Cover, Stealth Hide & CleanBackground"]
         SAFE["safe_screen_window/<br/>d3d11 · lifecycle · wndproc"]
         MOD["models.rs & persistence.rs<br/>Rule Matching & Atomic settings.json"]
@@ -154,7 +154,7 @@ flowchart TB
 | [`src-tauri/src/commands.rs`](./src-tauri/src/commands.rs) | All 24 `#[tauri::command]` IPC handlers |
 | [`src-tauri/src/shortcuts.rs`](./src-tauri/src/shortcuts.rs) | Shortcut parser, global shortcut plugin handler, and serialized Screen Freeze transitions |
 | [`src-tauri/src/tray.rs`](./src-tauri/src/tray.rs) | Windows System Tray menu & quick-control event handlers |
-| [`src-tauri/src/capture/`](./src-tauri/src/capture/) | Modular desktop capture & redaction pipeline (`wgc.rs`, `dxgi.rs`, `gdi.rs`, `gpu_downscaler.rs`, `cursor.rs`, `clock.rs`, `taskbar.rs`, `encode.rs`, `pipeline.rs`, `tests.rs`) |
+| [`src-tauri/src/capture/`](./src-tauri/src/capture/) | Modular desktop capture & redaction pipeline (`mod.rs`, `wgc.rs`, `dxgi.rs`, `gdi.rs`, `gpu_downscaler.rs`, `cursor.rs`, `clock.rs`, `taskbar.rs`, `encode.rs`, `pipeline.rs`, `tests.rs`) |
 | [`src-tauri/src/redactor.rs`](./src-tauri/src/redactor.rs) | Fast 4× pyramid Blur, Solid/Paused/Frosted Cover, Stealth Hide, and `CleanBackground` snapshot tracker |
 | [`src-tauri/src/safe_screen_window/`](./src-tauri/src/safe_screen_window/) | Modular native Win32 Safe Screen window (`mod.rs`, `d3d11.rs`, `lifecycle.rs`, `wndproc.rs`) |
 | [`src-tauri/src/win32_apps/`](./src-tauri/src/win32_apps/) | Modular Win32 subsystem (`mod.rs`, `enumerate.rs`, `affinity.rs`, `wallpaper.rs`, `taskbar.rs`, `tests.rs`) |

@@ -111,6 +111,8 @@ fn capture_real_desktop_with_icons_rgba(target_w: u32, target_h: u32) -> Option<
                 scaled_dc, 0, 0, tw, th, src_dc, src_x, src_y, crop_w, crop_h, SRCCOPY,
             )
             .as_bool();
+            // Win32 GetDIBits requires the bitmap NOT to be selected into any DC.
+            SelectObject(scaled_dc, old_scaled);
 
             if blt {
                 let mut bmi = BITMAPINFO {
@@ -135,7 +137,7 @@ fn capture_real_desktop_with_icons_rgba(target_w: u32, target_h: u32) -> Option<
                     &mut bmi,
                     DIB_RGB_COLORS,
                 );
-                let has_content = lines > 0
+                let has_content = lines == th
                     && buf
                         .as_chunks::<4>()
                         .0
@@ -151,7 +153,6 @@ fn capture_real_desktop_with_icons_rgba(target_w: u32, target_h: u32) -> Option<
                 }
             }
 
-            SelectObject(scaled_dc, old_scaled);
             let _ = DeleteObject(scaled_bmp);
             let _ = DeleteDC(scaled_dc);
         }

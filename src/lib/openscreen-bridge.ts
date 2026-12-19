@@ -219,6 +219,9 @@ export const openscreenBridge = {
     }
     mockState.rules = mockState.rules.flatMap((r) => {
       if (r.id !== id) return [r];
+      if (mockState.strategy === "allowlist" && r.category === "app") {
+        return [{ ...r, allowlisted: !r.allowlisted }];
+      }
       const nextEnabled = !r.enabled;
       if (!nextEnabled && r.category === "tab") return [];
       return [{ ...r, enabled: nextEnabled }];
@@ -230,9 +233,13 @@ export const openscreenBridge = {
     if (isTauriRuntime()) {
       return invoke<ProtectionRule[]>("set_rule_mode", { id, mode });
     }
-    mockState.rules = mockState.rules.map((r) =>
-      r.id === id ? { ...r, mode, enabled: true } : r
-    );
+    mockState.rules = mockState.rules.map((r) => {
+      if (r.id !== id) return r;
+      if (mockState.strategy === "allowlist" && r.category === "app") {
+        return { ...r, mode, allowlisted: true };
+      }
+      return { ...r, mode, enabled: true };
+    });
     return mockState.rules.map((r) => ({ ...r }));
   },
 
@@ -410,7 +417,8 @@ export function canonicalBrowserName(procLower: string): string {
 
 export function buildRuleForDetectedApp(
   app: DetectedApp,
-  mode: RedactionMode
+  mode: RedactionMode,
+  options?: { enabled?: boolean; allowlisted?: boolean }
 ): ProtectionRule {
   const procLower = app.processName.toLowerCase();
   const browser = isBrowserApp(app);
@@ -442,7 +450,8 @@ export function buildRuleForDetectedApp(
     matchAny: isMultiProcessApp,
     category: "app",
     iconKey: browser ? "chrome" : app.iconKey,
-    enabled: true,
+    enabled: options?.enabled ?? true,
+    allowlisted: options?.allowlisted ?? false,
     mode,
     pinned: false,
   };
@@ -483,26 +492,99 @@ export function extractTabKeyword(windowTitle: string): string | null {
   return candidate.slice(0, 28);
 }
 
+function fnv1a32Hex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
 export function buildTabRule(
   keyword: string,
   mode: RedactionMode = "blur"
 ): ProtectionRule {
   const label = keyword.trim();
+  const normalized = label.toLowerCase();
   const slug = slugifyId(label);
   return {
-    id: `tab-${slug}`,
+    id: `tab-${slug}-${fnv1a32Hex(normalized)}`,
     name: label,
     shortName: label,
     sourceLabel: "Browser tab",
     matchProcess: null,
-    matchTitleContains: label.toLowerCase(),
+    matchTitleContains: normalized,
     matchAny: false,
     category: "tab",
-    iconKey: label.toLowerCase().includes("youtube") ? "youtube" : "chrome",
+    iconKey: normalized.includes("youtube") ? "youtube" : "chrome",
     enabled: true,
+    allowlisted: false,
     mode,
     pinned: false,
   };
+}
+
+function matchesRuleIdentityBackend(app: DetectedApp, r: ProtectionRule): boolean {
+  const procLower = app.processName.toLowerCase();
+  const titleLower = app.windowTitle.toLowerCase();
+  const browser = isBrowserApp(app);
+
+  if (r.category === "tab" && !r.matchProcess && !browser) {
+    return false;
+  }
+
+  const pMatch = r.matchProcess
+    ? processMatchesKeyword(procLower, r.matchProcess.toLowerCase())
+    : null;
+  const tMatch = r.matchTitleContains
+    ? titleLower.includes(r.matchTitleContains.toLowerCase())
+    : null;
+
+  if (pMatch !== null && tMatch !== null) {
+    return r.matchAny ? pMatch || tMatch : pMatch && tMatch;
+  }
+  if (pMatch !== null) return pMatch;
+  if (tMatch !== null) return tMatch;
+  return false;
+}
+
+/**
+ * Mirrors backend `resolve_effective_redaction_mode` so UI badges on browser rows
+ * always agree with the actual Safe Screen output (including Tab rules & web-tab title matches).
+ */
+export function resolveEffectiveAudienceModeForApp(
+  app: DetectedApp,
+  rules: ProtectionRule[],
+  strategy: ProtectionStrategy
+): RedactionMode | null {
+  const tabRule = rules.find(
+    (r) =>
+      r.enabled &&
+      r.category === "tab" &&
+      matchesRuleIdentityBackend(app, r)
+  );
+  if (tabRule) {
+    return tabRule.mode;
+  }
+
+  if (strategy === "allowlist") {
+    const allowed = rules.some(
+      (r) =>
+        Boolean(r.allowlisted) &&
+        r.category === "app" &&
+        matchesRuleIdentityBackend(app, r)
+    );
+    return allowed ? null : "hide";
+  }
+
+  const appRule = rules.find(
+    (r) =>
+      r.enabled &&
+      r.category === "app" &&
+      matchesRuleIdentityBackend(app, r)
+  );
+  return appRule ? appRule.mode : null;
 }
 
 export function findAllMatchingRulesForApp(

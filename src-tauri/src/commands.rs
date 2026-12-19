@@ -163,19 +163,26 @@ pub(crate) fn toggle_rule(
     state: State<'_, AppState>,
     id: String,
 ) -> Vec<ProtectionRule> {
+    let strategy = *lock_safe(&state.strategy);
     let updated = {
         let mut rules = lock_safe(&state.rules);
         if let Some(idx) = rules.iter().position(|r| r.id == id) {
-            let next_enabled = !rules[idx].enabled;
-            if !next_enabled && rules[idx].category == RuleCategory::Tab {
-                rules.remove(idx);
+            if strategy == ProtectionStrategy::Allowlist && rules[idx].category == RuleCategory::App
+            {
+                rules[idx].allowlisted = !rules[idx].allowlisted;
             } else {
-                rules[idx].enabled = next_enabled;
+                let next_enabled = !rules[idx].enabled;
+                if !next_enabled && rules[idx].category == RuleCategory::Tab {
+                    rules.remove(idx);
+                } else {
+                    rules[idx].enabled = next_enabled;
+                }
             }
         }
         rules.clone()
     };
     let _ = sync_main_capture_bypass(&app, &state);
+    state.invalidate_clean_background();
     state.invalidate_frame_caches();
     persist_current_settings(&app, &state);
     let _ = app.emit("openscreen://state-changed", ());
@@ -189,15 +196,21 @@ pub(crate) fn set_rule_mode(
     id: String,
     mode: RedactionMode,
 ) -> Vec<ProtectionRule> {
+    let strategy = *lock_safe(&state.strategy);
     let updated = {
         let mut rules = lock_safe(&state.rules);
         if let Some(rule) = rules.iter_mut().find(|r| r.id == id) {
-            rule.mode = mode;
-            rule.enabled = true;
+            if strategy == ProtectionStrategy::Allowlist && rule.category == RuleCategory::App {
+                rule.allowlisted = true;
+            } else {
+                rule.mode = mode;
+                rule.enabled = true;
+            }
         }
         rules.clone()
     };
     let _ = sync_main_capture_bypass(&app, &state);
+    state.invalidate_clean_background();
     state.invalidate_frame_caches();
     persist_current_settings(&app, &state);
     let _ = app.emit("openscreen://state-changed", ());
@@ -215,6 +228,10 @@ pub(crate) fn upsert_rule(
         let mut rules = lock_safe(&state.rules);
         if let Some(existing) = rules.iter_mut().find(|r| {
             r.id == rule.id
+                || (r.category == RuleCategory::Tab
+                    && rule.category == RuleCategory::Tab
+                    && r.match_title_contains == rule.match_title_contains
+                    && r.match_process == rule.match_process)
                 || (r.match_process.is_some()
                     && r.match_process == rule.match_process
                     && r.category == rule.category
@@ -227,6 +244,7 @@ pub(crate) fn upsert_rule(
         rules.clone()
     };
     let _ = sync_main_capture_bypass(&app, &state);
+    state.invalidate_clean_background();
     state.invalidate_frame_caches();
     persist_current_settings(&app, &state);
     let _ = app.emit("openscreen://state-changed", ());
@@ -657,6 +675,7 @@ pub(crate) fn set_strategy(
 ) -> ProtectionStrategy {
     *lock_safe(&state.strategy) = strategy;
     let _ = sync_main_capture_bypass(&app, &state);
+    state.invalidate_clean_background();
     state.invalidate_frame_caches();
     persist_current_settings(&app, &state);
     let _ = app.emit("openscreen://state-changed", ());

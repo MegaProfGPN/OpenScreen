@@ -35,6 +35,7 @@ export interface ProtectionRule {
   category: RuleCategory;
   iconKey: string;
   enabled: boolean;
+  allowlisted?: boolean;
   mode: RedactionMode;
   pinned: boolean;
 }

@@ -6,11 +6,86 @@ use super::{
 use crate::models::DetectedApp;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplayRotation {
+    Identity,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+}
+
+impl DisplayRotation {
+    #[cfg(windows)]
+    fn from_dxgi(rot: windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION) -> Self {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
+        };
+        match rot {
+            DXGI_MODE_ROTATION_ROTATE90 => Self::Rotate90,
+            DXGI_MODE_ROTATION_ROTATE180 => Self::Rotate180,
+            DXGI_MODE_ROTATION_ROTATE270 => Self::Rotate270,
+            _ => Self::Identity,
+        }
+    }
+
+    pub(crate) fn upright_dims(self, tex_w: u32, tex_h: u32) -> (u32, u32) {
+        match self {
+            Self::Rotate90 | Self::Rotate270 => (tex_h, tex_w),
+            Self::Identity | Self::Rotate180 => (tex_w, tex_h),
+        }
+    }
+}
+
+/// Rotates a strided BGRA scanout buffer into upright desktop coordinates matching Windows'
+/// `DesktopCoordinates` and Win32 window rects.
+pub(crate) fn rotate_bgra_strided(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    row_pitch: usize,
+    rotation: DisplayRotation,
+) -> (Vec<u8>, u32, u32) {
+    let (dst_w, dst_h) = rotation.upright_dims(src_w, src_h);
+    if rotation == DisplayRotation::Identity {
+        return (
+            copy_bgra_strided_to_bgra(src, src_w, src_h, row_pitch),
+            dst_w,
+            dst_h,
+        );
+    }
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut dst = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        for dx in 0..dw {
+            let (sx, sy) = match rotation {
+                DisplayRotation::Rotate90 => (dy, sh - 1 - dx),
+                DisplayRotation::Rotate180 => (sw - 1 - dx, sh - 1 - dy),
+                DisplayRotation::Rotate270 => (sw - 1 - dy, dx),
+                DisplayRotation::Identity => (dx, dy),
+            };
+            let s_off = sy * row_pitch + sx * 4;
+            let d_off = (dy * dw + dx) * 4;
+            if s_off + 4 <= src.len() {
+                dst[d_off] = src[s_off];
+                dst[d_off + 1] = src[s_off + 1];
+                dst[d_off + 2] = src[s_off + 2];
+                dst[d_off + 3] = 255;
+            }
+        }
+    }
+    (dst, dst_w, dst_h)
+}
+
 #[cfg(windows)]
 struct DxgiDesktopCapturer {
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     dupl: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
+    rotation: DisplayRotation,
     /// Optional hardware GPU video-processor downscaler (`phys_w x phys_h` -> `out_w x out_h`)
     downscaler: Option<GpuVideoDownscaler>,
     downscaler_disabled: bool,
@@ -79,6 +154,7 @@ impl DxgiDesktopCapturer {
                     continue;
                 }
                 let is_primary = coords.left == 0 && coords.top == 0;
+                let rotation = DisplayRotation::from_dxgi(desc.Rotation);
                 if is_primary {
                     let adapter_base: IDXGIAdapter = adapter.cast().ok()?;
                     let mut device: Option<ID3D11Device> = None;
@@ -99,18 +175,20 @@ impl DxgiDesktopCapturer {
                         if let (Some(device), Some(context)) = (device, context) {
                             if let Ok(output1) = output.cast::<IDXGIOutput1>() {
                                 if let Ok(dupl) = output1.DuplicateOutput(&device) {
-                                    return Some(Self::from_parts(device, context, dupl, w, h));
+                                    return Some(Self::from_parts(
+                                        device, context, dupl, rotation, w, h,
+                                    ));
                                 }
                             }
                         }
                     }
                 } else if fallback_candidate.is_none() {
-                    fallback_candidate = Some((adapter_idx, output_idx, w, h));
+                    fallback_candidate = Some((adapter_idx, output_idx, rotation, w, h));
                 }
             }
         }
 
-        if let Some((adapter_idx, output_idx, w, h)) = fallback_candidate {
+        if let Some((adapter_idx, output_idx, rotation, w, h)) = fallback_candidate {
             let adapter = factory.EnumAdapters1(adapter_idx).ok()?;
             let output = adapter.EnumOutputs(output_idx).ok()?;
             let adapter_base: IDXGIAdapter = adapter.cast().ok()?;
@@ -132,7 +210,7 @@ impl DxgiDesktopCapturer {
             let context = context?;
             let output1: IDXGIOutput1 = output.cast().ok()?;
             let dupl = output1.DuplicateOutput(&device).ok()?;
-            return Some(Self::from_parts(device, context, dupl, w, h));
+            return Some(Self::from_parts(device, context, dupl, rotation, w, h));
         }
 
         None
@@ -142,6 +220,7 @@ impl DxgiDesktopCapturer {
         device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
         context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
         dupl: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
+        rotation: DisplayRotation,
         w: u32,
         h: u32,
     ) -> Self {
@@ -149,8 +228,9 @@ impl DxgiDesktopCapturer {
             device,
             context,
             dupl,
+            rotation,
             downscaler: None,
-            downscaler_disabled: false,
+            downscaler_disabled: rotation != DisplayRotation::Identity,
             staging: [None, None],
             staging_ready: [false, false],
             staging_w: 0,
@@ -300,7 +380,20 @@ impl DxgiDesktopCapturer {
         let row_pitch = mapped.RowPitch as usize;
         let total_bytes = row_pitch.saturating_mul(self.staging_h as usize);
         let slice = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes);
-        let bgra = if self.staging_w == out_w && self.staging_h == out_h {
+        let bgra = if self.rotation != DisplayRotation::Identity {
+            let (upright, uw, uh) = rotate_bgra_strided(
+                slice,
+                self.staging_w,
+                self.staging_h,
+                row_pitch,
+                self.rotation,
+            );
+            if uw == out_w && uh == out_h {
+                upright
+            } else {
+                downsample_bgra_strided_to_bgra(&upright, uw, uh, (uw as usize) * 4, out_w, out_h)
+            }
+        } else if self.staging_w == out_w && self.staging_h == out_h {
             copy_bgra_strided_to_bgra(slice, out_w, out_h, row_pitch)
         } else {
             downsample_bgra_strided_to_bgra(
@@ -433,20 +526,21 @@ impl DxgiDesktopCapturer {
                 };
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
-                self.phys_w = desc.Width;
-                self.phys_h = desc.Height;
+                let (upright_w, upright_h) = self.rotation.upright_dims(desc.Width, desc.Height);
+                self.phys_w = upright_w;
+                self.phys_h = upright_h;
 
-                let (out_w, out_h) = if max_width > 0 && desc.Width > max_width {
-                    let scale = max_width as f32 / desc.Width as f32;
-                    let th = ((desc.Height as f32) * scale).round().max(1.0) as u32;
+                let (out_w, out_h) = if max_width > 0 && upright_w > max_width {
+                    let scale = max_width as f32 / upright_w as f32;
+                    let th = ((upright_h as f32) * scale).round().max(1.0) as u32;
                     (max_width, th)
                 } else {
-                    (desc.Width, desc.Height)
+                    (upright_w, upright_h)
                 };
 
                 // Use GPU VideoProcessorBlt to downscale 1920x1080 -> 1280x720 in VRAM (<0.15ms!)
-                let use_gpu_scale =
-                    self.ensure_downscaler(desc.Width, desc.Height, out_w, out_h, desc.Format);
+                let use_gpu_scale = self.rotation == DisplayRotation::Identity
+                    && self.ensure_downscaler(desc.Width, desc.Height, out_w, out_h, desc.Format);
                 let (copy_w, copy_h) = if use_gpu_scale {
                     (out_w, out_h)
                 } else {

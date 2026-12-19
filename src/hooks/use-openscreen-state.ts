@@ -296,9 +296,11 @@ export function useOpenScreenState() {
 
   const activeRunningCount = useMemo(() => {
     if (!snapshot) return 0;
-    return runningApps.filter((app) =>
-      Boolean(findMatchingRuleForApp(app, snapshot.rules)?.enabled)
-    ).length;
+    const isAllowlist = snapshot.strategy === "allowlist";
+    return runningApps.filter((app) => {
+      const rule = findMatchingRuleForApp(app, snapshot.rules);
+      return isAllowlist ? Boolean(rule?.allowlisted) : Boolean(rule?.enabled);
+    }).length;
   }, [runningApps, snapshot]);
 
   const tabRules = useMemo(
@@ -336,11 +338,14 @@ export function useOpenScreenState() {
     snapshotEpochRef.current += 1;
 
     try {
+      const isAllowlist = snapshot.strategy === "allowlist";
       const matchingRules = findAllMatchingRulesForApp(app, snapshot.rules);
       const existing = matchingRules[0];
 
       if (!enabled) {
-        const activeMatches = matchingRules.filter((r) => r.enabled);
+        const activeMatches = matchingRules.filter((r) =>
+          isAllowlist ? Boolean(r.allowlisted) : r.enabled
+        );
         if (activeMatches.length > 0) {
           const remembered = activeMatches[0].mode;
           setLastModeByApp((prev) => ({ ...prev, [key]: remembered }));
@@ -358,7 +363,13 @@ export function useOpenScreenState() {
         const rules = await openscreenBridge.setRuleMode(existing.id, mode);
         setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
       } else {
-        const newRule = buildRuleForDetectedApp(app, mode);
+        const newRule = buildRuleForDetectedApp(
+          app,
+          mode,
+          isAllowlist
+            ? { enabled: false, allowlisted: true }
+            : { enabled: true, allowlisted: false }
+        );
         const rules = await openscreenBridge.upsertRule(newRule);
         setSnapshot((prev) => (prev ? { ...prev, rules } : prev));
       }

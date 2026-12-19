@@ -92,15 +92,19 @@ pub fn load_settings_from_path(path: &Path) -> PersistedSettings {
     parsed
 }
 
-pub fn save_settings_to_path(path: &Path, settings: &PersistedSettings) -> Result<(), String> {
+pub fn save_settings_with_lock<F>(path: &Path, build_settings: F) -> Result<(), String>
+where
+    F: FnOnce() -> PersistedSettings,
+{
     let _guard = SAVE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let settings = build_settings();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
         "{}.{}.{}.tmp",
@@ -132,6 +136,10 @@ pub fn save_settings_to_path(path: &Path, settings: &PersistedSettings) -> Resul
         .unwrap_or_else(|| "Failed to atomically replace settings file".into()))
 }
 
+pub fn save_settings_to_path(path: &Path, settings: &PersistedSettings) -> Result<(), String> {
+    save_settings_with_lock(path, || settings.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +169,7 @@ mod tests {
                 category: RuleCategory::App,
                 icon_key: "discord".into(),
                 enabled: true,
+                allowlisted: false,
                 mode: RedactionMode::Cover,
                 pinned: false,
             }],

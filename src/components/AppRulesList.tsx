@@ -6,6 +6,7 @@ import {
   extractTabKeyword,
   findMatchingRuleForApp,
   isBrowserApp,
+  resolveEffectiveAudienceModeForApp,
 } from "@/lib/openscreen-bridge";
 import { cn } from "@/lib/utils";
 import type {
@@ -155,7 +156,14 @@ export function AppRulesList({
         <div className="openscreen-scroll min-h-0 flex-1 space-y-2 overflow-y-auto overflow-x-hidden pr-1">
           {runningApps.map((app) => {
             const rule = findMatchingRuleForApp(app, rules);
-            const isSelected = Boolean(rule?.enabled);
+            const isSelected = isAllowlist
+              ? Boolean(rule?.allowlisted)
+              : Boolean(rule?.enabled);
+            const effectiveAudienceMode = resolveEffectiveAudienceModeForApp(
+              app,
+              rules,
+              isAllowlist ? "allowlist" : "blacklist"
+            );
             const activeMode: RedactionMode =
               rule?.mode ?? lastModeByApp[appIdentityKey(app)] ?? "blur";
             const rawTitle = app.windowTitle?.trim() || app.processName;
@@ -205,17 +213,29 @@ export function AppRulesList({
                         <span className="truncate text-[13px] font-medium text-foreground">
                           {rowDisplayName}
                         </span>
-                        {isAllowlist && (
+                        {isAllowlist ? (
                           <span
                             className={cn(
                               "shrink-0 text-[10px]",
-                              isSelected
+                              effectiveAudienceMode === null
                                 ? "text-success-soft-foreground"
                                 : "text-muted-foreground"
                             )}
                           >
-                            {isSelected ? "Visible" : "Hidden"}
+                            {effectiveAudienceMode === null ? "Visible" : "Hidden"}
                           </span>
+                        ) : (
+                          !isSelected &&
+                          effectiveAudienceMode !== null && (
+                            <span
+                              className="shrink-0 rounded-[4px] bg-card px-1.5 py-0.5 text-[10px] capitalize text-secondary-foreground"
+                              title={`Currently redacted (${effectiveAudienceMode}) by a matching tab or title rule`}
+                            >
+                              {effectiveAudienceMode === "hide"
+                                ? "Hidden"
+                                : effectiveAudienceMode}
+                            </span>
+                          )
                         )}
                       </div>
                       <div className="truncate text-[11px] text-muted-foreground">

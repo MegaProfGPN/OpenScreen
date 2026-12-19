@@ -3,7 +3,7 @@ use crate::models::{
     auto_register_new_apps, default_rules, CoverStyle, DetectedApp, EngineSnapshot, PreviewFrame,
     ProtectionRule, ProtectionStrategy, RedactionMode,
 };
-use crate::persistence::{default_freeze_shortcut, save_settings_to_path, PersistedSettings};
+use crate::persistence::{default_freeze_shortcut, PersistedSettings};
 use crate::redactor::CleanBackground;
 use crate::safe_screen_window::SafeScreenHandle;
 use crate::win32_apps;
@@ -119,6 +119,10 @@ impl AppState {
         *lock_safe(&self.latest_audience_raw) = None;
         *lock_safe(&self.latest_local_raw) = None;
     }
+
+    pub(crate) fn invalidate_clean_background(&self) {
+        lock_safe(&self.clean_bg).reset();
+    }
 }
 
 impl Default for AppState {
@@ -175,7 +179,9 @@ pub(crate) fn persist_current_settings(app: &AppHandle, state: &AppState) {
     let Some(path) = settings_file_path(app) else {
         return;
     };
-    let settings = PersistedSettings {
+    // Acquire the persistence save lock BEFORE snapshotting AppState so concurrent writers
+    // can never flush an older snapshot over a newer one.
+    let _ = crate::persistence::save_settings_with_lock(&path, || PersistedSettings {
         capture_bypass_enabled: *lock_safe(&state.capture_bypass_enabled),
         always_on_top: *lock_safe(&state.always_on_top),
         freeze_enabled: *lock_safe(&state.freeze_enabled),
@@ -184,8 +190,7 @@ pub(crate) fn persist_current_settings(app: &AppHandle, state: &AppState) {
         cover_style: *lock_safe(&state.cover_style),
         hide_notifications: *lock_safe(&state.hide_notifications),
         rules: lock_safe(&state.rules).clone(),
-    };
-    let _ = save_settings_to_path(&path, &settings);
+    });
 }
 
 /// Returns `true` whenever the OpenScreen control window (and its taskbar icon) should be
@@ -242,6 +247,7 @@ pub(crate) fn auto_protect_detected_apps(
         (did_change, rules.clone())
     };
     if changed {
+        state.invalidate_clean_background();
         let _ = sync_main_capture_bypass(app, state);
         persist_current_settings(app, state);
         let _ = app.emit("openscreen://state-changed", ());
@@ -456,7 +462,8 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
 
     // Re-check freeze & blackout state before returning this in-flight live frame so a
     // concurrent Freeze or Panic Blackout activation is never clobbered on Safe Screen!
-    if *lock_safe(&state.screen_frozen) {
+    // Panic Blackout always takes precedence over Freeze (never drop a blackout frame).
+    if !panic_blackout && *lock_safe(&state.screen_frozen) {
         state.frozen_needs_present.store(true, Ordering::Release);
         return None;
     }
@@ -467,10 +474,7 @@ pub(crate) fn render_native_safe_screen_frame(app: &AppHandle) -> Option<(Arc<Ve
     Some((bgra, w, h))
 }
 
-/// Arms or disarms the Freeze Safe Screen & cursor feature toggle in Windows.
-/// - `enabled = true`: registers the custom keybind globally so pressing it toggles FROZEN <-> LIVE
-///   while the Toggle itself stays ON.
-/// - `enabled = false`: unregisters the custom keybind (restoring normal keys like Ctrl+Z) and
+/// Toggles live privacy redaction (`live = true`) vs Pass-Through (`live = false`).
 pub(crate) fn set_live_inner(app: &AppHandle, state: &AppState, live: bool) -> bool {
     *lock_safe(&state.live) = live;
     if live && !state.safe_screen.is_open() {

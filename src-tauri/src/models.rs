@@ -81,6 +81,10 @@ pub struct ProtectionRule {
     pub category: RuleCategory,
     pub icon_key: String,
     pub enabled: bool,
+    /// Separate explicit opt-in for `Show only` (`Allowlist`) mode so switching from `Hide`
+    /// (`Blacklist`) never exposes apps that were previously hidden or auto-registered.
+    #[serde(default)]
+    pub allowlisted: bool,
     pub mode: RedactionMode,
     pub pinned: bool,
 }
@@ -137,6 +141,30 @@ pub(crate) fn process_matches_keyword(proc_lower: &str, kw_lower: &str) -> bool 
         || stem.starts_with(&format!("{kw}_"))
         || stem.starts_with(&format!("{kw}-"))
         || stem.starts_with(&format!("{kw} "))
+}
+
+pub fn is_browser_process(process_name: &str) -> bool {
+    let lower = process_name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        stem,
+        "chrome"
+            | "msedge"
+            | "brave"
+            | "firefox"
+            | "opera"
+            | "vivaldi"
+            | "arc"
+            | "zen"
+            | "waterfox"
+            | "librewolf"
+            | "floorp"
+            | "chromium"
+            | "thorium"
+            | "yandex"
+            | "whale"
+            | "iexplore"
+    )
 }
 
 impl ProtectionRule {
@@ -204,6 +232,13 @@ impl ProtectionRule {
     /// (used to detect whether an app already has an explicit enabled or opted-out rule).
     pub fn matches_app_identity(&self, app: &DetectedApp) -> bool {
         if self.category == RuleCategory::Ocr || self.category == RuleCategory::System {
+            return false;
+        }
+        // Per-tab browser rules must only match browser processes, never non-browser desktop apps.
+        if self.category == RuleCategory::Tab
+            && self.match_process.is_none()
+            && !is_browser_process(&app.process_name)
+        {
             return false;
         }
         let proc_lower = app.process_name.to_ascii_lowercase();
@@ -275,6 +310,7 @@ impl ProtectionRule {
             category: RuleCategory::App,
             icon_key: rule_icon,
             enabled: true,
+            allowlisted: false,
             mode,
             pinned: false,
         };
@@ -282,9 +318,20 @@ impl ProtectionRule {
         rule
     }
 
-    /// Checks whether this protection rule applies to a detected desktop window.
+    /// Checks whether this protection rule applies to a detected desktop window in `Blacklist` mode.
     pub fn matches_app(&self, app: &DetectedApp) -> bool {
         if !self.enabled || self.category == RuleCategory::Ocr {
+            return false;
+        }
+        if app.is_minimized || !app.rect.is_valid() {
+            return false;
+        }
+        self.matches_app_identity(app)
+    }
+
+    /// Checks whether this protection rule explicitly allows `app` to be shown in `Allowlist` (`Show only`) mode.
+    pub fn matches_allowlisted_app(&self, app: &DetectedApp) -> bool {
+        if !self.allowlisted || self.category != RuleCategory::App {
             return false;
         }
         if app.is_minimized || !app.rect.is_valid() {
@@ -398,6 +445,7 @@ mod tests {
             category: RuleCategory::App,
             icon_key: "whatsapp".into(),
             enabled: true,
+            allowlisted: false,
             mode: RedactionMode::Blur,
             pinned: false,
         };
@@ -412,6 +460,7 @@ mod tests {
             category: RuleCategory::Tab,
             icon_key: "youtube".into(),
             enabled: true,
+            allowlisted: false,
             mode: RedactionMode::Cover,
             pinned: false,
         };
@@ -426,6 +475,7 @@ mod tests {
             category: RuleCategory::App,
             icon_key: "discord".into(),
             enabled: true,
+            allowlisted: false,
             mode: RedactionMode::Hide,
             pinned: false,
         };
@@ -471,6 +521,7 @@ mod tests {
             category: RuleCategory::App,
             icon_key: "whatsapp".into(),
             enabled: true,
+            allowlisted: false,
             mode: RedactionMode::Hide,
             pinned: false,
         };
@@ -582,6 +633,7 @@ mod tests {
             category: RuleCategory::App,
             icon_key: "code".into(),
             enabled: true,
+            allowlisted: false,
             mode: RedactionMode::Hide,
             pinned: false,
         };
@@ -596,6 +648,7 @@ mod tests {
             category: RuleCategory::App,
             icon_key: "appWindow".into(),
             enabled: true,
+            allowlisted: false,
             mode: RedactionMode::Hide,
             pinned: false,
         };
@@ -640,6 +693,7 @@ mod tests {
             category: RuleCategory::App,
             icon_key: "whatsapp".into(),
             enabled: true,
+            allowlisted: false,
             mode: RedactionMode::Hide,
             pinned: false,
         };
@@ -657,5 +711,44 @@ mod tests {
         assert_eq!(vscode_rule.icon_key, "code");
         assert!(!vscode_rule.match_any);
         assert!(vscode_rule.match_title_contains.is_none());
+    }
+
+    #[test]
+    fn test_tab_rule_only_matches_browser_processes() {
+        let tab_rule = ProtectionRule {
+            id: "tab-release-notes-deadbeef".into(),
+            name: "Release Notes".into(),
+            short_name: "Release Notes".into(),
+            source_label: "Browser tab".into(),
+            match_process: None,
+            match_title_contains: Some("release notes".into()),
+            match_any: false,
+            category: RuleCategory::Tab,
+            icon_key: "chrome".into(),
+            enabled: true,
+            allowlisted: false,
+            mode: RedactionMode::Blur,
+            pinned: false,
+        };
+
+        let chrome_tab = sample_app("chrome.exe", "Release Notes - Google Chrome", false);
+        let edge_tab = sample_app("msedge.exe", "Release Notes - Microsoft Edge", false);
+        let vscode_doc = sample_app("Code.exe", "Release Notes.md - Visual Studio Code", false);
+        let notepad_doc = sample_app("notepad.exe", "Release Notes - Notepad", false);
+
+        assert!(tab_rule.matches_app(&chrome_tab));
+        assert!(tab_rule.matches_app(&edge_tab));
+        assert!(!tab_rule.matches_app(&vscode_doc));
+        assert!(!tab_rule.matches_app(&notepad_doc));
+    }
+
+    #[test]
+    fn test_allowlisted_flag_is_isolated_from_blacklist_enabled() {
+        let discord = sample_app("Discord.exe", "Discord", false);
+        let auto_rule = ProtectionRule::from_detected_app(&discord, RedactionMode::Hide);
+        assert!(auto_rule.enabled);
+        assert!(!auto_rule.allowlisted);
+        assert!(auto_rule.matches_app(&discord));
+        assert!(!auto_rule.matches_allowlisted_app(&discord));
     }
 }

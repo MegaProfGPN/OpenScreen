@@ -263,6 +263,15 @@ pub(crate) fn set_screen_freeze_inner(app: &AppHandle, state: &AppState, frozen:
 
 fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> bool {
     let prev = *lock_safe(&state.screen_frozen);
+    // Idempotent guard: repeated `frozen=true` keeps the existing frozen frame instead of
+    // recapturing (or unfreezing on a transient capture error), and repeated `frozen=false`
+    // when already live is a clean no-op.
+    if frozen && prev && lock_safe(&state.frozen_state).is_some() {
+        return true;
+    }
+    if !frozen && !prev && lock_safe(&state.frozen_state).is_none() {
+        return false;
+    }
     let next = if frozen {
         let live = *lock_safe(&state.live);
         if !live {

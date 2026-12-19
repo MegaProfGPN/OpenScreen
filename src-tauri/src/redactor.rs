@@ -39,6 +39,17 @@ impl CleanBackground {
         }
     }
 
+    /// Resets cached background pixels so newly hidden windows can never leak stale pixels
+    /// captured while they were previously visible.
+    pub fn reset(&mut self) {
+        self.rgba.clear();
+        self.known.clear();
+        self.width = 0;
+        self.height = 0;
+        self.all_known = false;
+        self.last_update = None;
+    }
+
     /// Throttled variant for the 120 FPS capture loop: initializes immediately on first frame
     /// or resolution change, then refreshes uncovered pixels at 4 Hz (every 250ms) instead of
     /// copying 3.7 MB on every single 8.3ms frame.

@@ -86,14 +86,14 @@ pub fn resolve_effective_redaction_mode(
     }
 
     // 3. App-level strategy: Blacklist ("Hide selected") vs Allowlist ("Show only selected")
-    let matched_app_rule = rules
-        .iter()
-        .find(|r| r.enabled && r.category == RuleCategory::App && r.matches_app(app));
-
     match strategy {
-        ProtectionStrategy::Blacklist => matched_app_rule.map(|r| r.mode),
+        ProtectionStrategy::Blacklist => rules
+            .iter()
+            .find(|r| r.enabled && r.category == RuleCategory::App && r.matches_app(app))
+            .map(|r| r.mode),
         ProtectionStrategy::Allowlist => {
-            if matched_app_rule.is_some() {
+            let is_allowed = rules.iter().any(|r| r.matches_allowlisted_app(app));
+            if is_allowed {
                 None
             } else {
                 Some(RedactionMode::Hide)
@@ -278,6 +278,11 @@ pub fn redact_raw_bgra_frame(
     for entry in &protected_entries {
         excluded_rects.extend_from_slice(&entry.visible_rects);
     }
+    // Exclude unprotected app windows too so `CleanBackground` only ever learns true desktop
+    // wallpaper/icons and can NEVER leak stale pixels of a window when Hide is turned on later!
+    for entry in &unprotected_entries {
+        excluded_rects.push(entry.rect);
+    }
     excluded_rects.extend_from_slice(&safe_screen_scaled);
     // Throttled 4 Hz background refresh avoids copying 3.7 MB every 8.3ms frame!
     if req.audience_view && !protected_transitioned {
@@ -295,105 +300,101 @@ pub fn redact_raw_bgra_frame(
 
     let mut masked_regions = 0usize;
 
-    if req.live && req.audience_view {
-        if req.panic_blackout {
-            apply_blackout(&mut frame.bgra);
-            masked_regions = 1;
-        } else {
-            for entry in &protected_entries {
-                for &vrect in &entry.visible_rects {
-                    match entry.mode {
-                        RedactionMode::Hide => {
-                            clean_bg.restore_rect(
-                                &mut frame.bgra,
-                                frame.width,
-                                frame.height,
-                                vrect,
-                            );
+    // Panic Blackout always takes top priority on the audience output — even during Pass-Through
+    // (`live == false`) or Screen Freeze!
+    if req.audience_view && req.panic_blackout {
+        apply_blackout(&mut frame.bgra);
+        masked_regions = 1;
+    } else if req.live && req.audience_view {
+        for entry in &protected_entries {
+            for &vrect in &entry.visible_rects {
+                match entry.mode {
+                    RedactionMode::Hide => {
+                        clean_bg.restore_rect(&mut frame.bgra, frame.width, frame.height, vrect);
 
-                            for lower in unprotected_entries
-                                .iter()
-                                .rev()
-                                .filter(|u| u.z_index > entry.z_index)
-                            {
-                                composite_window_into_clip_bgra(
-                                    lower.hwnd,
-                                    lower.rect,
-                                    vrect,
-                                    &mut frame.bgra,
-                                    frame.width,
-                                    frame.height,
-                                );
-                            }
-                        }
-                        RedactionMode::Blur => {
-                            apply_blur(&mut frame.bgra, frame.width, frame.height, vrect, 18);
-                        }
-                        RedactionMode::Cover => {
-                            apply_cover_with_style_bgra(
+                        for lower in unprotected_entries
+                            .iter()
+                            .rev()
+                            .filter(|u| u.z_index > entry.z_index)
+                        {
+                            composite_window_into_clip_bgra(
+                                lower.hwnd,
+                                lower.rect,
+                                vrect,
                                 &mut frame.bgra,
                                 frame.width,
                                 frame.height,
-                                vrect,
-                                req.cover_style,
                             );
                         }
                     }
+                    RedactionMode::Blur => {
+                        apply_blur(&mut frame.bgra, frame.width, frame.height, vrect, 18);
+                    }
+                    RedactionMode::Cover => {
+                        apply_cover_with_style_bgra(
+                            &mut frame.bgra,
+                            frame.width,
+                            frame.height,
+                            vrect,
+                            req.cover_style,
+                        );
+                    }
                 }
-                masked_regions += 1;
             }
+            masked_regions += 1;
+        }
 
-            if !req.taskbar_buttons.is_empty() {
-                let tb_scaled = req
-                    .taskbar_rect
-                    .filter(WindowRect::is_valid)
-                    .map(|t| scale_rect(t, sx, sy));
-                let scaled_buttons: Vec<(WindowRect, bool)> = req
-                    .taskbar_buttons
-                    .iter()
-                    .map(|btn| {
-                        let hidden_by_rule = match req.strategy {
-                            ProtectionStrategy::Blacklist => req.rules.iter().any(|r| {
-                                taskbar_button_matches_rule_with_apps(btn, r, req.detected_apps)
-                            }),
-                            ProtectionStrategy::Allowlist => {
-                                btn.is_app
-                                    && !req.rules.iter().any(|r| {
-                                        if !r.enabled || r.category != RuleCategory::App {
-                                            return false;
-                                        }
-                                        let mut probe = r.clone();
-                                        probe.mode = RedactionMode::Hide;
-                                        taskbar_button_matches_rule_with_apps(
-                                            btn,
-                                            &probe,
-                                            req.detected_apps,
-                                        )
-                                    })
-                            }
-                        };
-                        let hidden = hidden_by_rule
-                            || (req.hide_openscreen_taskbar && is_openscreen_taskbar_button(btn));
-                        (scale_rect(btn.rect, sx, sy), hidden)
-                    })
-                    .collect();
-                compact_taskbar_icons(
-                    &mut frame.bgra,
-                    frame.width,
-                    frame.height,
-                    &scaled_buttons,
-                    tb_scaled,
-                );
-            }
-
-            overlay_live_cursor_bgra(
+        if !req.taskbar_buttons.is_empty() {
+            let tb_scaled = req
+                .taskbar_rect
+                .filter(WindowRect::is_valid)
+                .map(|t| scale_rect(t, sx, sy));
+            let scaled_buttons: Vec<(WindowRect, bool)> = req
+                .taskbar_buttons
+                .iter()
+                .map(|btn| {
+                    let hidden_by_rule = match req.strategy {
+                        ProtectionStrategy::Blacklist => req.rules.iter().any(|r| {
+                            taskbar_button_matches_rule_with_apps(btn, r, req.detected_apps)
+                        }),
+                        ProtectionStrategy::Allowlist => {
+                            btn.is_app
+                                && !req.rules.iter().any(|r| {
+                                    if !r.allowlisted || r.category != RuleCategory::App {
+                                        return false;
+                                    }
+                                    let mut probe = r.clone();
+                                    probe.enabled = true;
+                                    probe.mode = RedactionMode::Hide;
+                                    taskbar_button_matches_rule_with_apps(
+                                        btn,
+                                        &probe,
+                                        req.detected_apps,
+                                    )
+                                })
+                        }
+                    };
+                    let hidden = hidden_by_rule
+                        || (req.hide_openscreen_taskbar && is_openscreen_taskbar_button(btn));
+                    (scale_rect(btn.rect, sx, sy), hidden)
+                })
+                .collect();
+            compact_taskbar_icons(
                 &mut frame.bgra,
                 frame.width,
                 frame.height,
-                frame.phys_width,
-                frame.phys_height,
+                &scaled_buttons,
+                tb_scaled,
             );
         }
+
+        overlay_live_cursor_bgra(
+            &mut frame.bgra,
+            frame.width,
+            frame.height,
+            frame.phys_width,
+            frame.phys_height,
+        );
     } else {
         overlay_live_cursor_bgra(
             &mut frame.bgra,

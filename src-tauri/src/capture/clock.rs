@@ -65,6 +65,8 @@ fn patch_live_clock_region(frozen: &mut FrozenState) -> bool {
             mem_dc, 0, 0, dw, dh, screen_dc, src_x, src_y, src_w, src_h, SRCCOPY,
         )
         .as_bool();
+        // Win32 GetDIBits requires the bitmap NOT to be selected into any DC.
+        SelectObject(mem_dc, old);
 
         let mut patched = false;
         if ok {
@@ -90,7 +92,7 @@ fn patch_live_clock_region(frozen: &mut FrozenState) -> bool {
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
-            if lines > 0 {
+            if lines == dh {
                 let stride = frozen.width as usize;
                 let row_bytes = (dw as usize) * 4;
                 for py in 0..(dh as usize) {
@@ -106,7 +108,6 @@ fn patch_live_clock_region(frozen: &mut FrozenState) -> bool {
             }
         }
 
-        SelectObject(mem_dc, old);
         let _ = DeleteObject(bmp);
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);

@@ -300,6 +300,8 @@ fn capture_occluded_window_bgra(hwnd_raw: isize, tw: i32, th: i32) -> Option<Vec
                 scaled_dc, 0, 0, tw, th, src_dc, crop_x, crop_y, crop_w, crop_h, SRCCOPY,
             )
             .as_bool();
+            // Win32 GetDIBits requires the bitmap NOT to be selected into any DC.
+            SelectObject(scaled_dc, old_scaled);
 
             if blt {
                 let mut bmi = BITMAPINFO {
@@ -325,7 +327,7 @@ fn capture_occluded_window_bgra(hwnd_raw: isize, tw: i32, th: i32) -> Option<Vec
                     DIB_RGB_COLORS,
                 );
 
-                if lines > 0
+                if lines == th
                     && bgra
                         .as_chunks::<4>()
                         .0
@@ -340,7 +342,6 @@ fn capture_occluded_window_bgra(hwnd_raw: isize, tw: i32, th: i32) -> Option<Vec
                 }
             }
 
-            SelectObject(scaled_dc, old_scaled);
             let _ = DeleteObject(scaled_bmp);
             let _ = DeleteDC(scaled_dc);
         }

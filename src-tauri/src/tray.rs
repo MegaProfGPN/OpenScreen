@@ -122,6 +122,7 @@ pub(crate) fn setup_tray_icon(app: &App) -> Result<TrayIcon, Box<dyn std::error:
                 };
                 *lock_safe(&st.strategy) = next;
                 let _ = sync_main_capture_bypass(app_handle, &st);
+                st.invalidate_clean_background();
                 st.invalidate_frame_caches();
                 persist_current_settings(app_handle, &st);
                 let _ = app_handle.emit("openscreen://state-changed", ());

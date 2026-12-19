@@ -36,6 +36,19 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
   const [maskedRegions, setMaskedRegions] = useState(0);
   const isFrozenView = Boolean(screenFrozen && audienceView && !panicBlackout);
 
+  // Immediately clear the canvas when switching between Audience and My screen so a previous
+  // source's frame is never displayed under the new label while waiting for the next capture.
+  useEffect(() => {
+    setHasFrame(false);
+    const canvas = canvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    }
+  }, [audienceView]);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
 

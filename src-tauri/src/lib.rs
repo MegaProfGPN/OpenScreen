@@ -262,6 +262,7 @@ mod tests {
             category: RuleCategory::App,
             icon_key: "discord".into(),
             enabled: true,
+            allowlisted: false,
             mode: RedactionMode::Blur,
             pinned: false,
         };

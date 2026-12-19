@@ -50,6 +50,7 @@ fn test_taskbar_button_matches_hide_rules_only_targets_hidden_app() {
         category: RuleCategory::App,
         icon_key: "discord".into(),
         enabled: true,
+        allowlisted: false,
         mode: RedactionMode::Hide,
         pinned: false,
     };
@@ -64,6 +65,7 @@ fn test_taskbar_button_matches_hide_rules_only_targets_hidden_app() {
         category: RuleCategory::App,
         icon_key: "chrome".into(),
         enabled: true,
+        allowlisted: false,
         mode: RedactionMode::Blur,
         pinned: false,
     };
@@ -243,6 +245,7 @@ fn test_taskbar_button_matches_office_and_obs_aliases() {
         category: crate::models::RuleCategory::App,
         icon_key: "appWindow".into(),
         enabled: true,
+        allowlisted: false,
         mode: RedactionMode::Hide,
         pinned: false,
     };
@@ -408,6 +411,7 @@ fn test_taskbar_button_matches_hyphenated_and_custom_title_apps() {
         category: RuleCategory::App,
         icon_key: "appWindow".into(),
         enabled: true,
+        allowlisted: false,
         mode: RedactionMode::Hide,
         pinned: false,
     };
@@ -437,6 +441,7 @@ fn test_taskbar_button_matches_hyphenated_and_custom_title_apps() {
         category: RuleCategory::App,
         icon_key: "appWindow".into(),
         enabled: true,
+        allowlisted: false,
         mode: RedactionMode::Hide,
         pinned: false,
     };
@@ -475,4 +480,47 @@ fn test_taskbar_button_matches_hyphenated_and_custom_title_apps() {
         &kos_rule,
         &detected
     ));
+}
+
+#[test]
+fn test_deduplicate_taskbar_buttons_preserves_vertical_and_multirow_buttons() {
+    let row0_a = TaskbarAppButton {
+        name: "Chrome".into(),
+        automation_id: "Appid: Chrome".into(),
+        rect: WindowRect {
+            x: 100,
+            y: 980,
+            width: 44,
+            height: 44,
+        },
+        is_app: true,
+    };
+    let row1_a = TaskbarAppButton {
+        name: "Discord".into(),
+        automation_id: "Appid: Discord".into(),
+        rect: WindowRect {
+            x: 100,
+            y: 1030,
+            width: 44,
+            height: 44,
+        },
+        is_app: true,
+    };
+    // Exact same X as row0_a, different Y (multi-row / vertical taskbar) — MUST keep BOTH!
+    let nested_dup = TaskbarAppButton {
+        name: "Chrome inner".into(),
+        automation_id: "".into(),
+        rect: WindowRect {
+            x: 104,
+            y: 984,
+            width: 36,
+            height: 36,
+        },
+        is_app: false,
+    };
+
+    let deduped = super::taskbar::deduplicate_taskbar_buttons(vec![row0_a, row1_a, nested_dup]);
+    assert_eq!(deduped.len(), 2);
+    assert_eq!(deduped[0].name, "Chrome");
+    assert_eq!(deduped[1].name, "Discord");
 }

@@ -491,26 +491,40 @@ pub fn enumerate_taskbar_app_buttons() -> Vec<TaskbarAppButton> {
             });
         }
 
-        // Sort left-to-right and deduplicate nested/overlapping UIA child buttons
-        buttons.sort_by_key(|b| (b.rect.x, -b.rect.width));
-        let mut deduped: Vec<TaskbarAppButton> = Vec::with_capacity(buttons.len());
-        for btn in buttons {
-            if let Some(prev) = deduped.last_mut() {
-                let overlap = (prev.rect.x + prev.rect.width).min(btn.rect.x + btn.rect.width)
-                    - prev.rect.x.max(btn.rect.x);
-                let min_w = prev.rect.width.min(btn.rect.width).max(1);
-                if overlap * 2 > min_w {
-                    if btn.is_app && !prev.is_app {
-                        *prev = btn;
-                    }
-                    continue;
+        deduplicate_taskbar_buttons(buttons)
+    }
+}
+
+/// Deduplicates nested/overlapping UIA taskbar child buttons in 2D (both X and Y) so vertical
+/// and multi-row horizontal taskbars never collapse distinct buttons into duplicates.
+pub(crate) fn deduplicate_taskbar_buttons(
+    mut buttons: Vec<TaskbarAppButton>,
+) -> Vec<TaskbarAppButton> {
+    buttons.sort_by_key(|b| (b.rect.y, b.rect.x, -(b.rect.width * b.rect.height)));
+    let mut deduped: Vec<TaskbarAppButton> = Vec::with_capacity(buttons.len());
+    for btn in buttons {
+        let mut merged = false;
+        for prev in &mut deduped {
+            let overlap_x = (prev.rect.x + prev.rect.width).min(btn.rect.x + btn.rect.width)
+                - prev.rect.x.max(btn.rect.x);
+            let overlap_y = (prev.rect.y + prev.rect.height).min(btn.rect.y + btn.rect.height)
+                - prev.rect.y.max(btn.rect.y);
+            let min_w = prev.rect.width.min(btn.rect.width).max(1);
+            let min_h = prev.rect.height.min(btn.rect.height).max(1);
+            if overlap_x > 0 && overlap_y > 0 && overlap_x * 2 > min_w && overlap_y * 2 > min_h {
+                if btn.is_app && !prev.is_app {
+                    *prev = btn.clone();
                 }
+                merged = true;
+                break;
             }
+        }
+        if !merged {
             deduped.push(btn);
         }
-
-        deduped
     }
+    deduped.sort_by_key(|b| (b.rect.y, b.rect.x));
+    deduped
 }
 
 #[cfg(not(windows))]
