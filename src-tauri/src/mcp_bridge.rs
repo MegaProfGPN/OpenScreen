@@ -740,6 +740,15 @@ fn dispatch_mcp_tool_in_process(
     }
 }
 
+fn freeze_result(requested: bool, actual: bool, live: bool) -> Result<(), &'static str> {
+    match (requested, actual, live) {
+        (true, false, false) => Err("Freeze requires live protection"),
+        (true, false, true) => Err("Could not capture a protected frame. Retry Freeze."),
+        (false, true, _) => Err("The screen is still frozen"),
+        _ => Ok(()),
+    }
+}
+
 fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
     let state = app.state::<AppState>();
 
@@ -787,8 +796,14 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             }
         }
         BridgeCommand::SetScreenFreeze { frozen } => {
-            let _ = set_screen_freeze_inner(app, &state, frozen);
-            ok_json(build_snapshot(&state))
+            let applied = set_screen_freeze_inner(app, &state, frozen);
+            let snapshot = build_snapshot(&state);
+            match freeze_result(frozen, applied, snapshot.live)
+                .and_then(|_| freeze_result(frozen, snapshot.screen_frozen, snapshot.live))
+            {
+                Ok(()) => ok_json(snapshot),
+                Err(reason) => err_json(reason.to_string()),
+            }
         }
         BridgeCommand::SetFreezeShortcut { shortcut } => {
             match update_freeze_shortcut_inner(app, &state, &shortcut) {
@@ -825,7 +840,7 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                 .is_some_and(|m| m.eq_ignore_ascii_case("title"));
             let normalized_raw = trimmed.to_lowercase();
             let normalized = if by_title {
-                normalized_raw.clone()
+                crate::models::normalized_title(&normalized_raw)
             } else {
                 let stem = normalized_raw
                     .strip_suffix(".root.exe")
@@ -864,6 +879,25 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             let strategy = *lock_safe(&state.strategy);
             {
                 let mut rules = lock_safe(&state.rules);
+                if explicit_category.is_none()
+                    && !rules.iter().any(|r| {
+                        r.category == RuleCategory::App
+                            && r.match_process.as_deref() == Some(normalized.as_str())
+                    })
+                    && rules
+                        .iter()
+                        .filter(|r| {
+                            r.category == RuleCategory::App
+                                && r.name.trim().to_lowercase() == normalized
+                        })
+                        .count()
+                        > 1
+                {
+                    return err_json(
+                        "Ambiguous app name. Specify the executable with match_type=process."
+                            .into(),
+                    );
+                }
                 if let Some(idx) = find_rule_index_for_set_app_rule(
                     &rules,
                     &normalized,
@@ -899,7 +933,7 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                             }
                             format!("tab-{clean_slug}-{h:08x}")
                         } else {
-                            format!("app-{clean_slug}")
+                            crate::models::app_rule_id(&normalized)
                         },
                         name: display.clone(),
                         short_name: display,
@@ -921,13 +955,15 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
                             RuleCategory::App
                         },
                         icon_key,
-                        enabled: if is_allowlist_app { false } else { enabled },
+                        enabled,
                         // Preserve MCP contract: `enabled = true` means PROTECT (hide -> allowlisted = false)
                         allowlisted: if is_allowlist_app { !enabled } else { false },
                         mode,
                         pinned: false,
                     };
                     rule.normalize();
+                    rule.initialize_inactive_mode(strategy);
+                    rule.ensure_unique_id(&rules);
                     rules.push(rule);
                 }
             }
@@ -947,47 +983,39 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
 fn find_rule_index_for_set_app_rule(
     rules: &[ProtectionRule],
     normalized: &str,
-    clean_slug: &str,
+    _clean_slug: &str,
     explicit_category: Option<RuleCategory>,
 ) -> Option<usize> {
-    let matches_with_cat = |r: &ProtectionRule, cat_filter: Option<RuleCategory>| {
-        if matches!(r.category, RuleCategory::Ocr | RuleCategory::System) {
-            return false;
-        }
-        if let Some(cat) = cat_filter {
-            if r.category != cat {
-                return false;
-            }
-        }
-        let check_tab = cat_filter != Some(RuleCategory::App);
-        let check_app = cat_filter != Some(RuleCategory::Tab);
-        let id_match = r.id.to_lowercase() == normalized
-            || (check_app && r.id.to_lowercase() == format!("app-{clean_slug}"));
-        id_match
-            || r.name.trim().to_lowercase() == normalized
-            || (check_app
-                && r.match_process
-                    .as_ref()
-                    .is_some_and(|p| p.trim().to_lowercase() == normalized))
-            || (check_tab
-                && r.match_title_contains
-                    .as_ref()
-                    .is_some_and(|t| t.trim().to_lowercase() == normalized))
+    let app = || {
+        rules.iter().position(|r| {
+            r.category == RuleCategory::App && r.match_process.as_deref() == Some(normalized)
+        })
     };
-
-    if explicit_category.is_some() {
-        rules
-            .iter()
-            .position(|r| matches_with_cat(r, explicit_category))
-    } else {
-        rules
-            .iter()
-            .position(|r| matches_with_cat(r, Some(RuleCategory::App)))
+    let tab = || {
+        rules.iter().position(|r| {
+            r.category == RuleCategory::Tab && r.match_title_contains.as_deref() == Some(normalized)
+        })
+    };
+    match explicit_category {
+        Some(RuleCategory::App) => app(),
+        Some(RuleCategory::Tab) => tab(),
+        Some(_) => None,
+        None => app()
             .or_else(|| {
-                rules
-                    .iter()
-                    .position(|r| matches_with_cat(r, Some(RuleCategory::Tab)))
+                rules.iter().position(|r| {
+                    r.category == RuleCategory::App
+                        && (r.id.to_lowercase() == normalized
+                            || r.name.trim().to_lowercase() == normalized)
+                })
             })
+            .or_else(tab)
+            .or_else(|| {
+                rules.iter().position(|r| {
+                    r.category == RuleCategory::Tab
+                        && (r.id.to_lowercase() == normalized
+                            || r.name.trim().to_lowercase() == normalized)
+                })
+            }),
     }
 }
 
@@ -1022,6 +1050,45 @@ fn err_json(msg: String) -> BridgeResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_freeze_response_reports_rejection_and_accepts_noops() {
+        assert!(freeze_result(true, false, false).is_err());
+        assert!(freeze_result(true, false, true).is_err());
+        assert!(freeze_result(false, false, false).is_ok());
+        assert!(freeze_result(true, true, true).is_ok());
+    }
+
+    #[test]
+    fn review_explicit_process_beats_an_earlier_display_name() {
+        use crate::models::{DetectedApp, WindowRect};
+        let mut rules = Vec::new();
+        for (id, exe) in [(1, "DiscordCanary.exe"), (2, "Discord.exe")] {
+            let (display_name, icon_key) = crate::win32_apps::classify_process(exe, "");
+            let app = DetectedApp {
+                hwnd: id,
+                pid: id as u32,
+                process_name: exe.into(),
+                display_name,
+                icon_key,
+                window_title: "Chat".into(),
+                rect: WindowRect {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 240,
+                },
+                is_minimized: false,
+                is_semi_transparent: false,
+            };
+            rules.push(ProtectionRule::from_detected_app(&app, RedactionMode::Hide));
+        }
+        // SetAppRule normalizes an explicit Discord.exe target to "discord".
+        assert_eq!(
+            find_rule_index_for_set_app_rule(&rules, "discord", "discord", Some(RuleCategory::App)),
+            Some(1)
+        );
+    }
 
     #[test]
     fn test_validate_bridge_headers_blocks_browser_origin_and_bad_host() {

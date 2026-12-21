@@ -230,37 +230,25 @@ pub(crate) fn upsert_rule(
     let strategy = *lock_safe(&state.strategy);
     let updated = {
         let mut rules = lock_safe(&state.rules);
-        if let Some(existing) = rules.iter_mut().find(|r| {
-            r.id == rule.id
-                || (r.category == RuleCategory::Tab
-                    && rule.category == RuleCategory::Tab
-                    && r.match_title_contains == rule.match_title_contains
-                    && r.match_process == rule.match_process)
-                || (r.match_process.is_some()
-                    && r.match_process == rule.match_process
-                    && r.category == rule.category
-                    && r.match_title_contains == rule.match_title_contains)
-        }) {
+        if let Some(existing) = rules.iter_mut().find(|r| r.same_target(&rule)) {
+            rule.id.clone_from(&existing.id);
             // Preserve the inactive strategy's flag so upserts from one strategy never
             // silently clobber the user's selections in the other strategy.
             let prev_enabled = existing.enabled;
             let prev_allowlisted = existing.allowlisted;
+            let prev_mode = existing.mode;
             *existing = rule;
             if existing.category == RuleCategory::App {
                 if strategy == ProtectionStrategy::Blacklist {
                     existing.allowlisted = prev_allowlisted;
                 } else {
                     existing.enabled = prev_enabled;
+                    existing.mode = prev_mode;
                 }
             }
         } else {
-            if rule.category == RuleCategory::App {
-                if strategy == ProtectionStrategy::Blacklist {
-                    rule.allowlisted = false;
-                } else {
-                    rule.enabled = false;
-                }
-            }
+            rule.initialize_inactive_mode(strategy);
+            rule.ensure_unique_id(&rules);
             rules.push(rule);
         }
         rules.clone()

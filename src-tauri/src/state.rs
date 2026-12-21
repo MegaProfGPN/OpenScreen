@@ -50,6 +50,8 @@ pub type BinaryPreviewCache = Arc<Mutex<Option<(u64, u64, u32, Vec<u8>)>>>;
 pub struct AppState {
     pub live: Mutex<bool>,
     pub panic_blackout: Mutex<bool>,
+    pub panic_shortcut_registered: AtomicBool,
+    pub bypass_shortcut_registered: AtomicBool,
     /// Master switch: whether the Freeze custom keybind feature is armed in Windows.
     /// Pressing the custom keybind NEVER turns this toggle off — it only flips `screen_frozen`.
     pub freeze_enabled: Mutex<bool>,
@@ -180,6 +182,8 @@ impl Default for AppState {
         Self {
             live: Mutex::new(true),
             panic_blackout: Mutex::new(false),
+            panic_shortcut_registered: AtomicBool::new(false),
+            bypass_shortcut_registered: AtomicBool::new(false),
             freeze_enabled: Mutex::new(false),
             freeze_recording: Mutex::new(false),
             screen_frozen: Mutex::new(false),
@@ -353,6 +357,8 @@ pub(crate) fn build_snapshot_with_detected(
     EngineSnapshot {
         live,
         panic_blackout,
+        panic_shortcut_registered: state.panic_shortcut_registered.load(Ordering::Acquire),
+        bypass_shortcut_registered: state.bypass_shortcut_registered.load(Ordering::Acquire),
         freeze_enabled,
         screen_frozen,
         freeze_shortcut,

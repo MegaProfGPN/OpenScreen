@@ -406,10 +406,14 @@ impl WgcDesktopCapturer {
         use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 
         // Wait event-driven for a newly arrived WGC frame (0% CPU while idle, <0.05ms wake on 144Hz!)
-        let wait_ms = if !self.has_frame {
-            60
-        } else if self.pending_flush_slot.is_some() {
+        if !skip_if_unchanged {
+            self.pending_flush_slot = None;
+            self.staging_ready = [false; 2];
+        }
+        let wait_ms = if self.pending_flush_slot.is_some() {
             1
+        } else if !self.has_frame {
+            60
         } else if skip_if_unchanged {
             6
         } else {
@@ -529,6 +533,11 @@ impl WgcDesktopCapturer {
         ) {
             return Err(());
         }
+        if (self.phys_w, self.phys_h) != (desc.Width, desc.Height) {
+            self.pending_flush_slot = None;
+            self.staging_ready = [false; 2];
+            self.has_frame = false;
+        }
         self.phys_w = desc.Width;
         self.phys_h = desc.Height;
 
@@ -596,15 +605,13 @@ impl WgcDesktopCapturer {
         self.last_post_apps = post_apps;
         self.last_post_at = Some(Instant::now());
 
-        let map_idx = if skip_if_unchanged && self.staging_ready[r_idx] {
-            self.pending_flush_slot = Some(w_idx);
-            r_idx
-        } else {
-            self.pending_flush_slot = None;
-            w_idx
-        };
         self.write_idx = r_idx;
-
+        let Some(map_idx) =
+            super::queue_readback(&mut self.pending_flush_slot, w_idx, skip_if_unchanged)
+        else {
+            return Ok(None);
+        };
+        debug_assert!(self.staging_ready[map_idx]);
         Ok(self.read_staging_slot(map_idx, out_w, out_h, scene_gen, work_started))
     }
 }

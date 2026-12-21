@@ -13,10 +13,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowRect, IsIconic, PostQuitMessage, SetWindowLongPtrW, SetWindowPos, GWLP_USERDATA,
-    HWND_BOTTOM, HWND_TOP, SC_MINIMIZE, SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT,
-    WM_SIZE, WM_SYSCOMMAND,
+    HWND_BOTTOM, HWND_TOP, SC_MINIMIZE, SIZE_MINIMIZED, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_XVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_SIZE,
+    WM_SYSCOMMAND,
 };
 
 pub(super) const WM_APP_FRAME: u32 = WM_APP + 101;
@@ -39,61 +39,33 @@ pub(super) fn parked_window_origin(virtual_x: i32, virtual_w: i32) -> (i32, i32)
     )
 }
 
-/// Computes a Zoom-compatible hidden parking origin at the far bottom-right 2×2 corner of the
-/// virtual desktop (`(vx + vw - 2, vy + vh - 2)`), tucked completely behind the topmost Windows
-/// Taskbar (`HWND_BOTTOM`). Visually invisible on the user's Desktop (clicking Minimize hides
-/// the window cleanly!), while keeping `MonitorFromWindow(..., MONITOR_DEFAULTTONULL) != NULL`
-/// so Zoom's Share Screen picker & `PrintWindow`/WGC capture stay 100% live at full resolution.
-pub(super) fn zoom_parked_origin(
-    virtual_x: i32,
-    virtual_y: i32,
-    virtual_w: i32,
-    virtual_h: i32,
-) -> (i32, i32) {
-    (
-        virtual_x
-            .saturating_add(virtual_w.max(640))
-            .saturating_sub(2),
-        virtual_y
-            .saturating_add(virtual_h.max(480))
-            .saturating_sub(2),
-    )
-}
-
-/// Computes the background/minimized parking origin for `OpenScreen Safe Screen`.
-/// Always sets `parked = true` so clicking Minimize hides the window cleanly from the Desktop
-/// and clicking the taskbar icon or "Show mirror" brings it right back on-screen.
+/// Use the real primary display for Zoom. The lower-right corner of the
+/// virtual bounding box can fall in a gap between different-height monitors.
 pub(super) fn background_window_origin(
     virtual_x: i32,
-    virtual_y: i32,
     virtual_w: i32,
-    virtual_h: i32,
-    zoom_active: bool,
+    zoom_primary: Option<(i32, i32)>,
 ) -> ((i32, i32), bool) {
-    if zoom_active {
-        (
-            zoom_parked_origin(virtual_x, virtual_y, virtual_w, virtual_h),
-            true,
-        )
-    } else {
-        (parked_window_origin(virtual_x, virtual_w), true)
-    }
+    let origin = match zoom_primary {
+        Some((width, height)) => (width.max(2) - 2, height.max(2) - 2),
+        None => parked_window_origin(virtual_x, virtual_w),
+    };
+    (origin, true)
+}
+
+unsafe fn primary_size() -> (i32, i32) {
+    (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
 }
 
 pub(super) unsafe fn current_background_origin() -> ((i32, i32), bool) {
     let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    background_window_origin(vx, vy, vw, vh, win32_apps::is_zoom_running())
+    let primary = win32_apps::is_zoom_running().then(|| primary_size());
+    background_window_origin(vx, vw, primary)
 }
 
 unsafe fn current_zoom_parked_origin() -> (i32, i32) {
-    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    zoom_parked_origin(vx, vy, vw, vh)
+    background_window_origin(0, 0, Some(primary_size())).0
 }
 
 pub(super) struct WindowContext {

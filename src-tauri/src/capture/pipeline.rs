@@ -77,6 +77,11 @@ pub fn resolve_effective_redaction_mode(
         return hide_notifications.then_some(RedactionMode::Hide);
     }
 
+    if crate::models::unresolved_host(app) {
+        // Do not persist arbitrary window titles as identities.
+        return Some(RedactionMode::Hide);
+    }
+
     // 2. Per-Tab browser rules take priority even when the browser itself is allowed!
     if let Some(tab_rule) = rules
         .iter()
@@ -120,6 +125,13 @@ pub fn merge_bracketed_apps_with_strategy(
     strategy: ProtectionStrategy,
     hide_notifications: bool,
 ) -> BracketedApps {
+    if pre == post {
+        return BracketedApps {
+            apps: post.to_vec(),
+            protected_transitioned: false,
+            protected_appeared_mid_capture: false,
+        };
+    }
     let is_visible_protected = |app: &DetectedApp| -> bool {
         resolve_effective_redaction_mode(app, rules, strategy, hide_notifications).is_some()
     };
@@ -138,18 +150,44 @@ pub fn merge_bracketed_apps_with_strategy(
     let protected_appeared_mid_capture = post_prot
         .iter()
         .any(|(hwnd, _)| !pre_prot.iter().any(|(ph, _)| ph == hwnd));
-    let protected_transitioned = pre_prot != post_prot;
-
-    // Prepend any pre-capture protected window whose rect/visibility changed ahead of `post`
-    // so a protected window that was minimized/moved mid-capture can never be occluded by a
-    // lower unprotected window that became topmost in `post` (zero-leak bracketed guarantee).
+    let mut protected_transitioned = pre_prot != post_prot;
+    // A post-capture occluder only proves coverage if it was already above
+    // the protected target, at the same position, before the copy.
     let mut merged = Vec::with_capacity(pre.len() + post.len());
-    for pre_app in pre.iter().filter(|a| is_visible_protected(a)) {
-        let same_in_post = post_prot
-            .iter()
-            .any(|(hwnd, rect)| *hwnd == pre_app.hwnd && *rect == pre_app.rect);
-        if !same_in_post {
-            merged.push(pre_app.clone());
+    for (i, target) in pre
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| is_visible_protected(a))
+    {
+        let same = post.iter().position(|a| {
+            a.hwnd == target.hwnd
+                && a.pid == target.pid
+                && a.rect == target.rect
+                && is_visible_protected(a)
+        });
+        let needs_mask = same.is_none_or(|j| {
+            post[..j].iter().any(|above| {
+                let a = above.rect;
+                let b = target.rect;
+                !above.is_minimized
+                    && !above.is_semi_transparent
+                    && a.is_valid()
+                    && a.x < b.x + b.width
+                    && b.x < a.x + a.width
+                    && a.y < b.y + b.height
+                    && b.y < a.y + a.height
+                    && !pre[..i].iter().any(|old| {
+                        old.hwnd == above.hwnd
+                            && old.pid == above.pid
+                            && old.rect == a
+                            && !old.is_minimized
+                            && !old.is_semi_transparent
+                    })
+            })
+        });
+        if needs_mask {
+            protected_transitioned = true;
+            merged.push(target.clone());
         }
     }
     merged.extend(post.iter().cloned());
@@ -231,11 +269,46 @@ pub fn redact_raw_bgra_frame(
         });
     }
 
-    // Use the exact slot-paired `(pre_apps, post_apps)` from DXGI double-buffering when available
-    // (100% synchronized with `frame.bgra` even during rapid Alt-Tab multitasking!), or fall back
-    // to immediate post-capture enumeration for the GDI path.
+    // Freeze and one-shot previews take their rule snapshot before the copy.
+    // Add private, frame-local defaults for any new arrivals. Never persist
+    // during redaction and keep previously disabled rules disabled.
+    let mut one_shot_rules;
+    let local;
+    let req = if req.live
+        && req.audience_view
+        && !req.drop_if_mid_capture_appearance
+        && req.strategy == ProtectionStrategy::Blacklist
+    {
+        one_shot_rules = req.rules.to_vec();
+        if let Some((pre, post)) = &frame.paired_apps {
+            for window in pre.iter().chain(post) {
+                if !req.detected_apps.iter().any(|p| {
+                    p.hwnd == window.hwnd
+                        && p.pid == window.pid
+                        && p.process_name == window.process_name
+                        && p.window_title == window.window_title
+                }) {
+                    crate::models::auto_register_new_apps(
+                        &mut one_shot_rules,
+                        std::slice::from_ref(window),
+                        req.strategy,
+                    );
+                }
+            }
+        }
+        local = CaptureRequest {
+            rules: &one_shot_rules,
+            ..*req
+        };
+        &local
+    } else {
+        req
+    };
+
+    // All Windows backends attach paired snapshots. A caller supplying
+    // an unpaired frame must provide the pre-capture window list.
     let (effective_apps, protected_transitioned) = if req.live && req.audience_view {
-        let bracketed = if let Some((ref pre_slot, ref post_slot)) = frame.paired_apps {
+        let mut bracketed = if let Some((ref pre_slot, ref post_slot)) = frame.paired_apps {
             merge_bracketed_apps_with_strategy(
                 pre_slot,
                 post_slot,
@@ -253,8 +326,16 @@ pub fn redact_raw_bgra_frame(
                 req.hide_notifications,
             )
         };
-        if req.drop_if_mid_capture_appearance && bracketed.protected_appeared_mid_capture {
-            return None;
+        if bracketed.protected_appeared_mid_capture {
+            if req.drop_if_mid_capture_appearance {
+                return None;
+            }
+            // A one-shot request cannot rely on the post-only stacking order.
+            // Keep all private pixels covered, even if that hides extra content.
+            bracketed.apps.sort_by_key(|a| {
+                resolve_effective_redaction_mode(a, req.rules, req.strategy, req.hide_notifications)
+                    .is_none()
+            });
         }
         (bracketed.apps, bracketed.protected_transitioned)
     } else {
@@ -361,11 +442,15 @@ pub fn redact_raw_bgra_frame(
                     RedactionMode::Hide => {
                         clean_bg.restore_rect(&mut frame.bgra, frame.width, frame.height, vrect);
 
-                        for lower in unprotected_entries
-                            .iter()
-                            .rev()
-                            .filter(|u| u.z_index > entry.z_index)
-                        {
+                        // During a transition the cached lower window may still
+                        // hold the previous tab or be in a different z-order.
+                        if protected_transitioned {
+                            continue;
+                        }
+                        for lower in unprotected_entries.iter().rev().filter(|u| {
+                            u.z_index > entry.z_index
+                                && effective_apps[entry.z_index].hwnd != u.hwnd
+                        }) {
                             composite_window_into_clip_bgra(
                                 lower.hwnd,
                                 lower.rect,
@@ -472,6 +557,15 @@ pub fn capture_and_redact_raw(
     let started = Instant::now();
     let work_max_w = req.max_width.clamp(480, 1280);
     let frame = capture_primary_desktop_bgra(work_max_w, Some(req.detected_apps), 0, false)?;
+    if req.live && req.audience_view && req.strategy == ProtectionStrategy::Blacklist {
+        let mut rules = req.rules.to_vec();
+        crate::models::auto_register_new_apps(&mut rules, req.detected_apps, req.strategy);
+        let local = CaptureRequest {
+            rules: &rules,
+            ..*req
+        };
+        return redact_raw_bgra_frame(frame, &local, clean_bg, started);
+    }
     redact_raw_bgra_frame(frame, req, clean_bg, started)
 }
 

@@ -36,12 +36,12 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 - **Hide (Stealth)** — Completely removes the window to reveal your real Windows desktop (wallpaper + desktop icons) and any unprotected windows behind it, **automatically removes the app's taskbar icon**, and smoothly compacts the remaining taskbar icons with zero empty gap.
 
 ### Smart Protection Controls
-- **Focus Mode (`Hide` | `Show only`)** — Switch between hiding selected apps (*Blacklist*) or showing **only** 1–2 chosen apps (*Allowlist*) while everything else is automatically hidden during high-stakes presentations.
+- **Focus Mode (`Hide` | `Show only`)** — Switch between hiding selected apps (*Blacklist*) or showing **only** 1–2 chosen apps (*Allowlist*) while everything else is automatically hidden during high-stakes presentations. Browser permissions are isolated from desktop app rules, inactive mode choices are preserved across switches, and rule rows show `Configured` whenever output is paused/frozen/blacked out.
 - **Per-Tab Browser Protection (`+ Tab`)** — Protect sensitive tabs (e.g., YouTube, Spotify, WhatsApp Web, Gmail) inside Chrome, Brave, Edge, or Firefox without hiding the rest of your browser.
 - **Notification Auto-Shield** — Automatically hides incoming Windows 10/11 toast notifications (`ShellExperienceHost`) on the audience feed.
 - **Freeze Screen (Custom Keybind)** — Freeze the audience output while your real screen stays completely free to browse or reply to messages — the Windows taskbar clock keeps ticking live so the stream still looks natural.
 - **Panic Blackout (`Ctrl + Shift + P`)** — Instantly replace the entire audience screen with solid black in one keystroke.
-- **Universal Windows App Support** — Resolves Microsoft Store / UWP `CoreWindow` child processes (`ApplicationFrameHost.exe` → real app), owned pop-out windows (e.g. call pop-outs), and untitled Electron startup windows cleanly.
+- **Universal Windows App Support** — Resolves Microsoft Store / UWP `CoreWindow` child processes (`ApplicationFrameHost.exe` → real app), owned pop-out windows (e.g. call pop-outs), and untitled Electron startup windows cleanly; unrecognized UWP hosts stay safely hidden (`Hidden · Unidentified`) instead of persisting document titles.
 - **System Tray Quick Controls** — Right-click the tray icon to toggle **Protection**, **Freeze Screen**, **Panic Blackout**, **Focus Mode**, or **Notification Shield** without even bringing up the main window.
 - **Built-in MCP Server (Single Binary)** — `openscreen.exe` includes local Stdio (`openscreen.exe --mcp`) and Streamable HTTP (`http://127.0.0.1:17420/mcp`) MCP support. See [`mcp/README.md`](./mcp/README.md).
 
@@ -49,7 +49,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 
 ## Get Started in 30 Seconds
 
-1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_5.0.30_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v5.0.30`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
+1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_6.0.0_x64-setup.exe`, `.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v6.0.0`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
 2. **Share Safe Screen** — In **Discord, Zoom, Google Meet, or OBS**, choose **Share Window / Application → `OpenScreen Safe Screen`**.
 3. **Multitask with Confidence** — Pick **Blur**, **Cover**, or **Hide** per app, click **`+ Tab`** on browsers, or switch to **`Show only`** mode while checking the live **Audience / My screen** monitor.
 
@@ -77,9 +77,12 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 # Install frontend dependencies
 npm install
 
-# Run Rust linter & unit tests (82 tests)
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path src-tauri/Cargo.toml
+# Run Rust linter & unit tests (103 tests: 102 unit + 1 ignored benchmark)
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+# Run Node.js frontend/bridge regression tests (10 tests)
+node --test tests/openscreen-review.test.mjs
 
 # Run live Tauri v2 desktop app in development
 npm run tauri dev
@@ -154,7 +157,7 @@ flowchart TB
 | [`src-tauri/src/commands.rs`](./src-tauri/src/commands.rs) | All 24 `#[tauri::command]` IPC handlers |
 | [`src-tauri/src/shortcuts.rs`](./src-tauri/src/shortcuts.rs) | Shortcut parser, global shortcut plugin handler, and serialized Screen Freeze transitions |
 | [`src-tauri/src/tray.rs`](./src-tauri/src/tray.rs) | Windows System Tray menu & quick-control event handlers |
-| [`src-tauri/src/capture/`](./src-tauri/src/capture/) | Modular desktop capture & redaction pipeline (`mod.rs`, `wgc.rs`, `dxgi.rs`, `gdi.rs`, `gpu_downscaler.rs`, `cursor.rs`, `clock.rs`, `taskbar.rs`, `encode.rs`, `pipeline.rs`, `tests.rs`) |
+| [`src-tauri/src/capture/`](./src-tauri/src/capture/) | Modular desktop capture & redaction pipeline (`mod.rs`, `wgc.rs`, `dxgi.rs`, `gdi.rs`, `gpu_downscaler.rs`, `cursor.rs`, `clock.rs`, `taskbar.rs`, `encode.rs`, `pipeline.rs`, `tests.rs`, `review_tests.rs`) |
 | [`src-tauri/src/redactor.rs`](./src-tauri/src/redactor.rs) | Fast 4× pyramid Blur, Pure Black / Frosted Cover, Stealth Hide, and `CleanBackground` snapshot tracker |
 | [`src-tauri/src/safe_screen_window/`](./src-tauri/src/safe_screen_window/) | Modular native Win32 Safe Screen window (`mod.rs`, `d3d11.rs`, `lifecycle.rs`, `wndproc.rs`) |
 | [`src-tauri/src/win32_apps/`](./src-tauri/src/win32_apps/) | Modular Win32 subsystem (`mod.rs`, `enumerate.rs`, `affinity.rs`, `wallpaper.rs`, `taskbar.rs`, `tests.rs`) |
@@ -163,6 +166,7 @@ flowchart TB
 | [`src-tauri/src/mcp_server.rs`](./src-tauri/src/mcp_server.rs) | MCP JSON-RPC 2.0 router & stdio transport (`openscreen.exe --mcp`, 11 annotated tools) |
 | [`src-tauri/src/mcp_bridge.rs`](./src-tauri/src/mcp_bridge.rs) | Loopback-only HTTP bridge (`127.0.0.1:17420`) with per-session token auth, CSRF/host checks, and worker cap |
 | [`mcp/`](./mcp/) | MCP configuration template ([`mcp_config.json`](./mcp/mcp_config.json)) and setup guide ([`mcp/README.md`](./mcp/README.md)) |
+| [`tests/openscreen-review.test.mjs`](./tests/openscreen-review.test.mjs) | Node.js regression suite (10 tests) verifying tab normalization, rule ID parity, browser/UWP Allowlist policies, live status labels, and mock bridge persistence |
 
 ---
 

@@ -317,18 +317,31 @@ mod tests {
     }
 
     #[test]
+    fn review_zoom_parking_intersects_a_monitor_on_uneven_layout() {
+        let monitors = [(0, 0, 1920, 1080), (1920, 0, 3200, 720)];
+        let ((x, y), _) = super::wndproc::background_window_origin(0, 3200, Some((1920, 1080)));
+        assert!(
+            monitors.iter().any(|&(left, top, right, bottom)| x < right
+                && y < bottom
+                && x + 1280 > left
+                && y + 720 > top),
+            "no monitor at ({x}, {y})"
+        );
+    }
+
+    #[test]
     fn test_background_window_origin_stays_on_screen_when_zoom_active() {
         // Zoom active: tucked behind bottom-right 2x2 taskbar corner (parked = true so hidden
         // from Desktop & clickable Minimize works, yet still intersects primary monitor!)
-        let ((zx, zy), z_parked) = super::wndproc::background_window_origin(0, 0, 1920, 1200, true);
+        let ((zx, zy), z_parked) =
+            super::wndproc::background_window_origin(0, 1920, Some((1920, 1200)));
         assert!(z_parked);
         assert_eq!((zx, zy), (1918, 1198));
         assert!((0..1920).contains(&zx));
         assert!((0..1200).contains(&zy));
 
         // Zoom inactive: parked completely off-screen for Discord/OBS
-        let ((dx, dy), d_parked) =
-            super::wndproc::background_window_origin(0, 0, 1920, 1200, false);
+        let ((dx, dy), d_parked) = super::wndproc::background_window_origin(0, 1920, None);
         assert!(d_parked);
         assert!(dx >= 2000);
         assert_eq!(dy, 0);

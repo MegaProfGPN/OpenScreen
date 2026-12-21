@@ -8,6 +8,7 @@ import {
   findMatchingRuleForApp,
   isBrowserApp,
   isTauriRuntime,
+  isUnresolvedHost,
   keyboardEventToShortcut,
   openscreenBridge,
 } from "@/lib/openscreen-bridge";
@@ -51,6 +52,7 @@ export function appIdentityKey(app: DetectedApp): string {
   if (isBrowserApp(app)) {
     return `proc:${proc}`;
   }
+  if (isUnresolvedHost(app)) return `host:${app.hwnd}`;
   const stem = proc.replace(/\.exe$/i, "");
   if (
     proc === "applicationframehost.exe" ||
@@ -481,7 +483,7 @@ export function useOpenScreenState() {
           app,
           mode,
           isAllowlist
-            ? { enabled: false, allowlisted: true }
+            ? { enabled: true, allowlisted: true }
             : { enabled: true, allowlisted: false }
         );
         const rules = await openscreenBridge.upsertRule(newRule);
@@ -516,7 +518,7 @@ export function useOpenScreenState() {
           app,
           mode,
           isAllowlist
-            ? { enabled: false, allowlisted: true }
+            ? { enabled: true, allowlisted: true }
             : { enabled: true, allowlisted: false }
         );
         const rules = await openscreenBridge.upsertRule(newRule);

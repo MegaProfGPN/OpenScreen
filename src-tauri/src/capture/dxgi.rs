@@ -125,6 +125,11 @@ struct DxgiDesktopCapturer {
 }
 
 #[cfg(windows)]
+pub(super) fn primary_origin(x: i32, y: i32) -> bool {
+    x == 0 && y == 0
+}
+
+#[cfg(windows)]
 impl DxgiDesktopCapturer {
     unsafe fn try_new() -> Option<Self> {
         use windows::core::Interface;
@@ -140,7 +145,8 @@ impl DxgiDesktopCapturer {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let feature_levels = [D3D_FEATURE_LEVEL_11_0];
 
-        let mut fallback_candidate = None;
+        // Only the primary display shares the (0, 0) origin of the masks.
+        // Return None on failure so the caller can use GDI on the same display.
 
         for adapter_idx in 0..8u32 {
             let Ok(adapter) = factory.EnumAdapters1(adapter_idx) else {
@@ -162,7 +168,7 @@ impl DxgiDesktopCapturer {
                 if w == 0 || h == 0 {
                     continue;
                 }
-                let is_primary = coords.left == 0 && coords.top == 0;
+                let is_primary = primary_origin(coords.left, coords.top);
                 let rotation = DisplayRotation::from_dxgi(desc.Rotation);
                 if is_primary {
                     let adapter_base: IDXGIAdapter = adapter.cast().ok()?;
@@ -191,35 +197,8 @@ impl DxgiDesktopCapturer {
                             }
                         }
                     }
-                } else if fallback_candidate.is_none() {
-                    fallback_candidate = Some((adapter_idx, output_idx, rotation, w, h));
                 }
             }
-        }
-
-        if let Some((adapter_idx, output_idx, rotation, w, h)) = fallback_candidate {
-            let adapter = factory.EnumAdapters1(adapter_idx).ok()?;
-            let output = adapter.EnumOutputs(output_idx).ok()?;
-            let adapter_base: IDXGIAdapter = adapter.cast().ok()?;
-            let mut device: Option<ID3D11Device> = None;
-            let mut context: Option<ID3D11DeviceContext> = None;
-            D3D11CreateDevice(
-                Some(&adapter_base),
-                D3D_DRIVER_TYPE_UNKNOWN,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .ok()?;
-            let device = device?;
-            let context = context?;
-            let output1: IDXGIOutput1 = output.cast().ok()?;
-            let dupl = output1.DuplicateOutput(&device).ok()?;
-            return Some(Self::from_parts(device, context, dupl, rotation, w, h));
         }
 
         None
@@ -477,12 +456,14 @@ impl DxgiDesktopCapturer {
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_res: Option<IDXGIResource> = None;
-        let timeout_ms = if !self.has_frame {
-            30
-        } else if self.pending_flush_slot.is_some() {
-            // If a double-buffered GPU copy is waiting to be flushed, use a tiny 1ms wait so
-            // stopping motion / Alt-Tab flushes the latest frame almost instantaneously!
+        if !skip_if_unchanged {
+            self.pending_flush_slot = None;
+            self.staging_ready = [false; 2];
+        }
+        let timeout_ms = if self.pending_flush_slot.is_some() {
             1
+        } else if !self.has_frame {
+            30
         } else if skip_if_unchanged {
             6
         } else {
@@ -568,6 +549,11 @@ impl DxgiDesktopCapturer {
                     return Err(false);
                 }
                 let (upright_w, upright_h) = self.rotation.upright_dims(desc.Width, desc.Height);
+                if (self.phys_w, self.phys_h) != (upright_w, upright_h) {
+                    self.pending_flush_slot = None;
+                    self.staging_ready = [false; 2];
+                    self.has_frame = false;
+                }
                 self.phys_w = upright_w;
                 self.phys_h = upright_h;
 
@@ -636,15 +622,13 @@ impl DxgiDesktopCapturer {
                 self.last_post_apps = post_apps;
                 self.last_post_at = Some(Instant::now());
 
-                let map_idx = if skip_if_unchanged && self.staging_ready[r_idx] {
-                    self.pending_flush_slot = Some(w_idx);
-                    r_idx
-                } else {
-                    self.pending_flush_slot = None;
-                    w_idx
-                };
                 self.write_idx = r_idx;
-
+                let Some(map_idx) =
+                    super::queue_readback(&mut self.pending_flush_slot, w_idx, skip_if_unchanged)
+                else {
+                    return Ok(None);
+                };
+                debug_assert!(self.staging_ready[map_idx]);
                 Ok(self.read_staging_slot(map_idx, out_w, out_h, scene_gen, work_started))
             }
             Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {

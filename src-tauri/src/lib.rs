@@ -128,8 +128,14 @@ pub fn run() {
                 Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyP);
             let bypass_shortcut =
                 Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyB);
-            let _ = app.global_shortcut().register(panic_shortcut);
-            let _ = app.global_shortcut().register(bypass_shortcut);
+            state.panic_shortcut_registered.store(
+                app.global_shortcut().register(panic_shortcut).is_ok(),
+                Ordering::Release,
+            );
+            state.bypass_shortcut_registered.store(
+                app.global_shortcut().register(bypass_shortcut).is_ok(),
+                Ordering::Release,
+            );
 
             let armed = if persisted.freeze_enabled {
                 app.global_shortcut().register(freeze_sc).is_ok()

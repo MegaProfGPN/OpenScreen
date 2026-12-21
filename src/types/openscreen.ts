@@ -44,6 +44,8 @@ export interface ProtectionRule {
 export interface EngineSnapshot {
   live: boolean;
   panicBlackout: boolean;
+  panicShortcutRegistered: boolean;
+  bypassShortcutRegistered: boolean;
   freezeEnabled: boolean;
   screenFrozen: boolean;
   freezeShortcut: string;

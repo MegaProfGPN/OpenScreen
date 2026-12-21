@@ -66,6 +66,8 @@ const MOCK_DETECTED_APPS: DetectedApp[] = [
 const mockState: EngineSnapshot = {
   live: true,
   panicBlackout: false,
+  panicShortcutRegistered: false,
+  bypassShortcutRegistered: false,
   freezeEnabled: false,
   screenFrozen: false,
   freezeShortcut: "Ctrl+Shift+F",
@@ -249,11 +251,18 @@ export const openscreenBridge = {
       return invoke<ProtectionRule[]>("upsert_rule", { rule });
     }
     const idx = mockState.rules.findIndex((r) => r.id === rule.id);
-    if (idx >= 0) {
-      mockState.rules[idx] = { ...rule };
-    } else {
-      mockState.rules.push({ ...rule });
+    const next = { ...rule };
+    if (rule.category === "app") {
+      const previous = mockState.rules[idx];
+      if (mockState.strategy === "allowlist") {
+        next.enabled = previous?.enabled ?? true;
+        next.mode = previous?.mode ?? "hide";
+      } else {
+        next.allowlisted = previous?.allowlisted ?? false;
+      }
     }
+    if (idx >= 0) mockState.rules[idx] = next;
+    else mockState.rules.push(next);
     return mockState.rules.map((r) => ({ ...r }));
   },
 
@@ -367,6 +376,28 @@ function fnv1a32(input: string): string {
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return hash.toString(16).padStart(8, "0");
+}
+
+function appRuleId(stem: string): string {
+  const key = stem.trim().toLowerCase();
+  if (/^[a-z0-9]+$/.test(key)) return "app-" + key;
+  const bytes = new TextEncoder().encode(key);
+  return "app-~" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function showLiveRuleStatus(
+  state: Pick<EngineSnapshot, "live" | "panicBlackout" | "screenFrozen" | "safeScreenOpen">
+): boolean {
+  return state.live && !state.panicBlackout && !state.screenFrozen && state.safeScreenOpen;
+}
+
+export function isUnresolvedHost(app: DetectedApp): boolean {
+  return app.processName.toLowerCase() === "applicationframehost.exe" &&
+    app.displayName.toLowerCase() === "applicationframehost";
+}
+
+export function normalizeTitle(title: string): string {
+  return title.replace(/\u200B/g, "").replace(/[\s\u0085]+/gu, " ").trim();
 }
 
 function slugifyId(input: string): string {
@@ -517,16 +548,18 @@ export function buildRuleForDetectedApp(
       ? app.iconKey
       : nonUwpClassified.iconKey;
   const titleKw = (isUwpHost ? displayName : stem).trim().toLowerCase();
-  const slug = slugifyId(isUwpHost ? titleKw : stem || titleKw);
+  const id = isUwpHost && !isExplicitMultiApp
+    ? "uwp-" + appRuleId(titleKw)
+    : appRuleId(isUwpHost ? titleKw : stem || titleKw);
 
   // Generic UWP apps (e.g. Settings, Calculator, Photos) stay scoped to
   // `applicationframehost` with `matchAny: false` so they never match browser tabs.
   return {
-    id: `app-${slug}`,
+    id,
     name: displayName,
     shortName: displayName,
     sourceLabel: app.processName,
-    matchProcess: isUwpHost ? "applicationframehost" : stem || null,
+    matchProcess: isUwpHost && isExplicitMultiApp ? titleKw : stem || null,
     matchTitleContains: isUwpHost || isExplicitMultiApp ? titleKw || null : null,
     matchAny: isExplicitMultiApp,
     category: "app",
@@ -606,10 +639,7 @@ function stripModeSuffix(seg: string): string {
 
 export function extractTabKeyword(windowTitle: string): string | null {
   // Collapse whitespace first so suffix regexes run in O(n) with zero backtracking spikes.
-  const normalized = windowTitle
-    .replace(/\u200B/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const normalized = normalizeTitle(windowTitle);
   if (normalized.length < 2) return null;
 
   let hostBrowser = "";
@@ -672,7 +702,7 @@ export function buildTabRule(
   keyword: string,
   mode: RedactionMode = "blur"
 ): ProtectionRule {
-  const label = keyword.trim();
+  const label = normalizeTitle(keyword);
   const normalized = label.toLowerCase();
   const slug = slugifyId(normalized);
   return {
@@ -694,11 +724,11 @@ export function buildTabRule(
 
 function matchesRuleIdentityBackend(app: DetectedApp, r: ProtectionRule): boolean {
   const procLower = app.processName.trim().toLowerCase();
-  const titleLower = app.windowTitle.toLowerCase();
+  const titleLower = normalizeTitle(app.windowTitle).toLowerCase();
   const browser = isBrowserApp(app);
 
   const procKw = r.matchProcess?.trim().toLowerCase() || "";
-  const titleKw = r.matchTitleContains?.trim().toLowerCase() || "";
+  const titleKw = normalizeTitle(r.matchTitleContains ?? "").toLowerCase();
 
   if (r.category === "tab" && !procKw && !browser) {
     return false;
@@ -722,6 +752,14 @@ function matchesRuleIdentityBackend(app: DetectedApp, r: ProtectionRule): boolea
   return false;
 }
 
+function canGrantVisibility(app: DetectedApp, rule: ProtectionRule): boolean {
+  const proc = app.processName.trim().toLowerCase();
+  if (isBrowserApp(app)) return rule.matchProcess === proc.replace(/\.exe$/, "");
+  if (proc !== "applicationframehost.exe") return true;
+  return !isUnresolvedHost(app) &&
+    rule.matchTitleContains === normalizeTitle(app.displayName).toLowerCase();
+}
+
 /**
  * Mirrors backend `resolve_effective_redaction_mode` so UI badges on browser rows
  * always agree with the actual Safe Screen output (including Tab rules & web-tab title matches).
@@ -734,6 +772,7 @@ export function resolveEffectiveAudienceModeForApp(
   if (app.isMinimized || app.rect.width <= 0 || app.rect.height <= 0) {
     return null;
   }
+  if (isUnresolvedHost(app)) return "hide";
   const tabRule = rules.find(
     (r) =>
       r.enabled &&
@@ -749,6 +788,7 @@ export function resolveEffectiveAudienceModeForApp(
       (r) =>
         Boolean(r.allowlisted) &&
         r.category === "app" &&
+        canGrantVisibility(app, r) &&
         matchesRuleIdentityBackend(app, r)
     );
     return allowed ? null : "hide";
@@ -769,15 +809,17 @@ export function findAllMatchingRulesForApp(
   isAllowlist = false
 ): ProtectionRule[] {
   const procLower = app.processName.trim().toLowerCase();
-  const titleLower = app.windowTitle.toLowerCase();
+  const titleLower = normalizeTitle(app.windowTitle).toLowerCase();
   const browser = isBrowserApp(app);
 
+  if (isUnresolvedHost(app)) return [];
   const scored: { rule: ProtectionRule; pMatch: boolean; index: number }[] = [];
   for (let index = 0; index < rules.length; index += 1) {
     const r = rules[index];
     if (r.category !== "app") continue;
+    if (isAllowlist && !canGrantVisibility(app, r)) continue;
     const procKw = r.matchProcess?.trim().toLowerCase() || "";
-    const titleKw = r.matchTitleContains?.trim().toLowerCase() || "";
+    const titleKw = normalizeTitle(r.matchTitleContains ?? "").toLowerCase();
     const pMatch = procKw ? processMatchesKeyword(procLower, procKw) : null;
     // Prevent web-tab title matches (e.g. WhatsApp Web / Discord Web / Zoom Web) from
     // hijacking a browser's own app row in the UI.

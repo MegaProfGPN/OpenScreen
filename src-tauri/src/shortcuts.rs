@@ -284,10 +284,11 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
         } else {
             let detected = win32_apps::enumerate_detected_apps(std::process::id());
             // Auto-protect any newly opened multitasking app before capturing the frozen frame
-            let rules = auto_protect_detected_apps(app, state, &detected);
+            auto_protect_detected_apps(app, state, &detected);
             // Snapshot scene_gen after auto-protect so any concurrent rule/strategy/mode mutation
             // invalidates this in-flight frozen capture before it can leak stale pixels.
             let effective_scene_gen = state.scene_gen.load(Ordering::Acquire);
+            let rules = lock_safe(&state.rules).clone();
             let strategy = *lock_safe(&state.strategy);
             let cover_style = *lock_safe(&state.cover_style);
             let hide_notifications = *lock_safe(&state.hide_notifications);

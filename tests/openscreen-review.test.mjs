@@ -1,0 +1,89 @@
+// Run with Node 24 after npm ci. These tests need no WebView or Tauri process.
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  buildRuleForDetectedApp,
+  buildTabRule,
+  extractTabKeyword,
+  openscreenBridge,
+  showLiveRuleStatus,
+  resolveEffectiveAudienceModeForApp as mode,
+} from "../src/lib/openscreen-bridge.ts";
+
+function app(processName, windowTitle) {
+  return {
+    hwnd: 1, pid: 1, processName, windowTitle, displayName: processName,
+    rect: { x: 0, y: 0, width: 320, height: 180 },
+    isMinimized: false, iconKey: "appWindow",
+  };
+}
+
+for (const [label, separator] of [
+  ["ordinary space", " "],
+  ["non-breaking space", "\u00a0"],
+  ["repeated spaces", "  "],
+  ["zero-width space", "\u200b "],
+]) {
+  test("a new tab rule protects its own title with " + label, () => {
+    const chrome = app("chrome.exe", "Project" + separator + "Alpha - Google Chrome");
+    const keyword = extractTabKeyword(chrome.windowTitle);
+    assert.ok(keyword);
+    assert.equal(mode(chrome, [buildTabRule(keyword)], "blacklist"), "blur");
+  });
+}
+
+test("different executable names keep distinct rule IDs", () => {
+  const ids = ["My.App.exe", "My-App.exe", "My_App.exe"].map(
+    (name) => buildRuleForDetectedApp(app(name, "Window"), "hide").id,
+  );
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test("allowing Discord does not allow a Google Docs file that mentions it", () => {
+  const discord = app("Discord.exe", "Discord");
+  const docs = app("chrome.exe", "Discord budget - Google Docs - Google Chrome");
+  const rule = buildRuleForDetectedApp(discord, "hide", { allowlisted: true });
+  assert.equal(mode(discord, [rule], "allowlist"), null);
+  assert.equal(mode(docs, [rule], "allowlist"), "hide");
+});
+
+test("desktop permission and Hide use different browser policies", () => {
+  const discord = app("Discord.exe", "Discord");
+  const chrome = app("chrome.exe", "#general | Discord - Google Chrome");
+  const desktop = buildRuleForDetectedApp(discord, "hide", { allowlisted: true });
+  assert.equal(mode(chrome, [desktop], "blacklist"), "hide");
+  assert.equal(mode(chrome, [desktop], "allowlist"), "hide");
+  const allowed = buildRuleForDetectedApp(chrome, "hide", { allowlisted: true });
+  assert.equal(mode(chrome, [desktop, allowed], "allowlist"), null);
+});
+
+test("rule IDs stay in sync with the Rust migration fixtures", () => {
+  assert.equal(buildRuleForDetectedApp(app("My.App.exe", "A"), "hide").id, "app-~6d792e617070");
+  assert.equal(buildRuleForDetectedApp(app("My-App.exe", "B"), "hide").id, "app-~6d792d617070");
+  assert.equal(buildRuleForDetectedApp(app("Code.exe", "C"), "hide").id, "app-code");
+});
+
+test("only a live, open, unfrozen output can show live visibility labels", () => {
+  const live = { live: true, panicBlackout: false, screenFrozen: false, safeScreenOpen: true };
+  assert.equal(showLiveRuleStatus(live), true);
+  for (const key of Object.keys(live)) {
+    assert.equal(showLiveRuleStatus({ ...live, [key]: !live[key] }), false);
+  }
+});
+
+test("mock bridge preserves explicit opt-outs but initializes newly allowed apps to Hide", async () => {
+  const existing = app("Old.exe", "Old");
+  const fresh = app("New.exe", "New");
+  await openscreenBridge.setStrategy("blacklist");
+  await openscreenBridge.upsertRule(buildRuleForDetectedApp(existing, "cover", { enabled: false }));
+  await openscreenBridge.setStrategy("allowlist");
+  for (const target of [existing, fresh]) {
+    const r = buildRuleForDetectedApp(target, "blur", { allowlisted: true });
+    await openscreenBridge.upsertRule(r);
+    await openscreenBridge.toggleRule(r.id);
+  }
+  await openscreenBridge.setStrategy("blacklist");
+  const { rules } = await openscreenBridge.getSnapshot();
+  assert.equal(mode(existing, rules, "blacklist"), null);
+  assert.equal(mode(fresh, rules, "blacklist"), "hide");
+});

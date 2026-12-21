@@ -6,6 +6,8 @@ import {
   extractTabKeyword,
   findAllMatchingRulesForApp,
   isBrowserApp,
+  isUnresolvedHost,
+  normalizeTitle,
   processMatchesKeyword,
   resolveEffectiveAudienceModeForApp,
 } from "@/lib/openscreen-bridge";
@@ -30,6 +32,7 @@ interface AppRulesListProps {
   tabRules: ProtectionRule[];
   lastModeByApp: Record<string, RedactionMode>;
   isAllowlist: boolean;
+  rulesLive: boolean;
   refreshingApps: boolean;
   onSetStrategy: (strategy: ProtectionStrategy) => void;
   onRefreshApps: () => void;
@@ -47,6 +50,7 @@ export function AppRulesList({
   tabRules,
   lastModeByApp,
   isAllowlist,
+  rulesLive,
   refreshingApps,
   onSetStrategy,
   onRefreshApps,
@@ -177,6 +181,7 @@ export function AppRulesList({
               ? `Minimized · ${rawTitle}`
               : rawTitle;
             const browser = isBrowserApp(app);
+            const unresolved = isUnresolvedHost(app);
             const rowDisplayName = browser
               ? canonicalBrowserName(app.processName.toLowerCase())
               : app.displayName;
@@ -188,7 +193,7 @@ export function AppRulesList({
               tabKeyword !== null &&
               tabRules.some((tr) => {
                 const kwMatch =
-                  tr.matchTitleContains?.trim().toLowerCase() ===
+                  normalizeTitle(tr.matchTitleContains ?? "").toLowerCase() ===
                   tabKeyword.trim().toLowerCase();
                 if (!kwMatch) return false;
                 const procFilter = tr.matchProcess?.trim().toLowerCase();
@@ -228,7 +233,11 @@ export function AppRulesList({
                         <span className="truncate text-[13px] font-medium text-foreground">
                           {rowDisplayName}
                         </span>
-                        {isAllowlist ? (
+                        {!rulesLive ? (
+                          <span className="text-[10px] text-muted-foreground">Configured</span>
+                        ) : unresolved ? (
+                          <span className="text-[10px] text-muted-foreground">Hidden · Unidentified</span>
+                        ) : isAllowlist ? (
                           <span
                             className={cn(
                               "shrink-0 text-[10px]",
@@ -296,7 +305,9 @@ export function AppRulesList({
 
                     <Switch
                       size="sm"
-                      checked={isSelected}
+                      checked={unresolved ? !isAllowlist : isSelected}
+                      disabled={unresolved}
+                      title={unresolved ? "Hidden until Windows identifies this app" : undefined}
                       onCheckedChange={(checked) =>
                         onToggleAppProtection(app, checked)
                       }

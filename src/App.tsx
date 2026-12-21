@@ -3,6 +3,7 @@ import { MonitorPanel } from "@/components/MonitorPanel";
 import { StudioFooter } from "@/components/StudioFooter";
 import { StudioHeader } from "@/components/StudioHeader";
 import { useOpenScreenState } from "@/hooks/use-openscreen-state";
+import { showLiveRuleStatus } from "@/lib/openscreen-bridge";
 import { cn } from "@/lib/utils";
 
 export function App() {
@@ -154,6 +155,7 @@ export function App() {
             tabRules={tabRules}
             lastModeByApp={lastModeByApp}
             isAllowlist={isAllowlist}
+            rulesLive={showLiveRuleStatus(snapshot)}
             refreshingApps={refreshingApps}
             onSetStrategy={(s) => void handleSetStrategy(s)}
             onRefreshApps={() => void handleRefreshApps()}

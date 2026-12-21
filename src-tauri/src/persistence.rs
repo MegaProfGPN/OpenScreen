@@ -81,27 +81,19 @@ pub fn load_settings_from_path(path: &Path) -> PersistedSettings {
     let mut deduped: Vec<ProtectionRule> = Vec::with_capacity(parsed.rules.len());
     for mut rule in parsed.rules {
         rule.normalize();
-        if let Some(existing) = deduped.iter_mut().find(|r| {
-            r.id == rule.id
-                || (r.category == RuleCategory::Tab
-                    && rule.category == RuleCategory::Tab
-                    && r.match_title_contains == rule.match_title_contains
-                    && r.match_process == rule.match_process)
-                || (r.match_process.is_some()
-                    && r.match_process == rule.match_process
-                    && r.category == rule.category
-                    && r.match_title_contains == rule.match_title_contains)
-        }) {
+        if let Some(existing) = deduped.iter_mut().find(|r| r.same_target(&rule)) {
             // Merge conservatively when deduplicating legacy/migrated entries so neither
             // Blacklist protection nor Allowlist visibility is silently lost on restart.
             let merged_enabled = existing.enabled || rule.enabled;
             let merged_allowlisted = existing.allowlisted || rule.allowlisted;
             let merged_pinned = existing.pinned || rule.pinned;
+            rule.id.clone_from(&existing.id);
             *existing = rule;
             existing.enabled = merged_enabled;
             existing.allowlisted = merged_allowlisted;
             existing.pinned = merged_pinned;
         } else {
+            rule.ensure_unique_id(&deduped);
             deduped.push(rule);
         }
     }

@@ -124,7 +124,23 @@ pub fn classify_process(exe_name: &str, window_title: &str) -> (String, String) 
 
     // Only inspect web/UWP title hints for browsers & UWP host (`ApplicationFrameHost.exe`)
     // so native apps like `notepad.exe` ("discord-notes.txt") are never misclassified.
-    if stem == "applicationframehost" || crate::models::is_browser_process(&lower) {
+    if stem == "applicationframehost" {
+        // Never grant a shared host a known identity on a substring hit.
+        // Do not persist unrecognized window titles as rule names.
+        let (label, icon) = match crate::models::normalized_title(window_title).as_str() {
+            "whatsapp" => ("WhatsApp", "whatsapp"),
+            "telegram" => ("Telegram", "telegram"),
+            "discord" => ("Discord", "discord"),
+            "zoom" | "zoom meeting" | "zoom workplace" => ("Zoom", "zoom"),
+            "youtube" => ("YouTube", "youtube"),
+            "calculator" => ("Calculator", "appWindow"),
+            "photos" => ("Photos", "appWindow"),
+            "settings" => ("Settings", "appWindow"),
+            _ => ("ApplicationFrameHost", "appWindow"),
+        };
+        return (label.into(), icon.into());
+    }
+    if crate::models::is_browser_process(&lower) {
         if title_lower.contains("youtube") {
             return ("YouTube".into(), "youtube".into());
         }

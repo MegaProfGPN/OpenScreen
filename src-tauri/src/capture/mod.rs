@@ -25,6 +25,18 @@ pub use taskbar::{compact_taskbar_icons, TaskbarButtonCache};
 use crate::models::{DetectedApp, PreviewFrame, WindowRect};
 use std::time::Instant;
 
+/// A streaming copy is consumed on the following tick, or by the idle flush.
+/// Synchronous previews and Freeze must consume their own write immediately.
+#[cfg(windows)]
+fn queue_readback(pending: &mut Option<usize>, write: usize, streaming: bool) -> Option<usize> {
+    if streaming {
+        pending.replace(write)
+    } else {
+        *pending = None;
+        Some(write)
+    }
+}
+
 pub struct RawDesktopFrame {
     pub bgra: Vec<u8>,
     pub width: u32,
@@ -200,7 +212,13 @@ pub fn capture_primary_desktop_bgra(
     if dxgi_active && (frame.is_some() || skip_if_unchanged) {
         return frame;
     }
-    gdi::capture_primary_desktop_gdi_bgra(max_width)
+    let pre = pre_apps_hint
+        .map(<[DetectedApp]>::to_vec)
+        .unwrap_or_else(|| crate::win32_apps::enumerate_detected_apps(std::process::id()));
+    let mut frame = gdi::capture_primary_desktop_gdi_bgra(max_width)?;
+    let post = crate::win32_apps::enumerate_detected_apps(std::process::id());
+    frame.paired_apps = Some((pre, post));
+    Some(frame)
 }
 
 #[cfg(not(windows))]
@@ -332,3 +350,6 @@ pub fn downsample_rgba_to_bgra(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod review_tests;

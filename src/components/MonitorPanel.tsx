@@ -183,7 +183,14 @@ export function MonitorPanel({
                 )}
               </div>
               <div>
-                <Kbd keys={["Ctrl", "Shift", "B"]} size="sm" />
+                {snapshot.bypassShortcutRegistered ? (
+                  <Kbd keys={["Ctrl", "Shift", "B"]} size="sm" />
+                ) : (
+                  <span role="status" className="text-[11px] text-destructive-soft-foreground"
+                    title="Ctrl+Shift+B could not be registered. Use the switch above.">
+                    Shortcut unavailable
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -221,7 +228,14 @@ export function MonitorPanel({
                 Panic blackout
               </div>
               <div>
-                <Kbd keys={["Ctrl", "Shift", "P"]} size="sm" />
+                {snapshot.panicShortcutRegistered ? (
+                  <Kbd keys={["Ctrl", "Shift", "P"]} size="sm" />
+                ) : (
+                  <span role="status" className="text-[11px] text-destructive-soft-foreground"
+                    title="Ctrl+Shift+P could not be registered. Use the switch above.">
+                    Shortcut unavailable
+                  </span>
+                )}
               </div>
             </div>
           </div>

@@ -133,6 +133,39 @@ pub(crate) fn slugify_id(input: &str) -> String {
     }
 }
 
+/// Preserve simple legacy IDs. Encode every byte of lossy names instead of
+/// collapsing punctuation. '~' is outside the legacy slug alphabet.
+pub(crate) fn app_rule_id(stem: &str) -> String {
+    let key = stem.trim().to_lowercase();
+    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return format!("app-{key}");
+    }
+    let mut id = String::from("app-~");
+    use std::fmt::Write;
+    for byte in key.bytes() {
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
+}
+
+pub(crate) fn normalized_title(value: &str) -> String {
+    value
+        .replace('\u{200b}', "")
+        .replace('\u{feff}', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+pub(crate) fn unresolved_host(app: &DetectedApp) -> bool {
+    app.process_name
+        .eq_ignore_ascii_case("applicationframehost.exe")
+        && app
+            .display_name
+            .eq_ignore_ascii_case("applicationframehost")
+}
+
 pub(crate) fn process_matches_keyword(proc_lower: &str, kw_lower: &str) -> bool {
     fn strip_suffixes(s: &str) -> &str {
         let t = s.trim();
@@ -207,7 +240,7 @@ impl ProtectionRule {
         }
 
         if let Some(title_kw) = self.match_title_contains.take() {
-            let cleaned = title_kw.trim().to_lowercase();
+            let cleaned = normalized_title(&title_kw);
             if !cleaned.is_empty() {
                 self.match_title_contains = Some(cleaned);
             }
@@ -250,7 +283,7 @@ impl ProtectionRule {
                 .as_deref()
                 .filter(|t| matches!(*t, "whatsapp" | "discord" | "telegram" | "zoom"))
                 .map(str::to_string);
-            if self.match_process.is_none() {
+            if is_uwp_or_unscoped {
                 if let Some(proc_kw) = icon_kw.clone().or(title_kw) {
                     self.match_process = Some(proc_kw);
                 }
@@ -278,6 +311,45 @@ impl ProtectionRule {
             // Repair legacy generic UWP rules that previously set match_any=true
             self.match_any = false;
         }
+        // Migrate generated process IDs without rewriting user-supplied IDs.
+        if self.category == RuleCategory::App {
+            if let Some(proc) = &self.match_process {
+                if self.id == format!("app-{}", slugify_id(proc)) {
+                    self.id = app_rule_id(proc);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        self.category == other.category
+            && self.match_process == other.match_process
+            && self.match_title_contains == other.match_title_contains
+    }
+
+    pub(crate) fn ensure_unique_id(&mut self, rules: &[Self]) {
+        if rules.iter().any(|r| r.id == self.id) {
+            let base = self.id.clone();
+            for suffix in 2u64.. {
+                self.id = format!("{base}~{suffix}");
+                if !rules.iter().any(|r| r.id == self.id) {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn initialize_inactive_mode(&mut self, strategy: ProtectionStrategy) {
+        if self.category != RuleCategory::App {
+            return;
+        }
+        match strategy {
+            ProtectionStrategy::Blacklist => self.allowlisted = false,
+            ProtectionStrategy::Allowlist => {
+                self.enabled = true;
+                self.mode = RedactionMode::Hide;
+            }
+        }
     }
 
     /// Checks whether this rule identifies `app` regardless of `enabled` or `is_minimized`
@@ -287,7 +359,9 @@ impl ProtectionRule {
             return false;
         }
         let proc_lower = app.process_name.trim().to_lowercase();
-        let title_lower = app.window_title.to_lowercase();
+        if unresolved_host(app) {
+            return false;
+        }
 
         let proc_match = self
             .match_process
@@ -310,7 +384,7 @@ impl ProtectionRule {
             .as_ref()
             .map(|t| t.trim())
             .filter(|t| !t.is_empty())
-            .map(|t| title_lower.contains(&t.to_lowercase()));
+            .map(|t| normalized_title(&app.window_title).contains(&normalized_title(t)));
 
         match (proc_match, title_match) {
             (Some(p), Some(t)) => {
@@ -357,7 +431,15 @@ impl ProtectionRule {
         } else {
             stem.to_string()
         };
-        let slug = slugify_id(&slug_base);
+        let id = if is_uwp_host
+            && !matches!(
+                rule_icon.as_str(),
+                "telegram" | "whatsapp" | "discord" | "zoom"
+            ) {
+            format!("uwp-{}", app_rule_id(&slug_base))
+        } else {
+            app_rule_id(&slug_base)
+        };
         let display_kw = rule_name.trim().to_lowercase();
 
         // Generic UWP apps (e.g. Settings, Calculator, Photos) MUST use `match_any: false`
@@ -365,7 +447,7 @@ impl ProtectionRule {
         // `"AWS Account Settings - Google Chrome"`. Only explicit multi-surface apps
         // (whatsapp, discord, telegram, zoom) are promoted to `match_any: true` by `normalize()`.
         let mut rule = Self {
-            id: format!("app-{slug}"),
+            id,
             name: rule_name.clone(),
             short_name: rule_name,
             source_label: app.process_name.clone(),
@@ -410,6 +492,22 @@ impl ProtectionRule {
         if app.is_minimized || !app.rect.is_valid() {
             return false;
         }
+        // Window titles can trigger protection, but cannot grant browser access.
+        if is_browser_process(&app.process_name) {
+            let proc = app.process_name.trim().to_ascii_lowercase();
+            if self.match_process.as_deref() != Some(proc.strip_suffix(".exe").unwrap_or(&proc)) {
+                return false;
+            }
+        }
+        if app
+            .process_name
+            .eq_ignore_ascii_case("applicationframehost.exe")
+            && (unresolved_host(app)
+                || self.match_title_contains.as_deref()
+                    != Some(normalized_title(&app.display_name).as_str()))
+        {
+            return false;
+        }
         self.matches_app_identity(app)
     }
 }
@@ -431,7 +529,7 @@ pub fn auto_register_new_apps(
         if crate::win32_apps::is_windows_notification_toast(app) {
             continue;
         }
-        if app.process_name.eq_ignore_ascii_case("unknown.exe") {
+        if unresolved_host(app) || app.process_name.eq_ignore_ascii_case("unknown.exe") {
             continue;
         }
         let proc_lower = app.process_name.trim().to_lowercase();
@@ -451,10 +549,11 @@ pub fn auto_register_new_apps(
             }
         });
         if !already_known {
-            let candidate = ProtectionRule::from_detected_app(app, RedactionMode::Hide);
+            let mut candidate = ProtectionRule::from_detected_app(app, RedactionMode::Hide);
             // Guard against UWP windows whose display_name does not appear in window_title
             // (which would otherwise fail to match and re-append duplicates at 60 FPS).
-            if candidate.matches_app_identity(app) && !rules.iter().any(|r| r.id == candidate.id) {
+            if candidate.matches_app_identity(app) {
+                candidate.ensure_unique_id(rules);
                 rules.push(candidate);
                 changed = true;
             }
@@ -468,6 +567,10 @@ pub fn auto_register_new_apps(
 pub struct EngineSnapshot {
     pub live: bool,
     pub panic_blackout: bool,
+    #[serde(default)]
+    pub panic_shortcut_registered: bool,
+    #[serde(default)]
+    pub bypass_shortcut_registered: bool,
     pub freeze_enabled: bool,
     pub screen_frozen: bool,
     pub freeze_shortcut: String,
@@ -875,18 +978,17 @@ mod tests {
         let mut rule = ProtectionRule::from_detected_app(&discord, RedactionMode::Hide);
         rule.allowlisted = true;
 
-        // Matches native Discord, UWP Discord, and Discord Web in a browser
+        // Native and UWP Discord are permitted. Browser access is a separate grant.
         assert!(rule.matches_allowlisted_app(&discord));
-        assert!(rule.matches_allowlisted_app(&sample_app(
-            "ApplicationFrameHost.exe",
-            "Discord",
-            false
-        )));
-        assert!(rule.matches_allowlisted_app(&sample_app(
-            "chrome.exe",
-            "#general | Discord - Google Chrome",
-            false
-        )));
+        let mut hosted = sample_app("ApplicationFrameHost.exe", "Discord", false);
+        hosted.display_name = "Discord".into();
+        assert!(rule.matches_allowlisted_app(&hosted));
+        let web = sample_app("chrome.exe", "#general | Discord - Google Chrome", false);
+        assert!(rule.matches_app(&web)); // Hide still supports cross-surface matching.
+        assert!(!rule.matches_allowlisted_app(&web));
+        let mut explicit = ProtectionRule::from_detected_app(&web, RedactionMode::Hide);
+        explicit.allowlisted = true;
+        assert!(explicit.matches_allowlisted_app(&web));
         // Must NEVER match unrelated desktop apps (VS Code / Notepad) whose title mentions Discord!
         assert!(!rule.matches_allowlisted_app(&sample_app(
             "Code.exe",
