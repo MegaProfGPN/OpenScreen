@@ -17,10 +17,10 @@ pub(crate) use shortcuts::{
     update_freeze_shortcut_inner,
 };
 pub(crate) use state::{
-    build_snapshot, close_safe_screen_inner, enter_pass_through_mode, lock_safe,
-    merged_detected_apps, open_safe_screen_inner, persist_current_settings,
-    render_native_safe_screen_frame, resume_from_tray, set_capture_bypass_inner, set_live_inner,
-    set_panic_blackout_inner, settings_file_path, sync_main_capture_bypass,
+    build_snapshot, close_safe_screen_inner, lock_safe, merged_detected_apps,
+    open_safe_screen_inner, persist_current_settings, render_native_safe_screen_frame,
+    resume_from_tray, set_capture_bypass_inner, set_live_inner, set_panic_blackout_inner,
+    settings_file_path, sync_main_capture_bypass,
 };
 pub use state::{AppState, BinaryPreviewCache, CachedFrame, FpsTracker, LatestRawAudienceFrame};
 
@@ -29,7 +29,7 @@ use persistence::{default_freeze_shortcut, load_settings_from_path};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{Emitter, Manager, PhysicalPosition, WindowEvent};
+use tauri::{Manager, PhysicalPosition, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -99,14 +99,9 @@ pub fn run() {
                     WindowEvent::CloseRequested { api, .. } => {
                         let st = handle.state::<AppState>();
                         if !st.quitting.load(Ordering::SeqCst) {
-                            // Hide to System Tray + Pass-Through Screen 1 so Discord stream never drops!
+                            // Hiding the controller preserves active protection (Live, Freeze, Blackout).
                             api.prevent_close();
-                            enter_pass_through_mode(&st);
-                            let _ = sync_main_capture_bypass(&handle, &st);
                             let _ = main_win_clone.hide();
-                            let _ = handle.emit("openscreen://panic-changed", false);
-                            let _ = handle.emit("openscreen://freeze-changed", false);
-                            let _ = handle.emit("openscreen://state-changed", ());
                         } else {
                             let _ = safe_screen_ctrl.close(&handle);
                             std::thread::sleep(Duration::from_millis(80));
@@ -239,20 +234,43 @@ mod tests {
     }
 
     #[test]
-    fn test_enter_pass_through_clears_redaction_blackout_and_freeze() {
+    fn reopening_the_controller_keeps_emergency_protection() {
         let state = AppState::default();
-        *lock_safe(&state.live) = true;
         *lock_safe(&state.panic_blackout) = true;
         *lock_safe(&state.screen_frozen) = true;
 
-        enter_pass_through_mode(&state);
-
-        assert!(!*lock_safe(&state.live));
-        assert!(!*lock_safe(&state.panic_blackout));
-        assert!(!*lock_safe(&state.screen_frozen));
-
         resume_from_tray(&state);
         assert!(*lock_safe(&state.live));
+        assert!(*lock_safe(&state.panic_blackout));
+        assert!(*lock_safe(&state.screen_frozen));
+    }
+
+    #[test]
+    fn persist_failure_is_recorded_in_snapshot_and_cleared_on_success() {
+        let state = AppState::default();
+        let dir =
+            std::env::temp_dir().join(format!("openscreen_persist_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Pointing target file path at an existing directory guarantees atomic rename fails.
+        let bad_target = dir.join("blocked_as_dir");
+        std::fs::create_dir_all(&bad_target).unwrap();
+        assert!(crate::state::persist_settings_to_path(&state, &bad_target).is_err());
+        let snap_err = crate::state::build_snapshot_with_detected(&state, vec![]);
+        assert!(
+            snap_err.persist_error.is_some(),
+            "persist failure must be surfaced in EngineSnapshot"
+        );
+
+        let good_target = dir.join("settings.json");
+        assert!(crate::state::persist_settings_to_path(&state, &good_target).is_ok());
+        let snap_ok = crate::state::build_snapshot_with_detected(&state, vec![]);
+        assert!(
+            snap_ok.persist_error.is_none(),
+            "successful save must clear persist_error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

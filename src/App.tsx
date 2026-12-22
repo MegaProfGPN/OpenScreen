@@ -172,6 +172,7 @@ export function App() {
 
       <StudioFooter
         footerText={footerText}
+        persistError={snapshot.persistError}
         hideNotifications={snapshot.hideNotifications}
         coverStyle={snapshot.coverStyle}
         safeScreenOpen={snapshot.safeScreenOpen}

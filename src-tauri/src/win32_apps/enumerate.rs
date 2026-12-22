@@ -241,16 +241,13 @@ pub fn enumerate_detected_apps(exclude_pid: u32) -> Vec<DetectedApp> {
         if (ex_style & WS_EX_LAYERED.0) != 0 {
             let mut alpha: u8 = 255;
             let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-            // Fail closed on UpdateLayeredWindow (Err) and LWA_COLORKEY, and only skip truly
-            // invisible layered windows (`alpha <= 16`) so semi-transparent/custom-alpha protected
-            // windows never let unprotected backgrounds punch holes through redaction.
+            // Unknown attributes and color keys cannot prove full occlusion.
             if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok() {
                 if (flags.0 & LWA_ALPHA.0) != 0 {
-                    if alpha <= 16 {
-                        return BOOL(1);
-                    }
-                    if alpha < 240 {
-                        is_semi_transparent = true;
+                    match super::layered_alpha(alpha) {
+                        super::LayerOpacity::Invisible => return BOOL(1),
+                        super::LayerOpacity::Partial => is_semi_transparent = true,
+                        super::LayerOpacity::Opaque => {}
                     }
                 }
                 if (flags.0 & LWA_COLORKEY.0) != 0 {
@@ -444,7 +441,7 @@ pub fn is_rect_occluded_by_popup_or_window(rect: WindowRect) -> bool {
             let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
             if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
                 && (flags.0 & LWA_ALPHA.0) != 0
-                && alpha <= 16
+                && super::layered_alpha(alpha) == super::LayerOpacity::Invisible
             {
                 return false;
             }

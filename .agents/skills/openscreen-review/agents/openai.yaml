@@ -1,0 +1,4 @@
+interface:
+  display_name: "OpenScreen Review"
+  short_description: "Audit privasi capture dan uji regresi OpenScreen"
+  default_prompt: "Gunakan $openscreen-review untuk mengaudit perubahan OpenScreen, menguji regresi dan memberi rating berdasarkan bukti."

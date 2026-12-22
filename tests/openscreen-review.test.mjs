@@ -5,6 +5,7 @@ import {
   buildRuleForDetectedApp,
   buildTabRule,
   extractTabKeyword,
+  findAllMatchingRulesForApp,
   openscreenBridge,
   showLiveRuleStatus,
   resolveEffectiveAudienceModeForApp as mode,
@@ -86,4 +87,54 @@ test("mock bridge preserves explicit opt-outs but initializes newly allowed apps
   const { rules } = await openscreenBridge.getSnapshot();
   assert.equal(mode(existing, rules, "blacklist"), null);
   assert.equal(mode(fresh, rules, "blacklist"), "hide");
+});
+
+test("Show only keeps a denied browser hidden despite a matching Blur tab", () => {
+  const browser = app("chrome.exe", "Notes - Google Chrome");
+  const tab = buildTabRule("Notes", "blur");
+  const allowed = buildRuleForDetectedApp(browser, "hide", { allowlisted: true });
+  assert.equal(mode(browser, [tab], "allowlist"), "hide");
+  assert.equal(mode(browser, [tab, allowed], "allowlist"), "blur");
+  assert.equal(mode(browser, [tab], "blacklist"), "blur");
+});
+
+test("unidentified processes always stay hidden even with a stale grant", () => {
+  const unknown = app("UNKNOWN.EXE", "Notes");
+  const stale = buildRuleForDetectedApp(unknown, "blur", { allowlisted: true });
+  assert.equal(mode(unknown, [], "blacklist"), "hide");
+  assert.equal(mode(unknown, [stale], "allowlist"), "hide");
+});
+
+test("Show only does not grant other executables with a shared prefix", () => {
+  const editor = app("Code.exe", "Editor");
+  const rule = buildRuleForDetectedApp(editor, "hide", { allowlisted: true });
+  for (const name of ["Code-private.exe", "Code.alpha.exe", "Code_test.exe", "Code demo.exe"]) {
+    const other = app(name, "Notes");
+    assert.equal(mode(other, [rule], "allowlist"), "hide");
+    assert.deepEqual(findAllMatchingRulesForApp(other, [rule], true), []);
+  }
+  assert.equal(mode(editor, [rule], "allowlist"), null);
+});
+
+test("Show only retains the Zoom and Store aliases", () => {
+  for (const [exe, alias] of [["Zoom.exe", "CptHost.exe"], ["WhatsApp.exe", "WhatsApp.Root.exe"]]) {
+    const rule = buildRuleForDetectedApp(app(exe, "Chat"), "hide", { allowlisted: true });
+    assert.equal(mode(app(alias, "Chat"), [rule], "allowlist"), null);
+  }
+});
+
+test("unscoped App title does not mark an unrelated desktop document as protected", () => {
+  const editor = app("Code.exe", "Budget.txt");
+  const rule = { ...buildRuleForDetectedApp(editor, "hide"), matchProcess: null, matchTitleContains: "budget" };
+  assert.equal(mode(editor, [rule], "blacklist"), null);
+  assert.deepEqual(findAllMatchingRulesForApp(editor, [rule]), []);
+  assert.equal(mode(app("chrome.exe", "Budget - Google Chrome"), [rule], "blacklist"), "hide");
+});
+
+test("a disabled rule does not own a different executable's row", () => {
+  const editor = app("Code.exe", "Editor");
+  const other = app("Code-private.exe", "Other");
+  const rule = buildRuleForDetectedApp(editor, "hide", { enabled: false });
+  assert.deepEqual(findAllMatchingRulesForApp(other, [rule]), []);
+  assert.deepEqual(findAllMatchingRulesForApp(editor, [rule]), [rule]);
 });

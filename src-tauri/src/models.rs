@@ -62,7 +62,7 @@ pub struct DetectedApp {
     pub rect: WindowRect,
     pub is_minimized: bool,
     pub icon_key: String,
-    /// `true` when the window uses `WS_EX_LAYERED` + `LWA_ALPHA` with `alpha < 240`.
+    /// `true` when the window uses `WS_EX_LAYERED` + `LWA_ALPHA` with partial opacity, a color key, or unknown attributes.
     /// Semi-transparent unprotected windows must NOT be treated as opaque occluders
     /// (otherwise they would punch unredacted holes through protected windows beneath them).
     #[serde(default)]
@@ -159,11 +159,13 @@ pub(crate) fn normalized_title(value: &str) -> String {
 }
 
 pub(crate) fn unresolved_host(app: &DetectedApp) -> bool {
-    app.process_name
-        .eq_ignore_ascii_case("applicationframehost.exe")
-        && app
-            .display_name
-            .eq_ignore_ascii_case("applicationframehost")
+    let process = app.process_name.trim();
+    process.is_empty()
+        || process.eq_ignore_ascii_case("unknown.exe")
+        || (process.eq_ignore_ascii_case("applicationframehost.exe")
+            && app
+                .display_name
+                .eq_ignore_ascii_case("applicationframehost"))
 }
 
 pub(crate) fn process_matches_keyword(proc_lower: &str, kw_lower: &str) -> bool {
@@ -213,6 +215,13 @@ pub fn is_browser_process(process_name: &str) -> bool {
             | "whale"
             | "iexplore"
     )
+}
+
+fn exact_process_target(process_lower: &str, target: Option<&str>) -> bool {
+    let stem = process_lower.strip_suffix(".exe").unwrap_or(process_lower);
+    let stem = stem.strip_suffix(".root").unwrap_or(stem);
+    let identity = if stem == "cpthost" { "zoom" } else { stem };
+    target == Some(identity)
 }
 
 impl ProtectionRule {
@@ -492,20 +501,16 @@ impl ProtectionRule {
         if app.is_minimized || !app.rect.is_valid() {
             return false;
         }
-        // Window titles can trigger protection, but cannot grant browser access.
-        if is_browser_process(&app.process_name) {
-            let proc = app.process_name.trim().to_ascii_lowercase();
-            if self.match_process.as_deref() != Some(proc.strip_suffix(".exe").unwrap_or(&proc)) {
+        // Broad process prefixes may trigger redaction, never grant visibility.
+        let proc = app.process_name.trim().to_lowercase();
+        if proc == "applicationframehost.exe" {
+            if unresolved_host(app)
+                || self.match_title_contains.as_deref()
+                    != Some(normalized_title(&app.display_name).as_str())
+            {
                 return false;
             }
-        }
-        if app
-            .process_name
-            .eq_ignore_ascii_case("applicationframehost.exe")
-            && (unresolved_host(app)
-                || self.match_title_contains.as_deref()
-                    != Some(normalized_title(&app.display_name).as_str()))
-        {
+        } else if !exact_process_target(&proc, self.match_process.as_deref()) {
             return false;
         }
         self.matches_app_identity(app)
@@ -529,7 +534,7 @@ pub fn auto_register_new_apps(
         if crate::win32_apps::is_windows_notification_toast(app) {
             continue;
         }
-        if unresolved_host(app) || app.process_name.eq_ignore_ascii_case("unknown.exe") {
+        if unresolved_host(app) {
             continue;
         }
         let proc_lower = app.process_name.trim().to_lowercase();
@@ -540,6 +545,10 @@ pub fn auto_register_new_apps(
             }
             if is_uwp_host {
                 r.matches_app_identity(app)
+            } else if !r.enabled {
+                // An opt-out must not suppress registration of another executable.
+                exact_process_target(&proc_lower, r.match_process.as_deref())
+                    && r.matches_app_identity(app)
             } else {
                 r.match_process
                     .as_deref()
@@ -584,6 +593,8 @@ pub struct EngineSnapshot {
     pub safe_screen_renderer: String,
     pub fps: f32,
     pub latency_ms: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persist_error: Option<String>,
     pub rules: Vec<ProtectionRule>,
     pub detected_apps: Vec<DetectedApp>,
 }

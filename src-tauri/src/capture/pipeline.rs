@@ -82,7 +82,14 @@ pub fn resolve_effective_redaction_mode(
         return Some(RedactionMode::Hide);
     }
 
-    // 2. Per-Tab browser rules take priority even when the browser itself is allowed!
+    // Show only must deny the whole window before any weaker tab effect.
+    if strategy == ProtectionStrategy::Allowlist
+        && !rules.iter().any(|r| r.matches_allowlisted_app(app))
+    {
+        return Some(RedactionMode::Hide);
+    }
+
+    // Tab rules still protect explicitly allowed browsers.
     if let Some(tab_rule) = rules
         .iter()
         .find(|r| r.enabled && r.category == RuleCategory::Tab && r.matches_app(app))
@@ -96,14 +103,7 @@ pub fn resolve_effective_redaction_mode(
             .iter()
             .find(|r| r.enabled && r.category == RuleCategory::App && r.matches_app(app))
             .map(|r| r.mode),
-        ProtectionStrategy::Allowlist => {
-            let is_allowed = rules.iter().any(|r| r.matches_allowlisted_app(app));
-            if is_allowed {
-                None
-            } else {
-                Some(RedactionMode::Hide)
-            }
-        }
+        ProtectionStrategy::Allowlist => None,
     }
 }
 
@@ -132,24 +132,25 @@ pub fn merge_bracketed_apps_with_strategy(
             protected_appeared_mid_capture: false,
         };
     }
-    let is_visible_protected = |app: &DetectedApp| -> bool {
-        resolve_effective_redaction_mode(app, rules, strategy, hide_notifications).is_some()
+    let mode = |app: &DetectedApp| {
+        resolve_effective_redaction_mode(app, rules, strategy, hide_notifications)
     };
+    let is_visible_protected = |app: &DetectedApp| mode(app).is_some();
 
-    let pre_prot: Vec<(isize, WindowRect)> = pre
+    let pre_prot: Vec<(isize, u32, WindowRect, RedactionMode)> = pre
         .iter()
-        .filter(|a| is_visible_protected(a))
-        .map(|a| (a.hwnd, a.rect))
+        .filter_map(|a| mode(a).map(|m| (a.hwnd, a.pid, a.rect, m)))
         .collect();
-    let post_prot: Vec<(isize, WindowRect)> = post
+    let post_prot: Vec<(isize, u32, WindowRect, RedactionMode)> = post
         .iter()
-        .filter(|a| is_visible_protected(a))
-        .map(|a| (a.hwnd, a.rect))
+        .filter_map(|a| mode(a).map(|m| (a.hwnd, a.pid, a.rect, m)))
         .collect();
 
-    let protected_appeared_mid_capture = post_prot
-        .iter()
-        .any(|(hwnd, _)| !pre_prot.iter().any(|(ph, _)| ph == hwnd));
+    let protected_appeared_mid_capture = post_prot.iter().any(|(hwnd, pid, _, _)| {
+        !pre_prot
+            .iter()
+            .any(|(ph, pp, _, _)| ph == hwnd && pp == pid)
+    });
     let mut protected_transitioned = pre_prot != post_prot;
     // A post-capture occluder only proves coverage if it was already above
     // the protected target, at the same position, before the copy.
@@ -166,6 +167,16 @@ pub fn merge_bracketed_apps_with_strategy(
                 && is_visible_protected(a)
         });
         let needs_mask = same.is_none_or(|j| {
+            // The copy may contain the previous tab. Keep its solid mask in
+            // front when the new tab only requests Blur on the same rectangle.
+            if mode(&post[j]) == Some(RedactionMode::Blur)
+                && matches!(
+                    mode(target),
+                    Some(RedactionMode::Cover | RedactionMode::Hide)
+                )
+            {
+                return true;
+            }
             post[..j].iter().any(|above| {
                 let a = above.rect;
                 let b = target.rect;
@@ -211,19 +222,9 @@ pub(super) fn merge_heartbeat_paired_apps(
 ) -> (Vec<DetectedApp>, Vec<DetectedApp>) {
     let mut union_pre = last_paired.0.clone();
     for app in latest {
-        let already_same_in_post = last_paired.1.iter().any(|p| {
-            p.hwnd == app.hwnd
-                && p.rect == app.rect
-                && p.is_minimized == app.is_minimized
-                && p.window_title == app.window_title
-        });
-        let already_same_in_pre = union_pre.iter().any(|p| {
-            p.hwnd == app.hwnd
-                && p.rect == app.rect
-                && p.is_minimized == app.is_minimized
-                && p.window_title == app.window_title
-        });
-        if !already_same_in_post && !already_same_in_pre {
+        // HWND, bounds and title can survive a PID or identity change.
+        // Include changes to transparency and resolved UWP identity too.
+        if !last_paired.1.contains(&app) && !union_pre.contains(&app) {
             union_pre.push(app);
         }
     }
@@ -286,7 +287,9 @@ pub fn redact_raw_bgra_frame(
                     p.hwnd == window.hwnd
                         && p.pid == window.pid
                         && p.process_name == window.process_name
+                        && p.display_name == window.display_name
                         && p.window_title == window.window_title
+                        && p.is_minimized == window.is_minimized
                 }) {
                     crate::models::auto_register_new_apps(
                         &mut one_shot_rules,
@@ -401,7 +404,7 @@ pub fn redact_raw_bgra_frame(
                 rect: scaled,
             });
             // Only truly opaque unprotected windows may occlude protected windows beneath them;
-            // semi-transparent overlays (`alpha < 240`) must NOT punch unredacted holes!
+            // semi-transparent overlays must NOT punch unredacted holes!
             if !app.is_semi_transparent {
                 upper_occluders.push(scaled);
             }
@@ -453,6 +456,7 @@ pub fn redact_raw_bgra_frame(
                         }) {
                             composite_window_into_clip_bgra(
                                 lower.hwnd,
+                                effective_apps[lower.z_index].pid,
                                 lower.rect,
                                 vrect,
                                 &mut frame.bgra,

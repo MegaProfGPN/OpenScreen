@@ -1016,3 +1016,12 @@ fn test_strict_taskbar_match_ignores_title_heuristics_and_browser_titles_do_not_
         &[kos_app, chrome_app]
     ));
 }
+
+#[test]
+fn only_fully_opaque_layers_can_occlude() {
+    assert_eq!(layered_alpha(0), LayerOpacity::Invisible);
+    for alpha in 1..=254 {
+        assert_eq!(layered_alpha(alpha), LayerOpacity::Partial);
+    }
+    assert_eq!(layered_alpha(255), LayerOpacity::Opaque);
+}

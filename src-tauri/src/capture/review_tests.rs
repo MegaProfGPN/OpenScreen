@@ -356,3 +356,249 @@ fn shortcut_state_is_independent_and_serializes_to_frontend_names() {
     assert_eq!(json["panicShortcutRegistered"], false);
     assert_eq!(json["bypassShortcutRegistered"], true);
 }
+
+#[test]
+fn denied_browser_stays_hidden_even_with_a_matching_tab() {
+    let browser = app(1, "chrome.exe", "Notes - Google Chrome");
+    let mut grant = ProtectionRule::from_detected_app(&browser, RedactionMode::Hide);
+    grant.allowlisted = true;
+    let tab = ProtectionRule {
+        category: RuleCategory::Tab,
+        match_process: None,
+        match_title_contains: Some("notes".into()),
+        mode: RedactionMode::Blur,
+        enabled: true,
+        allowlisted: false,
+        ..grant.clone()
+    };
+    let resolve = |rules: &[ProtectionRule], strategy| {
+        resolve_effective_redaction_mode(&browser, rules, strategy, true)
+    };
+    assert_eq!(
+        resolve(std::slice::from_ref(&tab), ProtectionStrategy::Allowlist),
+        Some(RedactionMode::Hide)
+    );
+    assert_eq!(
+        resolve(std::slice::from_ref(&tab), ProtectionStrategy::Blacklist),
+        Some(RedactionMode::Blur)
+    );
+    assert_eq!(
+        resolve(&[tab, grant], ProtectionStrategy::Allowlist),
+        Some(RedactionMode::Blur)
+    );
+}
+
+#[test]
+fn unknown_process_is_hidden_without_persisting_a_shared_rule() {
+    let unknown = app(1, "UNKNOWN.EXE", "Private");
+    let stale = ProtectionRule {
+        allowlisted: true,
+        ..ProtectionRule::from_detected_app(&unknown, RedactionMode::Blur)
+    };
+    let apps = [unknown];
+    let mut rules = vec![];
+    auto_register_new_apps(&mut rules, &apps, ProtectionStrategy::Blacklist);
+    assert!(rules.is_empty());
+    assert_eq!(
+        resolve_effective_redaction_mode(&apps[0], &rules, ProtectionStrategy::Blacklist, true),
+        Some(RedactionMode::Hide)
+    );
+    assert_eq!(
+        resolve_effective_redaction_mode(&apps[0], &[stale], ProtectionStrategy::Allowlist, true),
+        Some(RedactionMode::Hide)
+    );
+    let frame = render(&apps, &apps, &rules, true).expect("stable frame");
+    check_private_pixels(Some(frame));
+}
+
+#[test]
+fn nearly_opaque_overlay_must_not_cancel_a_cover() {
+    use crate::win32_apps::{layered_alpha, LayerOpacity};
+    let mut public = app(1, "public.exe", "Public");
+    public.is_semi_transparent = layered_alpha(254) == LayerOpacity::Partial;
+    let private = app(2, "private.exe", "Private");
+    let mut visible = ProtectionRule::from_detected_app(&public, RedactionMode::Hide);
+    visible.enabled = false;
+    let rules = [
+        visible,
+        ProtectionRule::from_detected_app(&private, RedactionMode::Cover),
+    ];
+    let apps = [public, private];
+    let frame = render(&apps, &apps, &rules, true).expect("stable frame");
+    assert_eq!(frame.masked_regions, 1);
+    check_private_pixels(Some(frame));
+}
+
+#[test]
+fn heartbeat_retains_a_changed_identity_at_the_same_coordinates() {
+    let old = app(1, "public.exe", "Notes");
+    let mut current = app(1, "private.exe", "Notes");
+    current.pid = 42;
+    let (pre, post) = super::pipeline::merge_heartbeat_paired_apps(
+        &(vec![old.clone()], vec![old.clone()]),
+        vec![current.clone(), current.clone()],
+    );
+    assert_eq!(post, vec![old]);
+    assert_eq!(pre.iter().filter(|p| **p == current).count(), 1);
+    let detected = crate::state::capture_identities(&pre, &post);
+    let mut rules = vec![];
+    auto_register_new_apps(&mut rules, &detected, ProtectionStrategy::Blacklist);
+    assert_eq!(
+        resolve_effective_redaction_mode(&current, &rules, ProtectionStrategy::Blacklist, true),
+        Some(RedactionMode::Hide)
+    );
+}
+
+#[test]
+fn show_only_does_not_grant_an_executable_prefix() {
+    let editor = app(1, "Code.exe", "Editor");
+    let mut grant = ProtectionRule::from_detected_app(&editor, RedactionMode::Hide);
+    grant.allowlisted = true;
+    assert!(grant.matches_allowlisted_app(&editor));
+    for name in [
+        "Code-private.exe",
+        "Code.alpha.exe",
+        "Code_test.exe",
+        "Code demo.exe",
+    ] {
+        assert!(
+            !grant.matches_allowlisted_app(&app(2, name, "Other")),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn explicit_aliases_still_work_for_show_only() {
+    for (name, alias) in [
+        ("Zoom.exe", "CptHost.exe"),
+        ("WhatsApp.exe", "WhatsApp.Root.exe"),
+    ] {
+        let mut grant =
+            ProtectionRule::from_detected_app(&app(1, name, "Chat"), RedactionMode::Hide);
+        grant.allowlisted = true;
+        assert!(grant.matches_allowlisted_app(&app(2, alias, "Chat")));
+    }
+}
+
+#[test]
+fn tab_switch_must_not_downgrade_cover_to_blur_during_copy() {
+    let before = app(1, "chrome.exe", "Private - Google Chrome");
+    let after = app(1, "chrome.exe", "Public - Google Chrome");
+    let cover = ProtectionRule {
+        category: RuleCategory::Tab,
+        match_process: None,
+        match_title_contains: Some("private".into()),
+        ..ProtectionRule::from_detected_app(&before, RedactionMode::Cover)
+    };
+    let blur = ProtectionRule::from_detected_app(&after, RedactionMode::Blur);
+    let rules = [cover, blur];
+    let pre = [before];
+    let post = [after];
+    for (a, b) in [(&pre, &post), (&post, &pre)] {
+        for live in [false, true] {
+            let frame = render(a, b, &rules, live).expect("a masked frame");
+            // Solid Cover must remove even a uniform source that Blur leaves unchanged.
+            assert_eq!(&frame.bgra[..4], &[0, 0, 0, 255]);
+            check_private_pixels(Some(frame));
+        }
+    }
+}
+
+#[test]
+fn opted_out_prefix_does_not_exempt_a_new_application() {
+    let editor = app(1, "Code.exe", "Editor");
+    let private = app(2, "Code-private.exe", "Other");
+    let mut opt_out = ProtectionRule::from_detected_app(&editor, RedactionMode::Hide);
+    opt_out.enabled = false;
+    let mut rules = vec![opt_out];
+    let apps = [editor, private];
+    assert!(auto_register_new_apps(
+        &mut rules,
+        &apps,
+        ProtectionStrategy::Blacklist
+    ));
+    assert!(!auto_register_new_apps(
+        &mut rules,
+        &apps,
+        ProtectionStrategy::Blacklist
+    ));
+    assert_eq!(rules.len(), 2);
+    assert_eq!(
+        resolve_effective_redaction_mode(&apps[0], &rules, ProtectionStrategy::Blacklist, true),
+        None
+    );
+    assert_eq!(
+        resolve_effective_redaction_mode(&apps[1], &rules, ProtectionStrategy::Blacklist, true),
+        Some(RedactionMode::Hide)
+    );
+}
+
+#[test]
+fn freeze_uwp_identity_resolution_at_same_hwnd_must_still_protect() {
+    // Reproduces N1: ApplicationFrameHost window was minimized & unresolved in `pre`
+    // (display_name = "ApplicationFrameHost"), then restores & resolves to "Calculator" in `post`
+    // with the exact same (hwnd, pid, process_name, window_title).
+    let mut unresolved = app(1, "ApplicationFrameHost.exe", "Calculator");
+    unresolved.display_name = "ApplicationFrameHost".into();
+    unresolved.is_minimized = true;
+    let resolved = app(1, "ApplicationFrameHost.exe", "Calculator");
+    assert_eq!(resolved.display_name, "Calculator");
+
+    let mut rules = vec![];
+    auto_register_new_apps(
+        &mut rules,
+        std::slice::from_ref(&unresolved),
+        ProtectionStrategy::Blacklist,
+    );
+    assert!(rules.is_empty());
+    let out = render(&[unresolved], &[resolved], &rules, false).expect("freeze frame");
+    assert!(out.masked_regions >= 1);
+    check_private_pixels(Some(out));
+}
+
+#[test]
+fn mid_capture_mode_transition_and_pid_reuse_mark_transition() {
+    // Reproduces N2: same HWND + rect switching from Blur to Hide mid-capture must flag
+    // `protected_transitioned = true`, and a new PID reusing the same HWND must flag appearance.
+    let before = app(1, "chrome.exe", "BlurTab - Google Chrome");
+    let after = app(1, "chrome.exe", "HideTab - Google Chrome");
+    let blur_tab = ProtectionRule {
+        category: RuleCategory::Tab,
+        match_process: None,
+        match_title_contains: Some("blurtab".into()),
+        ..ProtectionRule::from_detected_app(&before, RedactionMode::Blur)
+    };
+    let hide_tab = ProtectionRule {
+        category: RuleCategory::Tab,
+        match_process: None,
+        match_title_contains: Some("hidetab".into()),
+        ..ProtectionRule::from_detected_app(&after, RedactionMode::Hide)
+    };
+    let rules = [blur_tab, hide_tab];
+    let bracketed = merge_bracketed_apps_with_strategy(
+        std::slice::from_ref(&before),
+        std::slice::from_ref(&after),
+        &rules,
+        ProtectionStrategy::Blacklist,
+        true,
+    );
+    assert!(
+        bracketed.protected_transitioned,
+        "Blur -> Hide transition must mark protected_transitioned"
+    );
+
+    let mut reused = after.clone();
+    reused.pid = 999;
+    let bracketed_pid = merge_bracketed_apps_with_strategy(
+        std::slice::from_ref(&before),
+        std::slice::from_ref(&reused),
+        &rules,
+        ProtectionStrategy::Blacklist,
+        true,
+    );
+    assert!(
+        bracketed_pid.protected_appeared_mid_capture,
+        "PID reuse at same HWND must flag protected_appeared_mid_capture"
+    );
+}

@@ -5,6 +5,7 @@ import type { CoverStyle } from "@/types/openscreen";
 
 interface StudioFooterProps {
   footerText: string;
+  persistError?: string | null;
   hideNotifications: boolean;
   coverStyle: CoverStyle;
   safeScreenOpen: boolean;
@@ -15,6 +16,7 @@ interface StudioFooterProps {
 
 export function StudioFooter({
   footerText,
+  persistError,
   hideNotifications,
   coverStyle,
   safeScreenOpen,
@@ -24,7 +26,18 @@ export function StudioFooter({
 }: StudioFooterProps) {
   return (
     <footer className="flex h-[38px] shrink-0 items-center justify-between gap-3 border-t border-border bg-background px-5 text-xs text-muted-foreground">
-      <span className="truncate">{footerText}</span>
+      {persistError ? (
+        <span
+          role="alert"
+          title={`Settings could not be saved to disk: ${persistError}`}
+          className="inline-flex min-w-0 items-center gap-1.5 truncate text-destructive-soft-foreground"
+        >
+          <TablerIcon name="alert" size={13} className="shrink-0" />
+          <span className="truncate">Settings not saved: {persistError}</span>
+        </span>
+      ) : (
+        <span className="truncate">{footerText}</span>
+      )}
       <div className="flex shrink-0 items-center gap-1.5">
         <button
           type="button"

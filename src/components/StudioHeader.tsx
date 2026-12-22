@@ -110,7 +110,7 @@ export function StudioHeader({
             type="button"
             onClick={onClose}
             aria-label="Hide OpenScreen to tray"
-            title="Hide to System Tray (Pass-Through Screen 1 — keeps Discord stream live)"
+            title="Hide to System Tray (keeps current protection mode active)"
             className="flex size-7 items-center justify-center rounded-[7px] text-secondary-foreground transition-colors duration-fast hover:bg-destructive-soft hover:text-destructive-soft-foreground"
           >
             <TablerIcon name="close" size={14} stroke={2} />

@@ -7,7 +7,7 @@ use crate::persistence::{default_freeze_shortcut, PersistedSettings};
 use crate::redactor::CleanBackground;
 use crate::safe_screen_window::SafeScreenHandle;
 use crate::win32_apps;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -97,26 +97,13 @@ pub struct AppState {
     pub publish_lock: Mutex<()>,
     pub fps_tracker: Arc<Mutex<FpsTracker>>,
     pub last_latency_ms: Arc<Mutex<f32>>,
+    pub last_persist_error: Mutex<Option<String>>,
     pub quitting: AtomicBool,
-}
-
-/// Switches OpenScreen into Pass-Through mode when hidden to the System Tray:
-/// turns off all redaction, blackout, and freeze while keeping `OpenScreen Safe Screen`
-/// alive so Discord / OBS continues streaming plain Screen 1 without disconnecting.
-pub(crate) fn enter_pass_through_mode(state: &AppState) {
-    *lock_safe(&state.live) = false;
-    *lock_safe(&state.panic_blackout) = false;
-    {
-        let _freeze_guard = lock_safe(&state.freeze_transition_lock);
-        *lock_safe(&state.screen_frozen) = false;
-        *lock_safe(&state.frozen_state) = None;
-    }
-    lock_safe(&state.fps_tracker).smoothed_fps = 0.0;
-    state.invalidate_frame_caches();
 }
 
 /// Resumes live privacy protection when the user reopens OpenScreen from the System Tray.
 pub(crate) fn resume_from_tray(state: &AppState) {
+    let _pub_guard = lock_safe(&state.publish_lock);
     *lock_safe(&state.live) = true;
     state.invalidate_clean_background();
     state.invalidate_frame_caches();
@@ -219,6 +206,7 @@ impl Default for AppState {
             publish_lock: Mutex::new(()),
             fps_tracker: Arc::new(Mutex::new(FpsTracker::default())),
             last_latency_ms: Arc::new(Mutex::new(0.0)),
+            last_persist_error: Mutex::new(None),
             quitting: AtomicBool::new(false),
         }
     }
@@ -231,13 +219,10 @@ pub(crate) fn settings_file_path(app: &AppHandle) -> Option<PathBuf> {
         .map(|dir| dir.join("settings.json"))
 }
 
-pub(crate) fn persist_current_settings(app: &AppHandle, state: &AppState) {
-    let Some(path) = settings_file_path(app) else {
-        return;
-    };
+pub(crate) fn persist_settings_to_path(state: &AppState, path: &Path) -> Result<(), String> {
     // Acquire the persistence save lock BEFORE snapshotting AppState so concurrent writers
     // can never flush an older snapshot over a newer one.
-    let _ = crate::persistence::save_settings_with_lock(&path, || PersistedSettings {
+    let res = crate::persistence::save_settings_with_lock(path, || PersistedSettings {
         capture_bypass_enabled: *lock_safe(&state.capture_bypass_enabled),
         always_on_top: *lock_safe(&state.always_on_top),
         freeze_enabled: *lock_safe(&state.freeze_enabled),
@@ -247,6 +232,33 @@ pub(crate) fn persist_current_settings(app: &AppHandle, state: &AppState) {
         hide_notifications: *lock_safe(&state.hide_notifications),
         rules: lock_safe(&state.rules).clone(),
     });
+    match &res {
+        Ok(()) => {
+            *lock_safe(&state.last_persist_error) = None;
+        }
+        Err(err) => {
+            eprintln!(
+                "[OpenScreen] Failed to save settings at {}: {err}",
+                path.display()
+            );
+            *lock_safe(&state.last_persist_error) = Some(err.clone());
+        }
+    }
+    res
+}
+
+pub(crate) fn persist_current_settings(app: &AppHandle, state: &AppState) {
+    let Some(path) = settings_file_path(app) else {
+        *lock_safe(&state.last_persist_error) =
+            Some("Could not resolve OpenScreen settings directory".into());
+        let _ = app.emit("openscreen://state-changed", ());
+        return;
+    };
+    let had_err = lock_safe(&state.last_persist_error).is_some();
+    let res = persist_settings_to_path(state, &path);
+    if res.is_err() || had_err {
+        let _ = app.emit("openscreen://state-changed", ());
+    }
 }
 
 /// Returns `true` whenever the OpenScreen control window (and its taskbar icon) should be
@@ -286,6 +298,17 @@ pub(crate) fn apply_bypass_to_main(app: &AppHandle, enabled: bool) -> Result<(),
         }
     }
     Ok(())
+}
+
+pub(crate) fn capture_identities(pre: &[DetectedApp], post: &[DetectedApp]) -> Vec<DetectedApp> {
+    // Deduplicating by HWND alone discards new process and hosted-app identities.
+    let mut union = post.to_vec();
+    for p in pre {
+        if !union.contains(p) {
+            union.push(p.clone());
+        }
+    }
+    union
 }
 
 /// Auto-enables protection for any newly opened app during multitasking (when in `Blacklist`
@@ -340,6 +363,7 @@ pub(crate) fn build_snapshot_with_detected(
     let hide_notifications = *lock_safe(&state.hide_notifications);
     let rules = lock_safe(&state.rules).clone();
     let latency_ms = *lock_safe(&state.last_latency_ms);
+    let persist_error = lock_safe(&state.last_persist_error).clone();
     let safe_screen_open = state.safe_screen.is_open();
     let safe_screen_minimized = state.safe_screen.is_minimized();
     let safe_screen_renderer = state.safe_screen.renderer_name();
@@ -372,6 +396,7 @@ pub(crate) fn build_snapshot_with_detected(
         safe_screen_renderer,
         fps,
         latency_ms,
+        persist_error,
         rules,
         detected_apps: detected,
     }
@@ -486,15 +511,7 @@ pub(crate) fn render_native_safe_screen_frame(
     let started = raw_desktop.work_started;
 
     let detected = if let Some((ref pre, ref post)) = raw_desktop.paired_apps {
-        // Union of pre + post (deduped by hwnd) ensures transient windows present in `pre`
-        // that close before `post` are still auto-protected before redacting this frame.
-        let mut union = post.clone();
-        for p in pre {
-            if !union.iter().any(|u| u.hwnd == p.hwnd) {
-                union.push(p.clone());
-            }
-        }
-        union
+        capture_identities(pre, post)
     } else {
         win32_apps::enumerate_detected_apps(std::process::id())
     };

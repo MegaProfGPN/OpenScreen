@@ -1,0 +1,11 @@
+OpenScreen Review — panduan pemakai
+
+Buka root OpenScreen di Antigravity. Cari `.agents/skills/openscreen-review/SKILL.md`.
+File `readme.skill` ini adalah panduan manusia. Definisi skill berada di `SKILL.md`.
+MCP lokal tidak diperlukan untuk mengaudit source. Jangan menyalin `bridge.token` ke chat.
+
+Untuk audit cepat (tanpa mengubah file), kirim:
+Gunakan skill openscreen-review dalam mode AUDIT SAJA. Tinjau perubahan dari input sampai piksel, jalankan tes yang ada dan laporkan bukti serta risiko tanpa mengubah file.
+
+Jika skill belum muncul, minta agent membaca `.agents/skills/openscreen-review/SKILL.md` secara langsung.
+Baca `architecture.md` untuk alur data, `test-plan.md` untuk kontrol regresi, `audit.md` untuk temuan dan rating teknis, serta `roadmap.md` untuk prioritas pengembangan.

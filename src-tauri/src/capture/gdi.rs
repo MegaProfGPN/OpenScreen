@@ -232,6 +232,54 @@ struct CachedOccludedWindow {
 }
 
 #[cfg(windows)]
+impl CachedOccludedWindow {
+    fn lookup(&mut self, tw: i32, th: i32) -> (Option<std::sync::Arc<Vec<u8>>>, bool) {
+        use std::sync::Arc;
+        let stale = self.width != tw
+            || self.height != th
+            || self.captured_at.elapsed() >= Duration::from_millis(250);
+        let spawn = stale && !self.refreshing;
+        if spawn {
+            self.refreshing = true;
+        }
+        let pix = (!stale && !self.bgra.is_empty()).then(|| Arc::clone(&self.bgra));
+        (pix, spawn)
+    }
+
+    fn failed_refresh(&mut self, width: i32, height: i32) {
+        // Back off on repeated failures without extending the lifetime of old pixels.
+        self.bgra = std::sync::Arc::new(Vec::new());
+        self.width = width;
+        self.height = height;
+        self.captured_at = Instant::now();
+        self.refreshing = false;
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn expired_lower_window_pixels_are_not_replayed_while_refreshing() {
+    let mut entry = CachedOccludedWindow {
+        width: 1,
+        height: 1,
+        bgra: std::sync::Arc::new(vec![251, 3, 249, 255]),
+        captured_at: Instant::now() - Duration::from_secs(2),
+        refreshing: false,
+    };
+    let (pixels, spawn) = entry.lookup(1, 1);
+    assert!(spawn);
+    assert!(pixels.is_none());
+    assert_eq!(entry.lookup(1, 1), (None, false));
+    entry.failed_refresh(1, 1);
+    assert!(entry.bgra.is_empty());
+    assert_eq!(entry.lookup(1, 1), (None, false));
+    entry.bgra = std::sync::Arc::new(vec![0, 0, 0, 255]);
+    entry.captured_at = Instant::now();
+    assert!(entry.lookup(1, 1).0.is_some());
+    assert_eq!(entry.lookup(2, 1), (None, true));
+}
+
+#[cfg(windows)]
 fn capture_occluded_window_bgra(hwnd_raw: isize, tw: i32, th: i32) -> Option<Vec<u8>> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -372,6 +420,7 @@ fn capture_occluded_window_bgra(hwnd_raw: isize, tw: i32, th: i32) -> Option<Vec
 #[cfg(windows)]
 pub(super) fn composite_window_into_clip_bgra(
     hwnd_raw: isize,
+    pid: u32,
     win_scaled_rect: WindowRect,
     clip_rect: WindowRect,
     dst_bgra: &mut [u8],
@@ -394,7 +443,9 @@ pub(super) fn composite_window_into_clip_bgra(
         return;
     }
 
-    static CACHE: OnceLock<Mutex<HashMap<isize, CachedOccludedWindow>>> = OnceLock::new();
+    type WindowCache = HashMap<(isize, u32), CachedOccludedWindow>;
+    static CACHE: OnceLock<Mutex<WindowCache>> = OnceLock::new();
+    let key = (hwnd_raw, pid);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let tw = win_scaled_rect.width;
     let th = win_scaled_rect.height;
@@ -405,22 +456,11 @@ pub(super) fn composite_window_into_clip_bgra(
             let now = Instant::now();
             map.retain(|_, v| now.duration_since(v.captured_at) < Duration::from_secs(5));
         }
-        match map.get_mut(&hwnd_raw) {
-            Some(entry) => {
-                let stale = entry.width != tw
-                    || entry.height != th
-                    || entry.captured_at.elapsed() >= Duration::from_millis(250);
-                let spawn = stale && !entry.refreshing;
-                if spawn {
-                    entry.refreshing = true;
-                }
-                let pix = (entry.width == tw && entry.height == th && !entry.bgra.is_empty())
-                    .then(|| Arc::clone(&entry.bgra));
-                (pix, spawn)
-            }
+        match map.get_mut(&key) {
+            Some(entry) => entry.lookup(tw, th),
             None => {
                 map.insert(
-                    hwnd_raw,
+                    key,
                     CachedOccludedWindow {
                         width: 0,
                         height: 0,
@@ -442,7 +482,7 @@ pub(super) fn composite_window_into_clip_bgra(
             let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(bgra) = captured {
                 map.insert(
-                    hwnd_raw,
+                    key,
                     CachedOccludedWindow {
                         width: tw,
                         height: th,
@@ -451,9 +491,8 @@ pub(super) fn composite_window_into_clip_bgra(
                         refreshing: false,
                     },
                 );
-            } else if let Some(entry) = map.get_mut(&hwnd_raw) {
-                entry.captured_at = Instant::now();
-                entry.refreshing = false;
+            } else if let Some(entry) = map.get_mut(&key) {
+                entry.failed_refresh(tw, th);
             }
         });
     }
@@ -479,6 +518,7 @@ pub(super) fn composite_window_into_clip_bgra(
 #[cfg(not(windows))]
 pub(super) fn composite_window_into_clip_bgra(
     _hwnd_raw: isize,
+    _pid: u32,
     _win_scaled_rect: WindowRect,
     _clip_rect: WindowRect,
     _dst_bgra: &mut [u8],

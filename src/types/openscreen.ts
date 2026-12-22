@@ -59,6 +59,7 @@ export interface EngineSnapshot {
   safeScreenRenderer?: string;
   fps: number;
   latencyMs: number;
+  persistError?: string | null;
   rules: ProtectionRule[];
   detectedApps: DetectedApp[];
 }

@@ -1,6 +1,23 @@
 use crate::models::{DetectedApp, WindowRect};
 use thiserror::Error;
 
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LayerOpacity {
+    Invisible,
+    Partial,
+    Opaque,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn layered_alpha(alpha: u8) -> LayerOpacity {
+    match alpha {
+        0 => LayerOpacity::Invisible,
+        255 => LayerOpacity::Opaque,
+        _ => LayerOpacity::Partial,
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum Win32Error {
     #[error("Failed to set window display affinity on HWND {0}")]
@@ -212,7 +229,7 @@ pub fn should_include_untitled_startup_window(
         return false;
     }
     let lower = process_name.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower == "unknown.exe" {
+    if lower.is_empty() {
         return false;
     }
     !matches!(

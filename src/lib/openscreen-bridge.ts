@@ -392,8 +392,13 @@ export function showLiveRuleStatus(
 }
 
 export function isUnresolvedHost(app: DetectedApp): boolean {
-  return app.processName.toLowerCase() === "applicationframehost.exe" &&
-    app.displayName.toLowerCase() === "applicationframehost";
+  const process = app.processName.trim().toLowerCase();
+  return (
+    process === "unknown.exe" ||
+    process === "" ||
+    (process === "applicationframehost.exe" &&
+      app.displayName.toLowerCase() === "applicationframehost")
+  );
 }
 
 export function normalizeTitle(title: string): string {
@@ -748,16 +753,25 @@ function matchesRuleIdentityBackend(app: DetectedApp, r: ProtectionRule): boolea
     return pMatch && tMatch;
   }
   if (pMatch !== null) return pMatch;
-  if (tMatch !== null) return tMatch;
+  if (tMatch !== null) {
+    return (
+      tMatch &&
+      (r.category !== "app" || browser || procLower === "applicationframehost.exe")
+    );
+  }
   return false;
 }
 
 function canGrantVisibility(app: DetectedApp, rule: ProtectionRule): boolean {
   const proc = app.processName.trim().toLowerCase();
-  if (isBrowserApp(app)) return rule.matchProcess === proc.replace(/\.exe$/, "");
-  if (proc !== "applicationframehost.exe") return true;
-  return !isUnresolvedHost(app) &&
-    rule.matchTitleContains === normalizeTitle(app.displayName).toLowerCase();
+  if (proc !== "applicationframehost.exe") {
+    const stem = proc.replace(/\.exe$/, "").replace(/\.root$/, "");
+    return rule.matchProcess === (stem === "cpthost" ? "zoom" : stem);
+  }
+  return (
+    !isUnresolvedHost(app) &&
+    rule.matchTitleContains === normalizeTitle(app.displayName).toLowerCase()
+  );
 }
 
 /**
@@ -773,6 +787,18 @@ export function resolveEffectiveAudienceModeForApp(
     return null;
   }
   if (isUnresolvedHost(app)) return "hide";
+  // A tab rule can redact an allowed browser, never weaken Show only.
+  if (strategy === "allowlist") {
+    const allowed = rules.some(
+      (r) =>
+        Boolean(r.allowlisted) &&
+        r.category === "app" &&
+        canGrantVisibility(app, r) &&
+        matchesRuleIdentityBackend(app, r)
+    );
+    if (!allowed) return "hide";
+  }
+
   const tabRule = rules.find(
     (r) =>
       r.enabled &&
@@ -783,16 +809,7 @@ export function resolveEffectiveAudienceModeForApp(
     return tabRule.mode;
   }
 
-  if (strategy === "allowlist") {
-    const allowed = rules.some(
-      (r) =>
-        Boolean(r.allowlisted) &&
-        r.category === "app" &&
-        canGrantVisibility(app, r) &&
-        matchesRuleIdentityBackend(app, r)
-    );
-    return allowed ? null : "hide";
-  }
+  if (strategy === "allowlist") return null;
 
   const appRule = rules.find(
     (r) =>
@@ -809,7 +826,6 @@ export function findAllMatchingRulesForApp(
   isAllowlist = false
 ): ProtectionRule[] {
   const procLower = app.processName.trim().toLowerCase();
-  const titleLower = normalizeTitle(app.windowTitle).toLowerCase();
   const browser = isBrowserApp(app);
 
   if (isUnresolvedHost(app)) return [];
@@ -817,31 +833,17 @@ export function findAllMatchingRulesForApp(
   for (let index = 0; index < rules.length; index += 1) {
     const r = rules[index];
     if (r.category !== "app") continue;
-    if (isAllowlist && !canGrantVisibility(app, r)) continue;
-    const procKw = r.matchProcess?.trim().toLowerCase() || "";
-    const titleKw = normalizeTitle(r.matchTitleContains ?? "").toLowerCase();
-    const pMatch = procKw ? processMatchesKeyword(procLower, procKw) : null;
-    // Prevent web-tab title matches (e.g. WhatsApp Web / Discord Web / Zoom Web) from
-    // hijacking a browser's own app row in the UI.
-    if (browser && pMatch !== true) continue;
-
-    const tMatch = titleKw ? titleLower.includes(titleKw) : null;
-
-    let matched = false;
-    if (pMatch !== null && tMatch !== null) {
-      if (r.matchAny) {
-        const allowTitleFallback =
-          procLower === "applicationframehost.exe" || browser;
-        matched = pMatch || (allowTitleFallback && tMatch);
-      } else {
-        matched = pMatch && tMatch;
-      }
-    } else if (pMatch !== null) {
-      matched = pMatch;
-    } else if (tMatch !== null) {
-      matched = tMatch;
+    if (
+      (isAllowlist || (!r.enabled && procLower !== "applicationframehost.exe")) &&
+      !canGrantVisibility(app, r)
+    ) {
+      continue;
     }
-    if (matched) {
+    const procKw = r.matchProcess?.trim().toLowerCase() || "";
+    const pMatch = Boolean(procKw) && processMatchesKeyword(procLower, procKw);
+    // A browser row controls the browser, not another app's title fallback.
+    if (browser && !pMatch) continue;
+    if (matchesRuleIdentityBackend(app, r)) {
       scored.push({ rule: r, pMatch: pMatch === true, index });
     }
   }

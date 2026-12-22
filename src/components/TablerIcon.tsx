@@ -1,5 +1,6 @@
 import {
   IconAdjustmentsHorizontal,
+  IconAlertTriangle,
   IconAppWindow,
   IconBellOff,
   IconBlur,
@@ -99,6 +100,8 @@ export function TablerIcon({
       return <IconChevronDown {...props} />;
     case "adjustments":
       return <IconAdjustmentsHorizontal {...props} />;
+    case "alert":
+      return <IconAlertTriangle {...props} />;
     case "plug":
       return <IconPlugConnected {...props} />;
     case "check":
