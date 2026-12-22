@@ -573,15 +573,19 @@ fn capture_occluded_window_bgra(hwnd_raw: isize, tw: i32, th: i32) -> Option<Vec
     }
 }
 
+pub(super) struct OccludedWindowRef<'a> {
+    pub(super) hwnd: isize,
+    pub(super) pid: u32,
+    pub(super) title: &'a str,
+}
+
 /// Non-blocking async-cached version of occluded lower-window compositing (`Hide` mode).
 /// NEVER runs synchronous `PrintWindow(PW_RENDERFULLCONTENT)` on the 120 FPS hot path (which
 /// stalls Windows DWM & underlying apps down to ~30 FPS!). Instead, blits cached BGRA pixels
 /// in <0.05ms and refreshes each occluded HWND asynchronously at most once every 250ms.
 #[cfg(windows)]
 pub(super) fn composite_window_into_clip_bgra(
-    hwnd_raw: isize,
-    pid: u32,
-    expected_title: &str,
+    win: OccludedWindowRef<'_>,
     win_scaled_rect: WindowRect,
     clip_rect: WindowRect,
     dst_bgra: &mut [u8],
@@ -590,6 +594,10 @@ pub(super) fn composite_window_into_clip_bgra(
 ) {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
+
+    let hwnd_raw = win.hwnd;
+    let pid = win.pid;
+    let expected_title = win.title;
 
     let ix0 = win_scaled_rect.x.max(clip_rect.x).max(0);
     let iy0 = win_scaled_rect.y.max(clip_rect.y).max(0);
@@ -690,9 +698,7 @@ pub(super) fn composite_window_into_clip_bgra(
 
 #[cfg(not(windows))]
 pub(super) fn composite_window_into_clip_bgra(
-    _hwnd_raw: isize,
-    _pid: u32,
-    _expected_title: &str,
+    _win: OccludedWindowRef<'_>,
     _win_scaled_rect: WindowRect,
     _clip_rect: WindowRect,
     _dst_bgra: &mut [u8],

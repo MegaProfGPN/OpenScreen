@@ -822,7 +822,7 @@ mod tests {
 
         // Oversized stdio line followed by a valid JSON-RPC ping on the next line
         let mut stdio_input = Vec::new();
-        stdio_input.extend_from_slice(&vec![b'a'; 80]);
+        stdio_input.extend_from_slice(&[b'a'; 80]);
         stdio_input.push(b'\n');
         stdio_input.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
         stdio_input.push(b'\n');

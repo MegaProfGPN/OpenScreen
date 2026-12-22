@@ -1,6 +1,6 @@
 use super::cursor::overlay_live_cursor_bgra;
 use super::encode::encode_pixels_to_preview_scaled;
-use super::gdi::composite_window_into_clip_bgra;
+use super::gdi::{composite_window_into_clip_bgra, OccludedWindowRef};
 use super::taskbar::compact_taskbar_icons;
 use super::{
     capture_primary_desktop_bgra, downsample_bgra_to_bgra, scale_rect, FrozenState, RawDesktopFrame,
@@ -455,9 +455,11 @@ pub fn redact_raw_bgra_frame(
                                 && effective_apps[entry.z_index].hwnd != u.hwnd
                         }) {
                             composite_window_into_clip_bgra(
-                                lower.hwnd,
-                                effective_apps[lower.z_index].pid,
-                                &effective_apps[lower.z_index].window_title,
+                                OccludedWindowRef {
+                                    hwnd: lower.hwnd,
+                                    pid: effective_apps[lower.z_index].pid,
+                                    title: &effective_apps[lower.z_index].window_title,
+                                },
                                 lower.rect,
                                 vrect,
                                 &mut frame.bgra,
