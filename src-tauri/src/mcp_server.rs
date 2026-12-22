@@ -117,7 +117,7 @@ pub fn tool_definitions() -> Value {
                 "description": "Enable or disable WDA_EXCLUDEFROMCAPTURE on the OpenScreen flyout so only the local user sees OpenScreen during recording or screen sharing.",
                 "annotations": {
                     "readOnlyHint": false,
-                    "destructiveHint": false,
+                    "destructiveHint": true,
                     "idempotentHint": true,
                     "openWorldHint": false
                 },
@@ -138,7 +138,7 @@ pub fn tool_definitions() -> Value {
                 "description": "Arm or disarm the Freeze Safe Screen & cursor keybind feature in Windows (when ON, pressing the custom keybind toggles frozen/live without turning this switch off).",
                 "annotations": {
                     "readOnlyHint": false,
-                    "destructiveHint": false,
+                    "destructiveHint": true,
                     "idempotentHint": true,
                     "openWorldHint": false
                 },
@@ -159,7 +159,7 @@ pub fn tool_definitions() -> Value {
                 "description": "Freeze or unfreeze the Safe Screen audience view (including the mouse cursor position) while the local user continues moving their mouse and using apps freely.",
                 "annotations": {
                     "readOnlyHint": false,
-                    "destructiveHint": false,
+                    "destructiveHint": true,
                     "idempotentHint": true,
                     "openWorldHint": false
                 },
@@ -202,7 +202,7 @@ pub fn tool_definitions() -> Value {
                 "description": "Instantly black out or uncover the Safe Screen audience feed.",
                 "annotations": {
                     "readOnlyHint": false,
-                    "destructiveHint": false,
+                    "destructiveHint": true,
                     "idempotentHint": true,
                     "openWorldHint": false
                 },
@@ -223,7 +223,7 @@ pub fn tool_definitions() -> Value {
                 "description": "Open or close the shareable 'OpenScreen Safe Screen' mirror window used for Share Window in Zoom, Discord, Google Meet, or OBS.",
                 "annotations": {
                     "readOnlyHint": false,
-                    "destructiveHint": false,
+                    "destructiveHint": true,
                     "idempotentHint": true,
                     "openWorldHint": false
                 },
@@ -244,7 +244,7 @@ pub fn tool_definitions() -> Value {
                 "description": "Start or pause the live OpenScreen privacy redaction engine.",
                 "annotations": {
                     "readOnlyHint": false,
-                    "destructiveHint": false,
+                    "destructiveHint": true,
                     "idempotentHint": true,
                     "openWorldHint": false
                 },
@@ -666,5 +666,30 @@ mod tests {
             handle_jsonrpc_with(req, |_, _| Ok(json!({}))).expect("invalid jsonrpc must respond");
         assert_eq!(resp.id, Value::Null);
         assert_eq!(resp.error.expect("error").code, -32600);
+    }
+
+    #[test]
+    fn test_privacy_control_tools_declare_destructive_hint() {
+        let defs = tool_definitions();
+        let tools = defs["tools"].as_array().expect("tools array");
+        for sensitive in [
+            "openscreen_set_app_rule",
+            "openscreen_set_capture_bypass",
+            "openscreen_set_freeze_enabled",
+            "openscreen_set_screen_freeze",
+            "openscreen_set_panic_blackout",
+            "openscreen_set_safe_screen",
+            "openscreen_set_live",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(sensitive))
+                .unwrap_or_else(|| panic!("missing tool {sensitive}"));
+            assert_eq!(
+                tool["annotations"]["destructiveHint"].as_bool(),
+                Some(true),
+                "{sensitive} can weaken or disable active privacy protection and must declare destructiveHint=true"
+            );
+        }
     }
 }

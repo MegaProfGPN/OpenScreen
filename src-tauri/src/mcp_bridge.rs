@@ -194,12 +194,8 @@ fn is_command_path(path: &str) -> bool {
 pub fn validate_bridge_auth(
     headers: &[(String, String)],
     expected_token: &str,
-    path: &str,
+    _path: &str,
 ) -> Result<(), &'static str> {
-    if is_mcp_path(path) && std::env::var("OPENSCREEN_ALLOW_UNAUTH_HTTP_MCP").as_deref() == Ok("1")
-    {
-        return Ok(());
-    }
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("x-openscreen-token")
             && constant_time_eq(v.trim().as_bytes(), expected_token.as_bytes())
@@ -1233,6 +1229,21 @@ mod tests {
                 Some(RuleCategory::App)
             ),
             None
+        );
+    }
+
+    #[test]
+    fn test_mcp_http_auth_never_bypasses_token_check_even_with_env_var() {
+        let prev = std::env::var_os("OPENSCREEN_ALLOW_UNAUTH_HTTP_MCP");
+        std::env::set_var("OPENSCREEN_ALLOW_UNAUTH_HTTP_MCP", "1");
+        let res = validate_bridge_auth(&[], "secret-test-token", "/mcp");
+        match prev {
+            Some(v) => std::env::set_var("OPENSCREEN_ALLOW_UNAUTH_HTTP_MCP", v),
+            None => std::env::remove_var("OPENSCREEN_ALLOW_UNAUTH_HTTP_MCP"),
+        }
+        assert!(
+            res.is_err(),
+            "/mcp must ALWAYS require a valid bridge token and never honor unauthenticated env bypass"
         );
     }
 }
