@@ -586,12 +586,6 @@ fn call_local_gui_bridge(payload: Value) -> Result<Value, BridgeCallError> {
 }
 
 fn locate_self_exe() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("OPENSCREEN_EXE") {
-        let p = PathBuf::from(env_path);
-        if p.exists() {
-            return Some(p);
-        }
-    }
     std::env::current_exe().ok()
 }
 
@@ -842,5 +836,23 @@ mod tests {
             .expect("second line after oversized line must still parse")
             .expect("second line must exist");
         assert_eq!(next.trim(), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+    }
+
+    #[test]
+    fn test_locate_self_exe_ignores_openscreen_exe_env_override() {
+        let decoy = std::env::temp_dir();
+        let prev = std::env::var_os("OPENSCREEN_EXE");
+        std::env::set_var("OPENSCREEN_EXE", &decoy);
+        let resolved = locate_self_exe();
+        match prev {
+            Some(v) => std::env::set_var("OPENSCREEN_EXE", v),
+            None => std::env::remove_var("OPENSCREEN_EXE"),
+        }
+        assert_ne!(
+            resolved.as_ref(),
+            Some(&decoy),
+            "openscreen_launch must never execute an arbitrary path from OPENSCREEN_EXE"
+        );
+        assert_eq!(resolved, std::env::current_exe().ok());
     }
 }

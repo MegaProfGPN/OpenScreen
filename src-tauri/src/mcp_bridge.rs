@@ -69,12 +69,34 @@ pub struct BridgeResponse {
     pub error: Option<String>,
 }
 
-pub fn bridge_token_path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
-        .unwrap_or_else(std::env::temp_dir);
+fn resolve_bridge_token_path(
+    local_app_data: Option<PathBuf>,
+    user_profile: Option<PathBuf>,
+    xdg_runtime_dir: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let base = local_app_data
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            user_profile
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join("AppData").join("Local"))
+        })
+        .or_else(|| xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()))
+        .or_else(|| {
+            home.filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(".local").join("state"))
+        })?;
     Some(base.join("com.openscreen.privacy").join("bridge.token"))
+}
+
+pub fn bridge_token_path() -> Option<PathBuf> {
+    resolve_bridge_token_path(
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::var_os("USERPROFILE").map(PathBuf::from),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
 }
 
 fn generate_bridge_token() -> String {
@@ -1374,5 +1396,54 @@ mod tests {
             &json!({"target": "unknown", "mode": "blur", "enabled": true, "match_type": "title"})
         )
         .is_ok());
+    }
+
+    #[test]
+    fn test_resolve_bridge_token_path_prefers_user_scoped_dirs_and_never_uses_shared_temp() {
+        let p1 = resolve_bridge_token_path(
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Local")),
+            Some(PathBuf::from(r"C:\Users\Alice")),
+            None,
+            None,
+        );
+        assert_eq!(
+            p1,
+            Some(
+                PathBuf::from(r"C:\Users\Alice\AppData\Local")
+                    .join("com.openscreen.privacy")
+                    .join("bridge.token")
+            )
+        );
+
+        let p2 =
+            resolve_bridge_token_path(None, Some(PathBuf::from(r"C:\Users\Alice")), None, None);
+        assert_eq!(
+            p2,
+            Some(
+                PathBuf::from(r"C:\Users\Alice")
+                    .join("AppData")
+                    .join("Local")
+                    .join("com.openscreen.privacy")
+                    .join("bridge.token")
+            )
+        );
+
+        let p3 = resolve_bridge_token_path(None, None, None, Some(PathBuf::from("/home/alice")));
+        assert_eq!(
+            p3,
+            Some(
+                PathBuf::from("/home/alice")
+                    .join(".local")
+                    .join("state")
+                    .join("com.openscreen.privacy")
+                    .join("bridge.token")
+            )
+        );
+
+        assert_eq!(
+            resolve_bridge_token_path(None, None, None, None),
+            None,
+            "must not fall back to a shared temp directory when no user-scoped path exists"
+        );
     }
 }
