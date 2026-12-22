@@ -11,6 +11,8 @@ use std::time::Duration;
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "openscreen";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_BRIDGE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STDIO_LINE_BYTES: usize = 1_048_576;
 
 #[derive(Debug, Serialize)]
 pub struct JsonRpcResponse {
@@ -470,6 +472,66 @@ impl BridgeCallError {
     }
 }
 
+fn read_stream_to_string_limited<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    reader
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "OpenScreen bridge response exceeded {max_bytes} byte limit"
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("Invalid UTF-8 from OpenScreen bridge: {e}"))
+}
+
+#[derive(Debug)]
+enum StdioReadError {
+    TooLong,
+    InvalidUtf8(String),
+    Io,
+}
+
+fn read_stdio_line_limited<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, StdioReadError> {
+    let mut buf = Vec::new();
+    let mut limited = reader.by_ref().take((max_bytes + 1) as u64);
+    let n = limited
+        .read_until(b'\n', &mut buf)
+        .map_err(|_| StdioReadError::Io)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes && !buf.ends_with(b"\n") {
+        // Drain the rest of the oversized line so subsequent JSON-RPC frames remain aligned.
+        let mut discard = Vec::new();
+        loop {
+            discard.clear();
+            let drained = reader
+                .by_ref()
+                .take(4096)
+                .read_until(b'\n', &mut discard)
+                .map_err(|_| StdioReadError::Io)?;
+            if drained == 0 || discard.ends_with(b"\n") {
+                break;
+            }
+        }
+        return Err(StdioReadError::TooLong);
+    }
+    if buf.len() > max_bytes {
+        return Err(StdioReadError::TooLong);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| StdioReadError::InvalidUtf8(e.to_string()))
+}
+
 fn call_local_gui_bridge(payload: Value) -> Result<Value, BridgeCallError> {
     let body =
         serde_json::to_string(&payload).map_err(|e| BridgeCallError::Failed(e.to_string()))?;
@@ -504,10 +566,8 @@ fn call_local_gui_bridge(payload: Value) -> Result<Value, BridgeCallError> {
         .flush()
         .map_err(|e| BridgeCallError::Failed(e.to_string()))?;
 
-    let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .map_err(|e| BridgeCallError::Failed(e.to_string()))?;
+    let raw = read_stream_to_string_limited(&mut stream, MAX_BRIDGE_RESPONSE_BYTES)
+        .map_err(BridgeCallError::Failed)?;
     let json_body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
 
     let parsed: Value = serde_json::from_str(json_body).map_err(|e| {
@@ -614,12 +674,30 @@ pub fn try_focus_existing_instance() -> bool {
 /// Runs the MCP JSON-RPC 2.0 stdio loop when invoked as `openscreen.exe --mcp`.
 pub fn run_stdio_server() {
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout();
 
-    for line_res in stdin.lock().lines() {
-        let line = match line_res {
-            Ok(l) => l,
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+    loop {
+        let line = match read_stdio_line_limited(&mut reader, MAX_STDIO_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) | Err(StdioReadError::Io) => break,
+            Err(StdioReadError::TooLong) => {
+                let err_resp = JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: Value::Null,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32600,
+                        message: "Invalid Request: JSON-RPC line exceeds 1 MiB limit".into(),
+                    }),
+                };
+                if let Ok(json_line) = serde_json::to_string(&err_resp) {
+                    let _ = writeln!(stdout, "{json_line}");
+                    let _ = stdout.flush();
+                }
+                continue;
+            }
+            Err(StdioReadError::InvalidUtf8(err)) => {
                 let err_resp = JsonRpcResponse {
                     jsonrpc: "2.0",
                     id: Value::Null,
@@ -635,7 +713,6 @@ pub fn run_stdio_server() {
                 }
                 continue;
             }
-            Err(_) => break,
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -736,5 +813,34 @@ mod tests {
                 "expected -32602 Invalid params for {bad_req}, got {resp:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_read_bounded_response_and_stdio_line_enforce_size_limits() {
+        let mut ok_resp = std::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}");
+        assert!(read_stream_to_string_limited(&mut ok_resp, 64).is_ok());
+
+        let mut big_resp = std::io::Cursor::new(vec![b'x'; 80]);
+        assert!(
+            read_stream_to_string_limited(&mut big_resp, 64).is_err(),
+            "oversized bridge response must fail instead of allocating unbounded memory"
+        );
+
+        // Oversized stdio line followed by a valid JSON-RPC ping on the next line
+        let mut stdio_input = Vec::new();
+        stdio_input.extend_from_slice(&vec![b'a'; 80]);
+        stdio_input.push(b'\n');
+        stdio_input.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+        stdio_input.push(b'\n');
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(stdio_input));
+
+        assert!(matches!(
+            read_stdio_line_limited(&mut reader, 64),
+            Err(StdioReadError::TooLong)
+        ));
+        let next = read_stdio_line_limited(&mut reader, 64)
+            .expect("second line after oversized line must still parse")
+            .expect("second line must exist");
+        assert_eq!(next.trim(), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
     }
 }
