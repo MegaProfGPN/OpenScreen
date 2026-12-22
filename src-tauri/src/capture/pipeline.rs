@@ -457,6 +457,7 @@ pub fn redact_raw_bgra_frame(
                             composite_window_into_clip_bgra(
                                 lower.hwnd,
                                 effective_apps[lower.z_index].pid,
+                                &effective_apps[lower.z_index].window_title,
                                 lower.rect,
                                 vrect,
                                 &mut frame.bgra,

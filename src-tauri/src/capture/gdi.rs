@@ -228,6 +228,8 @@ pub(super) fn capture_primary_desktop_gdi_bgra(max_width: u32) -> Option<RawDesk
 struct CachedOccludedWindow {
     width: i32,
     height: i32,
+    title: String,
+    generation: u64,
     bgra: std::sync::Arc<Vec<u8>>,
     captured_at: Instant,
     refreshing: bool,
@@ -235,20 +237,39 @@ struct CachedOccludedWindow {
 
 #[cfg(windows)]
 impl CachedOccludedWindow {
-    fn lookup(&mut self, tw: i32, th: i32) -> (Option<std::sync::Arc<Vec<u8>>>, bool) {
+    fn lookup(
+        &mut self,
+        tw: i32,
+        th: i32,
+        expected_title: &str,
+    ) -> (Option<std::sync::Arc<Vec<u8>>>, Option<u64>) {
         use std::sync::Arc;
-        let stale = self.width != tw
+        let title_changed = self.title != expected_title;
+        if title_changed {
+            // Never replay cached pixels after a window title change (e.g. browser tab switch).
+            self.bgra = Arc::new(Vec::new());
+            self.title = expected_title.to_string();
+            self.refreshing = false;
+        }
+        let stale = title_changed
+            || self.width != tw
             || self.height != th
             || self.captured_at.elapsed() >= Duration::from_millis(250);
-        let spawn = stale && !self.refreshing;
-        if spawn {
+        let spawn_gen = if stale && !self.refreshing {
             self.refreshing = true;
-        }
+            self.generation = self.generation.wrapping_add(1);
+            Some(self.generation)
+        } else {
+            None
+        };
         let pix = (!stale && !self.bgra.is_empty()).then(|| Arc::clone(&self.bgra));
-        (pix, spawn)
+        (pix, spawn_gen)
     }
 
-    fn failed_refresh(&mut self, width: i32, height: i32) {
+    fn failed_refresh(&mut self, width: i32, height: i32, expected_title: &str, gen: u64) {
+        if self.generation != gen || self.title != expected_title {
+            return;
+        }
         // Back off on repeated failures without extending the lifetime of old pixels.
         self.bgra = std::sync::Arc::new(Vec::new());
         self.width = width;
@@ -258,27 +279,164 @@ impl CachedOccludedWindow {
     }
 }
 
+/// Brackets an occluded lower-window `PrintWindow` capture with pre- and post-capture PID/title
+/// verification so a browser tab switch or HWND reuse mid-capture can NEVER enter the cache.
+#[cfg(windows)]
+fn capture_bracketed_occluded_window<FCheck, FCap>(
+    _expected_pid: u32,
+    expected_title: &str,
+    mut read_identity: FCheck,
+    capture: FCap,
+) -> Option<Vec<u8>>
+where
+    FCheck: FnMut() -> Option<(bool, String)>,
+    FCap: FnOnce() -> Option<Vec<u8>>,
+{
+    let (pre_pid_ok, pre_title) = read_identity()?;
+    if !pre_pid_ok || pre_title != expected_title {
+        return None;
+    }
+    let bgra = capture()?;
+    let (post_pid_ok, post_title) = read_identity()?;
+    if !post_pid_ok || post_title != expected_title {
+        return None;
+    }
+    Some(bgra)
+}
+
+#[cfg(windows)]
+fn read_window_identity_win32(hwnd_raw: isize, expected_pid: u32) -> Option<(bool, String)> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible,
+    };
+
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let pid_matches = if pid == expected_pid {
+            true
+        } else {
+            struct ChildPidSearch {
+                target_pid: u32,
+                found: bool,
+            }
+            unsafe extern "system" fn check_child(child: HWND, lparam: LPARAM) -> BOOL {
+                let search = &mut *(lparam.0 as *mut ChildPidSearch);
+                let mut cpid: u32 = 0;
+                GetWindowThreadProcessId(child, Some(&mut cpid));
+                if cpid == search.target_pid {
+                    search.found = true;
+                    return BOOL(0);
+                }
+                BOOL(1)
+            }
+            let mut search = ChildPidSearch {
+                target_pid: expected_pid,
+                found: false,
+            };
+            let _ = EnumChildWindows(
+                hwnd,
+                Some(check_child),
+                LPARAM((&mut search as *mut ChildPidSearch) as isize),
+            );
+            search.found
+        };
+
+        let title_len = GetWindowTextLengthW(hwnd);
+        if title_len <= 0 {
+            return Some((pid_matches, String::new()));
+        }
+        let mut buf = vec![0u16; (title_len + 1) as usize];
+        let written = GetWindowTextW(hwnd, &mut buf);
+        let raw_title = OsString::from_wide(&buf[..written as usize])
+            .to_string_lossy()
+            .to_string();
+        Some((pid_matches, crate::models::normalized_title(&raw_title)))
+    }
+}
+
 #[cfg(all(windows, test))]
 #[test]
 fn expired_lower_window_pixels_are_not_replayed_while_refreshing() {
     let mut entry = CachedOccludedWindow {
         width: 1,
         height: 1,
+        title: "notepad".into(),
+        generation: 1,
         bgra: std::sync::Arc::new(vec![251, 3, 249, 255]),
         captured_at: Instant::now() - Duration::from_secs(2),
         refreshing: false,
     };
-    let (pixels, spawn) = entry.lookup(1, 1);
-    assert!(spawn);
+    let (pixels, spawn) = entry.lookup(1, 1, "notepad");
+    let gen = spawn.expect("stale entry should request refresh");
     assert!(pixels.is_none());
-    assert_eq!(entry.lookup(1, 1), (None, false));
-    entry.failed_refresh(1, 1);
+    assert_eq!(entry.lookup(1, 1, "notepad"), (None, None));
+    entry.failed_refresh(1, 1, "notepad", gen);
     assert!(entry.bgra.is_empty());
-    assert_eq!(entry.lookup(1, 1), (None, false));
+    assert_eq!(entry.lookup(1, 1, "notepad"), (None, None));
     entry.bgra = std::sync::Arc::new(vec![0, 0, 0, 255]);
     entry.captured_at = Instant::now();
-    assert!(entry.lookup(1, 1).0.is_some());
-    assert_eq!(entry.lookup(2, 1), (None, true));
+    assert!(entry.lookup(1, 1, "notepad").0.is_some());
+    assert!(entry.lookup(2, 1, "notepad").1.is_some());
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn lower_window_cache_rejects_pixels_when_title_changes_mid_capture() {
+    // 1. Cached pixels for "docs - google chrome" must NEVER be replayed once title changes
+    let mut entry = CachedOccludedWindow {
+        width: 1,
+        height: 1,
+        title: "docs - google chrome".into(),
+        generation: 1,
+        bgra: std::sync::Arc::new(vec![10, 20, 30, 255]),
+        captured_at: Instant::now(),
+        refreshing: false,
+    };
+    assert!(entry.lookup(1, 1, "docs - google chrome").0.is_some());
+    let (pixels, spawn) = entry.lookup(1, 1, "inbox - gmail - google chrome");
+    assert!(pixels.is_none());
+    assert!(spawn.is_some());
+
+    // 2. Mid-PrintWindow tab switch (pre matches public tab, post shows private tab) MUST drop frame
+    let mut checks = 0usize;
+    let leaked = capture_bracketed_occluded_window(
+        5000,
+        "docs - google chrome",
+        || {
+            checks += 1;
+            if checks == 1 {
+                Some((true, "docs - google chrome".to_string()))
+            } else {
+                Some((true, "inbox - gmail - google chrome".to_string()))
+            }
+        },
+        || Some(vec![255, 0, 0, 255]),
+    );
+    assert!(
+        leaked.is_none(),
+        "PrintWindow result must be discarded if window title changed mid-capture"
+    );
+
+    // 3. Matching PID and title both before and after capture succeeds cleanly
+    let clean = capture_bracketed_occluded_window(
+        5000,
+        "docs - google chrome",
+        || Some((true, "docs - google chrome".to_string())),
+        || Some(vec![10, 20, 30, 255]),
+    );
+    assert_eq!(clean, Some(vec![10, 20, 30, 255]));
 }
 
 #[cfg(windows)]
@@ -423,6 +581,7 @@ fn capture_occluded_window_bgra(hwnd_raw: isize, tw: i32, th: i32) -> Option<Vec
 pub(super) fn composite_window_into_clip_bgra(
     hwnd_raw: isize,
     pid: u32,
+    expected_title: &str,
     win_scaled_rect: WindowRect,
     clip_rect: WindowRect,
     dst_bgra: &mut [u8],
@@ -445,6 +604,11 @@ pub(super) fn composite_window_into_clip_bgra(
         return;
     }
 
+    let expected_norm = crate::models::normalized_title(expected_title);
+    if expected_norm.is_empty() {
+        return;
+    }
+
     type WindowCache = HashMap<(isize, u32), CachedOccludedWindow>;
     static CACHE: OnceLock<Mutex<WindowCache>> = OnceLock::new();
     let key = (hwnd_raw, pid);
@@ -452,20 +616,22 @@ pub(super) fn composite_window_into_clip_bgra(
     let tw = win_scaled_rect.width;
     let th = win_scaled_rect.height;
 
-    let (cached_pixels, should_spawn) = {
+    let (cached_pixels, spawn_gen) = {
         let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() > 24 {
             let now = Instant::now();
             map.retain(|_, v| now.duration_since(v.captured_at) < Duration::from_secs(5));
         }
         match map.get_mut(&key) {
-            Some(entry) => entry.lookup(tw, th),
+            Some(entry) => entry.lookup(tw, th, &expected_norm),
             None => {
                 map.insert(
                     key,
                     CachedOccludedWindow {
                         width: 0,
                         height: 0,
+                        title: expected_norm.clone(),
+                        generation: 1,
                         bgra: Arc::new(Vec::new()),
                         captured_at: Instant::now()
                             .checked_sub(Duration::from_secs(1))
@@ -473,28 +639,33 @@ pub(super) fn composite_window_into_clip_bgra(
                         refreshing: true,
                     },
                 );
-                (None, true)
+                (None, Some(1))
             }
         }
     };
 
-    if should_spawn {
+    if let Some(gen) = spawn_gen {
+        let expected_for_thread = expected_norm.clone();
         std::thread::spawn(move || {
-            let captured = capture_occluded_window_bgra(hwnd_raw, tw, th);
+            let captured = capture_bracketed_occluded_window(
+                pid,
+                &expected_for_thread,
+                || read_window_identity_win32(hwnd_raw, pid),
+                || capture_occluded_window_bgra(hwnd_raw, tw, th),
+            );
             let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(bgra) = captured {
-                map.insert(
-                    key,
-                    CachedOccludedWindow {
-                        width: tw,
-                        height: th,
-                        bgra: Arc::new(bgra),
-                        captured_at: Instant::now(),
-                        refreshing: false,
-                    },
-                );
+                if let Some(entry) = map.get_mut(&key) {
+                    if entry.generation == gen && entry.title == expected_for_thread {
+                        entry.width = tw;
+                        entry.height = th;
+                        entry.bgra = Arc::new(bgra);
+                        entry.captured_at = Instant::now();
+                        entry.refreshing = false;
+                    }
+                }
             } else if let Some(entry) = map.get_mut(&key) {
-                entry.failed_refresh(tw, th);
+                entry.failed_refresh(tw, th, &expected_for_thread, gen);
             }
         });
     }
@@ -521,6 +692,7 @@ pub(super) fn composite_window_into_clip_bgra(
 pub(super) fn composite_window_into_clip_bgra(
     _hwnd_raw: isize,
     _pid: u32,
+    _expected_title: &str,
     _win_scaled_rect: WindowRect,
     _clip_rect: WindowRect,
     _dst_bgra: &mut [u8],
