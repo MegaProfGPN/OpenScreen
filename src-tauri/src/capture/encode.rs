@@ -56,13 +56,91 @@ pub fn encode_bgra_to_binary_preview(
     latency_ms: f32,
     seq: u32,
 ) -> Option<Vec<u8>> {
-    let (jpeg_bytes, _, _) = encode_pixels_to_jpeg_raw(bgra, width, height, max_width, true, 70)?;
+    let (jpeg_bytes, _, _) = encode_pixels_to_jpeg_raw(bgra, width, height, max_width, true, 86)?;
     let mut out = Vec::with_capacity(12 + jpeg_bytes.len());
     out.extend_from_slice(&(masked_regions as u32).to_le_bytes());
     out.extend_from_slice(&((latency_ms.max(0.0) * 10.0).round() as u32).to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&jpeg_bytes);
     Some(out)
+}
+
+/// Fast fixed-point 2x2 bilinear downscaler from BGRA/RGBA into packed RGB8 so studio
+/// previews keep crisp, anti-aliased text and icons instead of jagged nearest-neighbor pixels.
+pub(crate) fn downsample_to_rgb_bilinear(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+    is_bgra: bool,
+    rgb: &mut Vec<u8>,
+) {
+    let sw = width as usize;
+    let sh = height as usize;
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    rgb.clear();
+    rgb.reserve(ow * oh * 3);
+    if sw == 0 || sh == 0 || ow == 0 || oh == 0 || pixels.len() < sw * sh * 4 {
+        return;
+    }
+
+    let (r_idx, g_idx, b_idx) = if is_bgra { (2, 1, 0) } else { (0, 1, 2) };
+    let sw_last = sw - 1;
+    let sh_last = sh - 1;
+    // Center-aligned fixed-point 16.8 sampling for sharp bilinear filtering without drift.
+    let x_step = (sw << 8) / ow;
+    let y_step = (sh << 8) / oh;
+
+    let mut x_coords: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(ow);
+    for dx in 0..ow {
+        let fx = (dx * x_step + (x_step >> 1)).saturating_sub(128);
+        let sx0 = (fx >> 8).min(sw_last);
+        let sx1 = (sx0 + 1).min(sw_last);
+        let wx1 = (fx & 0xFF) as u32;
+        let wx0 = 256 - wx1;
+        x_coords.push((sx0 * 4, sx1 * 4, wx0, wx1));
+    }
+
+    for dy in 0..oh {
+        let fy = (dy * y_step + (y_step >> 1)).saturating_sub(128);
+        let sy0 = (fy >> 8).min(sh_last);
+        let sy1 = (sy0 + 1).min(sh_last);
+        let wy1 = (fy & 0xFF) as u32;
+        let wy0 = 256 - wy1;
+        let row0 = &pixels[sy0 * sw * 4..(sy0 + 1) * sw * 4];
+        let row1 = &pixels[sy1 * sw * 4..(sy1 + 1) * sw * 4];
+
+        for &(x0, x1, wx0, wx1) in &x_coords {
+            let w00 = wx0 * wy0;
+            let w10 = wx1 * wy0;
+            let w01 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+
+            let r = (row0[x0 + r_idx] as u32 * w00
+                + row0[x1 + r_idx] as u32 * w10
+                + row1[x0 + r_idx] as u32 * w01
+                + row1[x1 + r_idx] as u32 * w11
+                + 32_768)
+                >> 16;
+            let g = (row0[x0 + g_idx] as u32 * w00
+                + row0[x1 + g_idx] as u32 * w10
+                + row1[x0 + g_idx] as u32 * w01
+                + row1[x1 + g_idx] as u32 * w11
+                + 32_768)
+                >> 16;
+            let b = (row0[x0 + b_idx] as u32 * w00
+                + row0[x1 + b_idx] as u32 * w10
+                + row1[x0 + b_idx] as u32 * w01
+                + row1[x1 + b_idx] as u32 * w11
+                + 32_768)
+                >> 16;
+            rgb.push(r.min(255) as u8);
+            rgb.push(g.min(255) as u8);
+            rgb.push(b.min(255) as u8);
+        }
+    }
 }
 
 fn encode_pixels_to_jpeg_raw(
@@ -77,7 +155,6 @@ fn encode_pixels_to_jpeg_raw(
 
     thread_local! {
         static RGB_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-        static X_OFFSETS_SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     }
 
     if width == 0 || height == 0 || pixels.len() < (width as usize) * (height as usize) * 4 {
@@ -113,41 +190,10 @@ fn encode_pixels_to_jpeg_raw(
                 }
             }
         } else {
-            let sw = width as usize;
-            let sh = height as usize;
-            let ow = out_w as usize;
-            let oh = out_h as usize;
-            X_OFFSETS_SCRATCH.with(|x_cell| {
-                let mut x_offsets = x_cell.borrow_mut();
-                x_offsets.clear();
-                x_offsets.extend((0..ow).map(|dx| ((dx * sw) / ow).min(sw - 1) * 4));
-                if is_bgra {
-                    for dy in 0..oh {
-                        let sy = (dy * sh / oh).min(sh - 1);
-                        let row_off = sy * sw * 4;
-                        let srow = &pixels[row_off..row_off + sw * 4];
-                        for &sx_off in x_offsets.iter() {
-                            rgb.push(srow[sx_off + 2]);
-                            rgb.push(srow[sx_off + 1]);
-                            rgb.push(srow[sx_off]);
-                        }
-                    }
-                } else {
-                    for dy in 0..oh {
-                        let sy = (dy * sh / oh).min(sh - 1);
-                        let row_off = sy * sw * 4;
-                        let srow = &pixels[row_off..row_off + sw * 4];
-                        for &sx_off in x_offsets.iter() {
-                            rgb.push(srow[sx_off]);
-                            rgb.push(srow[sx_off + 1]);
-                            rgb.push(srow[sx_off + 2]);
-                        }
-                    }
-                }
-            });
+            downsample_to_rgb_bilinear(pixels, width, height, out_w, out_h, is_bgra, &mut rgb);
         }
 
-        let mut jpeg_bytes = Vec::with_capacity(32_768);
+        let mut jpeg_bytes = Vec::with_capacity(65_536);
         let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
         encoder
             .encode(&rgb, out_w, out_h, image::ExtendedColorType::Rgb8)
@@ -166,7 +212,7 @@ pub(super) fn encode_pixels_to_preview_scaled(
     latency_ms: f32,
 ) -> Option<PreviewFrame> {
     let (jpeg_bytes, out_w, out_h) =
-        encode_pixels_to_jpeg_raw(pixels, width, height, max_width, is_bgra, 68)?;
+        encode_pixels_to_jpeg_raw(pixels, width, height, max_width, is_bgra, 84)?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
     Some(PreviewFrame {
         data_url: format!("data:image/jpeg;base64,{encoded}"),

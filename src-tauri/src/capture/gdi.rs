@@ -33,7 +33,8 @@ impl ReusableCaptureSurface {
     ) -> bool {
         use windows::Win32::Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
-            SetStretchBltMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS,
+            SetBrushOrgEx, SetStretchBltMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+            HALFTONE,
         };
 
         if !self.mem_dc.is_invalid()
@@ -78,7 +79,8 @@ impl ReusableCaptureSurface {
         }
 
         let old_obj = SelectObject(mem_dc, bitmap);
-        let _ = SetStretchBltMode(mem_dc, COLORONCOLOR);
+        let _ = SetStretchBltMode(mem_dc, HALFTONE);
+        let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
         self.mem_dc = mem_dc;
         self.bitmap = bitmap;
         self.old_obj = old_obj;

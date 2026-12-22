@@ -348,6 +348,39 @@ fn test_encode_bgra_to_preview_scaled_downsamples_and_encodes_jpeg() {
 }
 
 #[test]
+fn test_full_hd_capture_width_and_bilinear_preview_encoding() {
+    assert_eq!(MAX_CAPTURE_WIDTH, 1920);
+    assert_eq!(clamp_capture_width(1920), 1920);
+    assert_eq!(clamp_capture_width(3840), 1920);
+    assert_eq!(clamp_capture_width(240), 480);
+
+    // 2x2 high-contrast BGRA checkerboard downscaled to 1x1 must blend smoothly (~128),
+    // proving bilinear filtering rather than jagged nearest-neighbor point sampling.
+    let checker: Vec<u8> = vec![
+        0, 0, 0, 255, 255, 255, 255, 255, // row 0: black, white
+        255, 255, 255, 255, 0, 0, 0, 255, // row 1: white, black
+    ];
+    let mut rgb = Vec::new();
+    encode::downsample_to_rgb_bilinear(&checker, 2, 2, 1, 1, true, &mut rgb);
+    assert_eq!(rgb.len(), 3);
+    for ch in rgb {
+        assert!(
+            (110..=145).contains(&ch),
+            "expected smooth bilinear midpoint ~128, got {ch}"
+        );
+    }
+
+    // Full HD 1920x1080 binary preview encodes cleanly with 12B header + valid JPEG SOI.
+    let full_hd = vec![64u8; 1920 * 1080 * 4];
+    let packet = encode_bgra_to_binary_preview(&full_hd, 1920, 1080, 1920, 1, 4.2, 7)
+        .expect("should encode 1920x1080 binary preview");
+    assert!(packet.len() > 14);
+    assert_eq!(u32::from_le_bytes(packet[0..4].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(packet[8..12].try_into().unwrap()), 7);
+    assert_eq!(&packet[12..14], &[0xFF, 0xD8]);
+}
+
+#[test]
 fn test_downsample_bgra_strided_to_rgba_respects_row_pitch() {
     // 4x2 BGRA image with padded RowPitch = 24 bytes (16 bytes pixels + 8 bytes padding)
     let mut src = vec![0u8; 24 * 2];

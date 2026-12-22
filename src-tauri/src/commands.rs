@@ -267,7 +267,7 @@ pub(crate) async fn capture_safe_frame(
     audience_view: bool,
     max_width: Option<u32>,
 ) -> Result<Option<PreviewFrame>, String> {
-    let target_w = max_width.unwrap_or(640).clamp(480, 1280);
+    let target_w = capture::clamp_capture_width(max_width.unwrap_or(960));
     let live = *lock_safe(&state.live);
     let panic_blackout = *lock_safe(&state.panic_blackout);
     let screen_frozen = *lock_safe(&state.screen_frozen);
@@ -491,8 +491,12 @@ pub(crate) async fn capture_safe_frame(
                     live,
                     panic_blackout,
                     audience_view,
-                    // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
-                    max_width: if audience_view { 1280 } else { target_w },
+                    // Preserve Full HD clean_bg resolution on audience fallback so Stealth Hide stays sharp
+                    max_width: if audience_view {
+                        capture::MAX_CAPTURE_WIDTH
+                    } else {
+                        target_w
+                    },
                 };
                 let res = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
                 if scene_gen_arc.load(Ordering::Acquire) != captured_gen {
@@ -564,7 +568,7 @@ pub(crate) async fn capture_safe_frame_binary(
     max_width: Option<u32>,
     last_seq: Option<u32>,
 ) -> Result<tauri::ipc::Response, String> {
-    let target_w = max_width.unwrap_or(640).clamp(480, 1280);
+    let target_w = capture::clamp_capture_width(max_width.unwrap_or(960));
     let live = *lock_safe(&state.live);
     let panic_blackout = *lock_safe(&state.panic_blackout);
     let screen_frozen = *lock_safe(&state.screen_frozen);
@@ -809,8 +813,12 @@ pub(crate) async fn capture_safe_frame_binary(
                 live,
                 panic_blackout,
                 audience_view,
-                // Preserve 1280px clean_bg resolution on audience fallback so Stealth Hide stays sharp
-                max_width: if audience_view { 1280 } else { target_w },
+                // Preserve Full HD clean_bg resolution on audience fallback so Stealth Hide stays sharp
+                max_width: if audience_view {
+                    capture::MAX_CAPTURE_WIDTH
+                } else {
+                    target_w
+                },
             };
             let out = capture::capture_and_redact_raw(&req, &mut bg);
             if scene_gen_arc.load(Ordering::Acquire) != fallback_scene_gen {

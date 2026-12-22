@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { TablerIcon } from "@/components/TablerIcon";
 import { Spinner } from "@/components/ui/spinner";
-import { isTauriRuntime, openscreenBridge } from "@/lib/openscreen-bridge";
+import { computePreviewWidth, isTauriRuntime, openscreenBridge } from "@/lib/openscreen-bridge";
 import { cn } from "@/lib/utils";
 
 interface PipMiniMonitorProps {
@@ -90,8 +90,11 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
     let gotFirstFrame = false;
     let lastSeq = 0;
 
-    const previewWidth =
-      isExpanded && isMaximized ? 1280 : isExpanded || isMaximized ? 1024 : 640;
+    const previewWidth = computePreviewWidth(
+      isExpanded,
+      isMaximized,
+      window.devicePixelRatio || 1
+    );
 
     const clearScheduled = () => {
       if (timerId !== undefined) {
@@ -107,7 +110,7 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
     const scheduleNext = (delayMs: number) => {
       if (cancelled) return;
       clearScheduled();
-      if (delayMs <= 16 && windowFocused && !(screenFrozen && audienceView)) {
+      if (delayMs <= 0 && windowFocused && !(screenFrozen && audienceView)) {
         rafId = window.requestAnimationFrame(() => {
           rafId = undefined;
           void tick();
@@ -116,7 +119,7 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
         timerId = window.setTimeout(() => {
           timerId = undefined;
           void tick();
-        }, delayMs);
+        }, Math.max(1, delayMs));
       }
     };
 
@@ -148,6 +151,8 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
                   canvas.width = bitmap.width;
                   canvas.height = bitmap.height;
                 }
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = "high";
                 ctx.drawImage(bitmap, 0, 0);
                 lastSeq = packet.seq;
                 gotFirstFrame = true;
@@ -183,18 +188,23 @@ export const PipMiniMonitor = memo(function PipMiniMonitor({
         return;
       }
 
-      // Smooth 60 FPS focused (16ms), 10 FPS unfocused (100ms), 1 FPS frozen/backoff
-      const targetMs = nullCtxBackoff
-        ? 1000
-        : !gotFirstFrame
-          ? 32
-          : screenFrozen && audienceView
-            ? 950
-            : windowFocused
-              ? 16
-              : 100;
+      // Native vblank-locked rAF (60-120 FPS) when focused, smooth 30 FPS when unfocused,
+      // and 1 FPS when frozen so both compact and expanded views stay fluid and crisp.
+      if (nullCtxBackoff) {
+        scheduleNext(1000);
+        return;
+      }
+      if (screenFrozen && audienceView) {
+        scheduleNext(950);
+        return;
+      }
+      if (windowFocused) {
+        scheduleNext(0);
+        return;
+      }
+      const targetMs = !gotFirstFrame ? 16 : 33;
       const elapsed = performance.now() - started;
-      scheduleNext(Math.max(8, targetMs - elapsed));
+      scheduleNext(Math.max(1, targetMs - elapsed));
     };
 
     const wakeNow = () => {

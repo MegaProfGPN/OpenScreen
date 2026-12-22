@@ -2,6 +2,22 @@
 
 Seluruh perubahan penting pada **OpenScreen** didokumentasikan dalam file ini.
 
+## [7.0.1] - 2026-12-22
+
+Rilis pembaruan visual & performa **v7.0.1** — Meningkatkan ketajaman resolusi `OpenScreen Safe Screen` & preview layar perbesar hingga **Full HD (`1920px`)**, mengganti downscaler preview menjadi **bilinear 2×2**, menaikkan FPS preview, dan membersihkan nama paket `package.json` menjadi `openscreen`.
+
+### Improved — Resolution, Sharpness & Preview FPS
+- **Full HD `1920px` Capture & Safe Screen (`capture/mod.rs`, `state.rs`, `commands.rs`, `shortcuts.rs`, `capture/pipeline.rs`, `safe_screen_window/lifecycle.rs`):** Menaikkan batas resolusi kerja dari `1280px` ke `MAX_CAPTURE_WIDTH = 1920` serta menyesuaikan `initial_client_size` jendela `OpenScreen Safe Screen` ke resolusi primer hingga `1920px` agar WGC/DXGI melakukan copy 1:1 tanpa burik saat dibagikan di Discord/OBS/Zoom.
+- **Bilinear 2×2 Preview Encoder & Higher JPEG Quality (`capture/encode.rs`):** Mengganti downsampling *nearest-neighbor* yang membuat teks pecah/burik menjadi interpolasi **fixed-point 2×2 bilinear** serta menaikkan kualitas JPEG preview dari `70`/`68` ke `86`/`84`.
+- **Crisp DPI-Aware Expanded Preview & Higher FPS (`src/components/PipMiniMonitor.tsx`, `src/lib/openscreen-bridge.ts`):** Menaikkan resolusi preview (`960–1280px` mode normal, `1600–1920px` mode perbesar/maximize dengan `imageSmoothingQuality = "high"`), menghapus jeda buatan `8ms` saat fokus agar preview terkunci penuh pada `requestAnimationFrame` (**60–120 FPS**), dan menaikkan refresh saat tidak fokus dari `10 FPS` menjadi **30 FPS**.
+- **GDI Fallback Sharpness (`capture/gdi.rs`):** Mengganti mode `StretchBlt` dari `COLORONCOLOR` ke `HALFTONE` + `SetBrushOrgEx`.
+
+### Changed — Package Identity
+- Menyelaraskan `"name"` paket di `package.json` dan `package-lock.json` menjadi **`openscreen`**.
+
+### Added — Tests
+- Menambah tes unit Rust `test_full_hd_capture_width_and_bilinear_preview_encoding` (total **116 passed**, 0 failed, 1 ignored) dan tes Node.js `computePreviewWidth` (total **17 passed**, 0 failed).
+
 ## [7.0.0] - 2026-12-22
 
 Rilis mayor **v7.0.0** — Deep Audit, Penguatan Privasi Fail-Closed (13 Perbaikan Terkonfirmasi), Pelaporan Error Persistensi UI, dan Paket Dokumentasi Arsitektur Lengkap.

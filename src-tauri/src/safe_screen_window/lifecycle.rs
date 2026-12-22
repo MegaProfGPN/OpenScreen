@@ -268,13 +268,13 @@ unsafe fn initial_client_size() -> (i32, i32) {
     let _ = ReleaseDC(None, screen_dc);
 
     if pw > 0 && ph > 0 {
-        let target_w = 1280i32.min(pw);
+        let target_w = (crate::capture::MAX_CAPTURE_WIDTH as i32).min(pw);
         let target_h = ((ph as f32) * (target_w as f32 / pw as f32))
             .round()
-            .clamp(480.0, 900.0) as i32;
+            .clamp(480.0, ph.min(1200) as f32) as i32;
         (target_w, target_h)
     } else {
-        (1280, 720)
+        (1920, 1080)
     }
 }
 

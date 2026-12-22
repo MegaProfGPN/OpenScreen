@@ -559,7 +559,7 @@ pub fn capture_and_redact_raw(
     clean_bg: &mut CleanBackground,
 ) -> Option<RedactedRawFrame> {
     let started = Instant::now();
-    let work_max_w = req.max_width.clamp(480, 1280);
+    let work_max_w = super::clamp_capture_width(req.max_width);
     let frame = capture_primary_desktop_bgra(work_max_w, Some(req.detected_apps), 0, false)?;
     if req.live && req.audience_view && req.strategy == ProtectionStrategy::Blacklist {
         let mut rules = req.rules.to_vec();
@@ -584,7 +584,7 @@ pub fn capture_and_redact_with_frozen_state(
         &raw.bgra,
         raw.width,
         raw.height,
-        req.max_width.clamp(480, 1280),
+        super::clamp_capture_width(req.max_width),
         true,
         raw.masked_regions,
         raw.latency_ms,

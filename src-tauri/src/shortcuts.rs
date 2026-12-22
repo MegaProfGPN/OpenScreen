@@ -333,7 +333,7 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                         // Always capture non-blackout scene so uncovering Panic Blackout won't reveal a stuck black freeze!
                         panic_blackout: false,
                         audience_view: true,
-                        max_width: 1280,
+                        max_width: capture::MAX_CAPTURE_WIDTH,
                     };
                     let out = capture::capture_and_redact_with_frozen_state(&req, &mut bg);
                     if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen {
@@ -368,7 +368,7 @@ fn set_screen_freeze_locked(app: &AppHandle, state: &AppState, frozen: bool) -> 
                         *lock_safe(&state.cached_audience_frame) = Some(CachedFrame {
                             scene_gen: state.scene_gen.load(Ordering::Acquire),
                             captured_at: Instant::now(),
-                            max_width: 1280,
+                            max_width: capture::MAX_CAPTURE_WIDTH,
                             source_seq: 0,
                             frame: preview,
                         });

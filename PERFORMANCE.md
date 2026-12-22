@@ -1,13 +1,13 @@
 # Performance Engineering — OpenScreen
 
-Dokumen ini menjelaskan desain kinerja pipeline capture, redaksi, dan preview pada **OpenScreen v7.0.0** serta batasan pengukuran saat ini.
+Dokumen ini menjelaskan desain kinerja pipeline capture, redaksi, dan preview pada **OpenScreen v7.0.1** serta batasan pengukuran saat ini.
 
 ## 1. Optimasi Jalur Panas (*Hot Path*)
 
 | Tahap | Teknik Implementasi | File |
 |---|---|---|
 | **Desktop Acquisition** | Event-driven **Windows Graphics Capture (WGC)** pada iGPU (`DXGI_GPU_PREFERENCE_MINIMUM_POWER`) dengan fallback **DXGI Desktop Duplication** dan **GDI DIBSection**. | `capture/wgc.rs`, `capture/dxgi.rs`, `capture/mod.rs` |
-| **GPU Scaling** | Hardware `ID3D11VideoProcessor` downscaling di VRAM (`1920x1080 → 1280x720`) sebelum staging readback (~2,25× lebih kecil transfer PCIe). | `capture/gpu_downscaler.rs` |
+| **GPU Scaling** | Hardware `ID3D11VideoProcessor` downscaling di VRAM hanya saat monitor > `1920px` (mis. `2560×1600 → 1920×1200`), dan 1:1 lossless copy pada monitor Full HD `1920px`. | `capture/gpu_downscaler.rs`, `capture/mod.rs` |
 | **Zero-Stall Readback** | Double-buffered staging ring (`queue_readback`) pada mode streaming; menghindari GPU/CPU sync stall setiap frame. | `capture/mod.rs`, `capture/wgc.rs`, `capture/dxgi.rs` |
 | **Idle Skipping** | Ketika piksel desktop, kursor, dan `scene_gen` tidak berubah (dan heartbeat 350 ms belum jatuh tempo), siklus dilewati untuk CPU idle rendah. | `capture/wgc.rs`, `capture/dxgi.rs`, `state.rs` |
 | **Native BGRA End-to-End** | Seluruh pipeline mempertahankan format BGRA tanpa konversi BGRA↔RGBA pada jalur Safe Screen. | `capture/pipeline.rs`, `redactor.rs`, `safe_screen_window/d3d11.rs` |
@@ -15,7 +15,7 @@ Dokumen ini menjelaskan desain kinerja pipeline capture, redaksi, dan preview pa
 | **Throttled CleanBackground** | Pembaruan piksel latar di luar area terproteksi di-throttle 4 Hz (250 ms saat semua piksel sudah diketahui, 80 ms saat belum penuh) dan ditunda selama `protected_transitioned`. | `redactor.rs`, `capture/pipeline.rs` |
 | **Async Taskbar UIA Cache** | Enumerasi tombol taskbar via Windows UI Automation dijalankan di background thread (TTL 2000 ms) dengan guard panic backoff agar tidak memblokir capture loop. | `capture/taskbar.rs` |
 | **Async Lower-Window Cache** | `PrintWindow` jendela di bawah mode `Hide` di-cache per `(HWND, PID)` di background thread dengan batas kesegaran ketat `< 250 ms`. | `capture/gdi.rs` |
-| **Zero-Base64 Binary Preview** | `capture_safe_frame_binary` mengirim raw `[12B header + JPEG]` melalui `tauri::ipc::Response`, mengembalikan `0` byte saat `lastSeq` sama, dan memanggil `bitmap.close()` segera setelah `ctx.drawImage`. | `commands.rs`, `src/components/PipMiniMonitor.tsx` |
+| **Zero-Base64 Binary Preview** | `capture_safe_frame_binary` memakai 2×2 bilinear downscaler (JPEG quality 86, hingga `1920px` saat diperbesar), mengembalikan `0` byte saat `lastSeq` sama, `bitmap.close()` segera setelah draw, dan vblank-locked `requestAnimationFrame` (60–120 FPS fokus / 30 FPS unfocused). | `commands.rs`, `capture/encode.rs`, `src/components/PipMiniMonitor.tsx` |
 | **High-Res Pacing** | `HighResSleepTimer` memakai `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` untuk target 8,333 ms (120 FPS) tanpa mengubah resolusi timer sistem global (`timeBeginPeriod`). | `safe_screen_window/lifecycle.rs` |
 | **D3D11 Flip-Model Presenter** | 3-slot staging ring + 3 backbuffer `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DXGI_PRESENT_ALLOW_TEARING` pada adapter display primer. | `safe_screen_window/d3d11.rs` |
 

@@ -391,6 +391,23 @@ export function showLiveRuleStatus(
   return state.live && !state.panicBlackout && !state.screenFrozen && state.safeScreenOpen;
 }
 
+/**
+ * Computes crisp DPI-aware preview width for the Studio canvas (`960-1280px` compact,
+ * `1600-1920px` expanded/maximized) so text and icons stay sharp instead of blurry.
+ */
+export function computePreviewWidth(
+  isExpanded: boolean,
+  isMaximized: boolean,
+  devicePixelRatio = 1
+): number {
+  const dpr = Math.min(Math.max(devicePixelRatio || 1, 1), 2);
+  if (isExpanded && isMaximized) return 1920;
+  if (isExpanded || isMaximized) {
+    return Math.min(1920, Math.max(1600, Math.round(1280 * dpr)));
+  }
+  return Math.min(1280, Math.max(960, Math.round(640 * dpr)));
+}
+
 export function isUnresolvedHost(app: DetectedApp): boolean {
   const process = app.processName.trim().toLowerCase();
   return (

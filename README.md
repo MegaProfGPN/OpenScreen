@@ -52,7 +52,7 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 
 ## Get Started in 30 Seconds
 
-1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_7.0.0_x64-setup.exe`, `OpenScreen_7.0.0_x64_en-US.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v7.0.0`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background.
+1. **Install & Launch** — Grab the latest Windows installer (`OpenScreen_7.0.1_x64-setup.exe`, `OpenScreen_7.0.1_x64_en-US.msi`, or standalone `openscreen.exe`) from [GitHub Releases (`v7.0.1`)](https://github.com/MegaProfGPN/OpenScreen/releases/latest) (or build from source below). OpenScreen starts **Live** with `OpenScreen Safe Screen` parked quietly in the background at native Full HD (`1920px`).
 2. **Share Safe Screen** — In **Discord, Zoom, Google Meet, or OBS**, choose **Share Window / Application → `OpenScreen Safe Screen`**. *(Never share raw Screen 1 if you want privacy redaction.)*
 3. **Multitask with Confidence** — Pick **Blur**, **Cover**, or **Hide** per app, click **`+ Tab`** on browsers, or switch to **`Show only`** mode while checking the live **Audience / My screen** monitor.
 
@@ -80,14 +80,14 @@ Screen sharing shouldn't force you to close WhatsApp, mute every group chat, or 
 # Clean frontend dependency install
 npm.cmd ci
 
-# Run Node.js frontend/bridge regression tests (16 tests)
+# Run Node.js frontend/bridge regression tests (17 tests)
 node --test tests/openscreen-review.test.mjs
 
 # Lint & production frontend build
 npm.cmd run lint
 npm.cmd run build
 
-# Run Rust formatter check, linter (-D warnings), and unit/regression tests (115 passed + 1 ignored benchmark)
+# Run Rust formatter check, linter (-D warnings), and unit/regression tests (116 passed + 1 ignored benchmark)
 cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
 cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path src-tauri/Cargo.toml
@@ -174,7 +174,7 @@ flowchart TB
 | [`src-tauri/src/mcp_server.rs`](./src-tauri/src/mcp_server.rs) | MCP JSON-RPC 2.0 router & stdio transport (`openscreen.exe --mcp`, 11 annotated tools) |
 | [`src-tauri/src/mcp_bridge.rs`](./src-tauri/src/mcp_bridge.rs) | Loopback-only HTTP bridge (`127.0.0.1:17420`) with per-session token auth, CSRF/host checks, and worker cap |
 | [`mcp/`](./mcp/) | MCP configuration template ([`mcp_config.json`](./mcp/mcp_config.json)) and setup guide ([`mcp/README.md`](./mcp/README.md)) |
-| [`tests/openscreen-review.test.mjs`](./tests/openscreen-review.test.mjs) | Node.js regression suite (16 tests) verifying Rust↔TS privacy & UI parity |
+| [`tests/openscreen-review.test.mjs`](./tests/openscreen-review.test.mjs) | Node.js regression suite (17 tests) verifying Rust↔TS privacy parity and DPI-aware preview resolution |
 | [`architecture.md`](./architecture.md) · [`audit.md`](./audit.md) · [`test-plan.md`](./test-plan.md) · [`roadmap.md`](./roadmap.md) | Full Mermaid architecture diagrams, v7.0.0 deep audit report & technical ratings, verification plan, and roadmap |
 | [`PRIVACY.md`](./PRIVACY.md) · [`PERFORMANCE.md`](./PERFORMANCE.md) · [`DEVELOPMENT.md`](./DEVELOPMENT.md) · [`TROUBLESHOOTING.md`](./TROUBLESHOOTING.md) · [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`RELEASE.md`](./RELEASE.md) · [`CHANGELOG.md`](./CHANGELOG.md) | Privacy guarantees, performance architecture, developer/contributor guides, troubleshooting, and release handbook |
 | [`.agents/skills/openscreen-review/SKILL.md`](./.agents/skills/openscreen-review/SKILL.md) · [`readme.skill`](./readme.skill) | Reusable OpenScreen privacy audit & regression review skill |

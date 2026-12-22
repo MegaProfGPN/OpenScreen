@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   buildRuleForDetectedApp,
   buildTabRule,
+  computePreviewWidth,
   extractTabKeyword,
   findAllMatchingRulesForApp,
   openscreenBridge,
@@ -137,4 +138,13 @@ test("a disabled rule does not own a different executable's row", () => {
   const rule = buildRuleForDetectedApp(editor, "hide", { enabled: false });
   assert.deepEqual(findAllMatchingRulesForApp(other, [rule]), []);
   assert.deepEqual(findAllMatchingRulesForApp(editor, [rule]), [rule]);
+});
+
+test("preview width stays sharp for compact, expanded, maximized, and HiDPI displays", () => {
+  assert.equal(computePreviewWidth(false, false, 1), 960);
+  assert.equal(computePreviewWidth(false, false, 1.5), 960);
+  assert.equal(computePreviewWidth(false, false, 2), 1280);
+  assert.equal(computePreviewWidth(true, false, 1), 1600);
+  assert.equal(computePreviewWidth(true, false, 1.5), 1920);
+  assert.equal(computePreviewWidth(true, true, 1), 1920);
 });

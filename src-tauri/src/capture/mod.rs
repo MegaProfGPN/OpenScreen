@@ -25,6 +25,15 @@ pub use taskbar::{compact_taskbar_icons, TaskbarButtonCache};
 use crate::models::{DetectedApp, PreviewFrame, WindowRect};
 use std::time::Instant;
 
+/// Maximum working capture & Safe Screen width (Full HD 1920px) so 1080p/1200p/1600p
+/// displays stay razor-sharp in Safe Screen and expanded studio preview without 4K CPU bloat.
+pub const MAX_CAPTURE_WIDTH: u32 = 1920;
+
+/// Clamps preview/capture width requests into the supported sharp range `[480, MAX_CAPTURE_WIDTH]`.
+pub fn clamp_capture_width(requested: u32) -> u32 {
+    requested.clamp(480, MAX_CAPTURE_WIDTH)
+}
+
 /// A streaming copy is consumed on the following tick, or by the idle flush.
 /// Synchronous previews and Freeze must consume their own write immediately.
 #[cfg(windows)]

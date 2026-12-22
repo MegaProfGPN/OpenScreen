@@ -507,7 +507,8 @@ pub(crate) fn render_native_safe_screen_frame(
     // Event-driven WGC/DXGI capture + GPU VideoProcessor downscale FIRST:
     // If desktop pixels, cursor, and scene state did not change, skips all window enumeration,
     // redaction, and D3D11 presentation for near-0% idle CPU & zero 144Hz desktop jitter!
-    let raw_desktop = capture::capture_primary_desktop_bgra(1280, None, capture_gen, true)?;
+    let raw_desktop =
+        capture::capture_primary_desktop_bgra(capture::MAX_CAPTURE_WIDTH, None, capture_gen, true)?;
     let started = raw_desktop.work_started;
 
     let detected = if let Some((ref pre, ref post)) = raw_desktop.paired_apps {
@@ -566,11 +567,15 @@ pub(crate) fn render_native_safe_screen_frame(
             cover_style,
             hide_notifications,
             drop_if_mid_capture_appearance: true,
-            capture_unredacted_local_max_width: if want_local_preview { 1280 } else { 0 },
+            capture_unredacted_local_max_width: if want_local_preview {
+                capture::MAX_CAPTURE_WIDTH
+            } else {
+                0
+            },
             live,
             panic_blackout: false,
             audience_view: true,
-            max_width: 1280,
+            max_width: capture::MAX_CAPTURE_WIDTH,
         };
         let out = capture::redact_raw_bgra_frame(raw_desktop, &req, &mut bg, started);
         if state.scene_gen.load(Ordering::Acquire) != effective_scene_gen {
