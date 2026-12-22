@@ -29,6 +29,17 @@ use std::time::Instant;
 /// displays stay razor-sharp in Safe Screen and expanded studio preview without 4K CPU bloat.
 pub const MAX_CAPTURE_WIDTH: u32 = 1920;
 
+/// Pause duration without capture polling (e.g. during Panic Blackout, Screen Freeze, Safe Screen
+/// minimize, or sleep/resume) after which queued GPU pool frames and cached snapshots may be stale.
+pub(super) const STALE_CAPTURE_GAP: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Returns `true` when the capture loop resumed after an unmonitored pause long enough that
+/// pre-queued WGC pool frames or buffered staging slots could hold pixels from a private window
+/// opened and closed during the pause.
+pub(super) fn is_stale_capture_gap(last_poll_at: Option<Instant>, now: Instant) -> bool {
+    last_poll_at.is_some_and(|prev| now.saturating_duration_since(prev) >= STALE_CAPTURE_GAP)
+}
+
 /// Clamps preview/capture width requests into the supported sharp range `[480, MAX_CAPTURE_WIDTH]`.
 pub fn clamp_capture_width(requested: u32) -> u32 {
     requested.clamp(480, MAX_CAPTURE_WIDTH)

@@ -1134,3 +1134,33 @@ fn bench_pipeline_stages() {
         }
     }
 }
+
+#[test]
+fn test_stale_capture_gap_detects_pause_after_blackout_or_freeze() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    // Initial capture has no prior poll timestamp
+    assert!(!is_stale_capture_gap(None, now));
+
+    // Active streaming cadence (8ms / 16ms / 60ms) must NOT trigger a stale pool reset
+    assert!(!is_stale_capture_gap(
+        now.checked_sub(Duration::from_millis(8)),
+        now
+    ));
+    assert!(!is_stale_capture_gap(
+        now.checked_sub(Duration::from_millis(60)),
+        now
+    ));
+
+    // Resuming after Panic Blackout, Screen Freeze, or Safe Screen minimize (>= 150ms gap)
+    // MUST trigger a stale pool reset so pre-queued WGC/DXGI frames can never leak private apps.
+    assert!(is_stale_capture_gap(
+        now.checked_sub(STALE_CAPTURE_GAP),
+        now
+    ));
+    assert!(is_stale_capture_gap(
+        now.checked_sub(Duration::from_secs(3)),
+        now
+    ));
+}

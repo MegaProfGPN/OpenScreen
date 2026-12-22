@@ -37,6 +37,7 @@ pub(super) struct WgcDesktopCapturer {
     last_cursor: (i32, i32, usize),
     last_scene_gen: u64,
     last_emit_at: Option<Instant>,
+    last_poll_at: Option<Instant>,
     has_frame: bool,
 }
 
@@ -216,6 +217,7 @@ impl WgcDesktopCapturer {
             last_cursor: (-1, -1, 0),
             last_scene_gen: 0,
             last_emit_at: None,
+            last_poll_at: None,
             has_frame: false,
         })
     }
@@ -406,6 +408,39 @@ impl WgcDesktopCapturer {
         use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 
         // Wait event-driven for a newly arrived WGC frame (0% CPU while idle, <0.05ms wake on 144Hz!)
+        let now = Instant::now();
+        let stale_gap = super::is_stale_capture_gap(self.last_poll_at, now);
+        self.last_poll_at = Some(now);
+        if stale_gap {
+            // Discard any GPU frames queued while capture was paused (e.g. Panic Blackout,
+            // Screen Freeze, or Safe Screen minimize) so a private app opened and closed during
+            // the gap can NEVER be popped from the 2-buffer WGC pool without matching bounds.
+            while self.frame_pool.TryGetNextFrame().is_ok() {}
+            if let Ok(mut ready) = self.frame_signal.0.lock() {
+                *ready = false;
+            }
+            self.pending_flush_slot = None;
+            self.staging_ready = [false; 2];
+            self.has_frame = false;
+            self.last_bgra.clear();
+            let resume_pre = pre_apps_hint
+                .map(<[DetectedApp]>::to_vec)
+                .unwrap_or_else(|| crate::win32_apps::enumerate_detected_apps(std::process::id()));
+            self.last_post_apps = resume_pre;
+            self.last_post_at = Some(now);
+            if self
+                .frame_pool
+                .Recreate(
+                    &self.winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    self.pool_size,
+                )
+                .is_err()
+            {
+                return Err(());
+            }
+        }
         if !skip_if_unchanged {
             self.pending_flush_slot = None;
             self.staging_ready = [false; 2];

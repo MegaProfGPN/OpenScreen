@@ -121,6 +121,7 @@ struct DxgiDesktopCapturer {
     last_cursor: (i32, i32, usize),
     last_scene_gen: u64,
     last_emit_at: Option<Instant>,
+    last_poll_at: Option<Instant>,
     has_frame: bool,
 }
 
@@ -237,6 +238,7 @@ impl DxgiDesktopCapturer {
             last_cursor: (-1, -1, 0),
             last_scene_gen: 0,
             last_emit_at: None,
+            last_poll_at: None,
             has_frame: false,
         }
     }
@@ -456,6 +458,23 @@ impl DxgiDesktopCapturer {
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_res: Option<IDXGIResource> = None;
+        let now = Instant::now();
+        let stale_gap = super::is_stale_capture_gap(self.last_poll_at, now);
+        self.last_poll_at = Some(now);
+        if stale_gap {
+            // Discard buffered staging slots and cached pixels after an unmonitored pause so
+            // pre-blackout/pre-freeze frames can never be replayed, and snapshot live windows
+            // strictly BEFORE `AcquireNextFrame`.
+            self.pending_flush_slot = None;
+            self.staging_ready = [false; 2];
+            self.has_frame = false;
+            self.last_bgra.clear();
+            let resume_pre = pre_apps_hint
+                .map(<[DetectedApp]>::to_vec)
+                .unwrap_or_else(|| crate::win32_apps::enumerate_detected_apps(std::process::id()));
+            self.last_post_apps = resume_pre;
+            self.last_post_at = Some(now);
+        }
         if !skip_if_unchanged {
             self.pending_flush_slot = None;
             self.staging_ready = [false; 2];
