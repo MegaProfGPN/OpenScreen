@@ -630,51 +630,122 @@ fn write_http(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
+fn ensure_allowed_keys(args: &Value, allowed: &[&str]) -> Result<(), String> {
+    let Some(map) = args.as_object() else {
+        return Err("Tool arguments must be a JSON object".into());
+    };
+    for key in map.keys() {
+        if !allowed.iter().any(|k| k == key) {
+            return Err(format!("Unexpected parameter '{key}'"));
+        }
+    }
+    Ok(())
+}
+
 fn require_bool_arg(args: &Value, key: &str) -> Result<bool, String> {
     args.get(key)
         .and_then(Value::as_bool)
         .ok_or_else(|| format!("Missing or invalid boolean parameter '{key}'"))
 }
 
-fn require_str_arg(args: &Value, key: &str) -> Result<String, String> {
-    let val = args
+fn require_str_arg_bounded(args: &Value, key: &str, max_chars: usize) -> Result<String, String> {
+    let raw = args
         .get(key)
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("Missing or empty string parameter '{key}'"))?;
+        .ok_or_else(|| format!("Missing or invalid string parameter '{key}'"))?;
+    if raw.chars().any(char::is_control) {
+        return Err(format!(
+            "Parameter '{key}' must not contain control characters"
+        ));
+    }
+    let val = raw.trim();
+    if val.is_empty() {
+        return Err(format!("Missing or empty string parameter '{key}'"));
+    }
+    if val.chars().count() > max_chars {
+        return Err(format!(
+            "Parameter '{key}' exceeds maximum length of {max_chars} characters"
+        ));
+    }
     Ok(val.to_string())
+}
+
+fn is_unresolved_process_stem(stem: &str) -> bool {
+    matches!(stem, "unknown" | "applicationframehost")
+}
+
+fn normalize_app_target_stem(trimmed: &str) -> String {
+    let lower = trimmed.to_lowercase();
+    let stem = lower
+        .strip_suffix(".root.exe")
+        .or_else(|| lower.strip_suffix(".exe"))
+        .or_else(|| lower.strip_suffix(".root"))
+        .unwrap_or(&lower)
+        .trim();
+    if stem == "cpthost" {
+        "zoom".to_string()
+    } else {
+        stem.to_string()
+    }
 }
 
 /// Shared strict argument validator for BOTH in-process HTTP MCP and stdio `--mcp` mode.
 pub(crate) fn parse_mcp_tool_command(name: &str, args: &Value) -> Result<BridgeCommand, String> {
     match name {
-        "openscreen_status" => Ok(BridgeCommand::Status),
-        "openscreen_list_detected_apps" => Ok(BridgeCommand::ListDetectedApps),
-        "openscreen_set_live" => Ok(BridgeCommand::SetLive {
-            live: require_bool_arg(args, "live")?,
-        }),
-        "openscreen_set_panic_blackout" => Ok(BridgeCommand::SetPanicBlackout {
-            enabled: require_bool_arg(args, "enabled")?,
-        }),
-        "openscreen_set_capture_bypass" => Ok(BridgeCommand::SetCaptureBypass {
-            enabled: require_bool_arg(args, "enabled")?,
-        }),
-        "openscreen_set_freeze_enabled" => Ok(BridgeCommand::SetFreezeEnabled {
-            enabled: require_bool_arg(args, "enabled")?,
-        }),
-        "openscreen_set_screen_freeze" => Ok(BridgeCommand::SetScreenFreeze {
-            frozen: require_bool_arg(args, "frozen")?,
-        }),
-        "openscreen_set_freeze_shortcut" => Ok(BridgeCommand::SetFreezeShortcut {
-            shortcut: require_str_arg(args, "shortcut")?,
-        }),
-        "openscreen_set_safe_screen" => Ok(BridgeCommand::SetSafeScreen {
-            open: require_bool_arg(args, "open")?,
-        }),
+        "openscreen_status" => {
+            ensure_allowed_keys(args, &[])?;
+            Ok(BridgeCommand::Status)
+        }
+        "openscreen_list_detected_apps" => {
+            ensure_allowed_keys(args, &[])?;
+            Ok(BridgeCommand::ListDetectedApps)
+        }
+        "openscreen_set_live" => {
+            ensure_allowed_keys(args, &["live"])?;
+            Ok(BridgeCommand::SetLive {
+                live: require_bool_arg(args, "live")?,
+            })
+        }
+        "openscreen_set_panic_blackout" => {
+            ensure_allowed_keys(args, &["enabled"])?;
+            Ok(BridgeCommand::SetPanicBlackout {
+                enabled: require_bool_arg(args, "enabled")?,
+            })
+        }
+        "openscreen_set_capture_bypass" => {
+            ensure_allowed_keys(args, &["enabled"])?;
+            Ok(BridgeCommand::SetCaptureBypass {
+                enabled: require_bool_arg(args, "enabled")?,
+            })
+        }
+        "openscreen_set_freeze_enabled" => {
+            ensure_allowed_keys(args, &["enabled"])?;
+            Ok(BridgeCommand::SetFreezeEnabled {
+                enabled: require_bool_arg(args, "enabled")?,
+            })
+        }
+        "openscreen_set_screen_freeze" => {
+            ensure_allowed_keys(args, &["frozen"])?;
+            Ok(BridgeCommand::SetScreenFreeze {
+                frozen: require_bool_arg(args, "frozen")?,
+            })
+        }
+        "openscreen_set_freeze_shortcut" => {
+            ensure_allowed_keys(args, &["shortcut"])?;
+            Ok(BridgeCommand::SetFreezeShortcut {
+                shortcut: require_str_arg_bounded(args, "shortcut", 64)?,
+            })
+        }
+        "openscreen_set_safe_screen" => {
+            ensure_allowed_keys(args, &["open"])?;
+            Ok(BridgeCommand::SetSafeScreen {
+                open: require_bool_arg(args, "open")?,
+            })
+        }
         "openscreen_set_app_rule" => {
-            let target = require_str_arg(args, "target")?;
-            let mode_str = require_str_arg(args, "mode")?;
+            ensure_allowed_keys(args, &["target", "mode", "enabled", "match_type"])?;
+            let target = require_str_arg_bounded(args, "target", 128)?;
+            let mode_str = require_str_arg_bounded(args, "mode", 16)?;
             let mode = match mode_str.to_ascii_lowercase().as_str() {
                 "blur" => RedactionMode::Blur,
                 "cover" => RedactionMode::Cover,
@@ -699,6 +770,15 @@ pub(crate) fn parse_mcp_tool_command(name: &str, args: &Value) -> Result<BridgeC
                 },
                 Some(_) => return Err("Invalid parameter 'match_type'; expected string".into()),
             };
+            if match_type.as_deref() != Some("title") {
+                let stem = normalize_app_target_stem(&target);
+                if stem.is_empty() || is_unresolved_process_stem(&stem) {
+                    return Err(
+                        "Cannot create an app rule for an unresolved host process ('unknown' or 'applicationframehost')"
+                            .into(),
+                    );
+                }
+            }
             Ok(BridgeCommand::SetAppRule {
                 target,
                 mode,
@@ -827,9 +907,16 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             enabled,
             match_type,
         } => {
+            if target.chars().any(char::is_control) {
+                return err_json(
+                    "Target app or tab keyword must not contain control characters".into(),
+                );
+            }
             let trimmed = target.trim();
-            if trimmed.is_empty() {
-                return err_json("Target app or tab keyword cannot be empty".into());
+            if trimmed.is_empty() || trimmed.chars().count() > 128 {
+                return err_json(
+                    "Target app or tab keyword must be 1..=128 printable characters".into(),
+                );
             }
             let by_title = match_type
                 .as_deref()
@@ -838,20 +925,16 @@ fn dispatch_command(cmd: BridgeCommand, app: &AppHandle) -> BridgeResponse {
             let normalized = if by_title {
                 crate::models::normalized_title(&normalized_raw)
             } else {
-                let stem = normalized_raw
-                    .strip_suffix(".root.exe")
-                    .or_else(|| normalized_raw.strip_suffix(".exe"))
-                    .or_else(|| normalized_raw.strip_suffix(".root"))
-                    .unwrap_or(&normalized_raw)
-                    .trim();
-                if stem == "cpthost" {
-                    "zoom".to_string()
-                } else {
-                    stem.to_string()
-                }
+                normalize_app_target_stem(trimmed)
             };
             if normalized.is_empty() {
                 return err_json("Target app or tab keyword cannot be empty".into());
+            }
+            if !by_title && is_unresolved_process_stem(&normalized) {
+                return err_json(
+                    "Cannot create an app rule for an unresolved host process ('unknown' or 'applicationframehost')"
+                        .into(),
+                );
             }
 
             let explicit_proc_target = !by_title
@@ -1245,5 +1328,51 @@ mod tests {
             res.is_err(),
             "/mcp must ALWAYS require a valid bridge token and never honor unauthenticated env bypass"
         );
+    }
+
+    #[test]
+    fn test_parse_mcp_tool_command_enforces_schema_bounds_and_rejects_unresolved_hosts() {
+        // Unknown extra keys violate `additionalProperties: false`
+        assert!(parse_mcp_tool_command("openscreen_status", &json!({"unexpected": true})).is_err());
+        assert!(
+            parse_mcp_tool_command("openscreen_set_live", &json!({"live": true, "extra": 1}))
+                .is_err()
+        );
+
+        // Control characters or oversized strings must be rejected
+        assert!(parse_mcp_tool_command(
+            "openscreen_set_app_rule",
+            &json!({"target": "whatsapp\n", "mode": "hide", "enabled": true})
+        )
+        .is_err());
+        assert!(parse_mcp_tool_command(
+            "openscreen_set_app_rule",
+            &json!({"target": "a".repeat(200), "mode": "hide", "enabled": true})
+        )
+        .is_err());
+
+        // Unresolved process identities must never be accepted as App targets
+        for bad_target in [
+            "unknown",
+            "unknown.exe",
+            "ApplicationFrameHost",
+            "ApplicationFrameHost.exe",
+        ] {
+            assert!(
+                parse_mcp_tool_command(
+                    "openscreen_set_app_rule",
+                    &json!({"target": bad_target, "mode": "blur", "enabled": false})
+                )
+                .is_err(),
+                "must reject unresolved host target {bad_target:?}"
+            );
+        }
+
+        // Legitimate title keyword mentioning "unknown" with explicit match_type="title" stays valid
+        assert!(parse_mcp_tool_command(
+            "openscreen_set_app_rule",
+            &json!({"target": "unknown", "mode": "blur", "enabled": true, "match_type": "title"})
+        )
+        .is_ok());
     }
 }

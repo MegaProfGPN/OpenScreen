@@ -403,11 +403,37 @@ where
             error: None,
         }),
         "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let Some(name) = params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32602,
+                        message: "Invalid params: 'name' must be a non-empty string".into(),
+                    }),
+                });
+            };
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32602,
+                            message: "Invalid params: 'arguments' must be a JSON object".into(),
+                        }),
+                    });
+                }
+            };
             let tool_result = match exec_tool(name, &args) {
                 Ok(val) => tool_ok(val),
                 Err(msg) => tool_err(msg),
@@ -689,6 +715,25 @@ mod tests {
                 tool["annotations"]["destructiveHint"].as_bool(),
                 Some(true),
                 "{sensitive} can weaken or disable active privacy protection and must declare destructiveHint=true"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tools_call_rejects_invalid_name_or_non_object_arguments_with_invalid_params() {
+        for bad_req in [
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"   "}}"#,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":123}}"#,
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"openscreen_status","arguments":[1,2]}}"#,
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"openscreen_status","arguments":"bad"}}"#,
+        ] {
+            let resp = handle_jsonrpc_with(bad_req, |_, _| Ok(json!({})))
+                .expect("invalid tools/call must respond");
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code),
+                Some(-32602),
+                "expected -32602 Invalid params for {bad_req}, got {resp:?}"
             );
         }
     }
