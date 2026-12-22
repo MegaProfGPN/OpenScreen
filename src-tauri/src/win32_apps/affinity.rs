@@ -87,6 +87,37 @@ pub fn get_window_physical_rect(_hwnd_raw: isize) -> Option<WindowRect> {
     None
 }
 
+/// Determines whether a `WS_EX_LAYERED` window sitting above `OpenScreen Safe Screen` should be
+/// treated as opaque for Hall-of-Mirrors occlusion subtraction.
+/// Non-Zoom windows must be strictly opaque (`alpha == 255`, no `LWA_COLORKEY`, known attributes)
+/// to match `enumerate.rs`; Zoom floating toolbars keep their `>= 80` alpha threshold so
+/// Hall-of-Mirrors cleanup never erases Zoom's own toolbar when Zoom protection is OFF.
+pub(super) fn layered_window_occludes_safe_screen(
+    is_zoom_win: bool,
+    attrs: Option<(u8, u32)>,
+) -> bool {
+    const LWA_COLORKEY_BIT: u32 = 0x0000_0001;
+    const LWA_ALPHA_BIT: u32 = 0x0000_0002;
+
+    if is_zoom_win {
+        return match attrs {
+            Some((alpha, flags)) if (flags & LWA_ALPHA_BIT) != 0 => alpha >= 80,
+            _ => true,
+        };
+    }
+
+    let Some((alpha, flags)) = attrs else {
+        return false;
+    };
+    if (flags & LWA_COLORKEY_BIT) != 0 {
+        return false;
+    }
+    if (flags & LWA_ALPHA_BIT) != 0 && super::layered_alpha(alpha) != super::LayerOpacity::Opaque {
+        return false;
+    }
+    true
+}
+
 /// Returns physical rectangles of all visible non-minimized top-level windows sitting ABOVE
 /// `target_hwnd` in Z-order (excluding `exclude_pid`). Used to check whether `OpenScreen Safe Screen`
 /// is actually visible on screen or buried behind another app (like Discord) so Hall-of-Mirrors
@@ -100,8 +131,7 @@ pub fn get_windows_above_hwnd(target_hwnd_raw: isize, exclude_pid: u32) -> Vec<W
     use windows::Win32::UI::WindowsAndMessaging::{
         GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect,
         GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_HWNDPREV,
-        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-        WS_EX_TRANSPARENT,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     let mut rects = Vec::new();
@@ -146,11 +176,11 @@ pub fn get_windows_above_hwnd(target_hwnd_raw: isize, exclude_pid: u32) -> Vec<W
             if (ex_style & WS_EX_LAYERED.0) != 0 {
                 let mut alpha: u8 = 255;
                 let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-                let min_alpha = if is_zoom_win { 80 } else { 240 };
-                if GetLayeredWindowAttributes(cur, None, Some(&mut alpha), Some(&mut flags)).is_ok()
-                    && (flags.0 & LWA_ALPHA.0) != 0
-                    && alpha < min_alpha
-                {
+                let attrs =
+                    GetLayeredWindowAttributes(cur, None, Some(&mut alpha), Some(&mut flags))
+                        .ok()
+                        .map(|()| (alpha, flags.0));
+                if !layered_window_occludes_safe_screen(is_zoom_win, attrs) {
                     continue;
                 }
             }

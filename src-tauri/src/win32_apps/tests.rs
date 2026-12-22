@@ -1112,3 +1112,36 @@ fn test_strict_taskbar_match_does_not_leak_substring_or_prefixed_apps() {
         &git_rule
     ));
 }
+
+#[test]
+fn test_layered_window_occludes_safe_screen_rejects_partial_alpha_and_colorkey() {
+    const LWA_COLORKEY_BIT: u32 = 0x0000_0001;
+    const LWA_ALPHA_BIT: u32 = 0x0000_0002;
+
+    // Non-Zoom layered window must be strictly opaque (alpha=255, no colorkey, known attrs)
+    assert!(super::affinity::layered_window_occludes_safe_screen(
+        false,
+        Some((255, LWA_ALPHA_BIT))
+    ));
+    assert!(!super::affinity::layered_window_occludes_safe_screen(
+        false,
+        Some((245, LWA_ALPHA_BIT))
+    ));
+    assert!(!super::affinity::layered_window_occludes_safe_screen(
+        false,
+        Some((255, LWA_ALPHA_BIT | LWA_COLORKEY_BIT))
+    ));
+    assert!(!super::affinity::layered_window_occludes_safe_screen(
+        false, None
+    ));
+
+    // Zoom floating toolbar preserves intentional >= 80 alpha threshold so it is not erased
+    assert!(super::affinity::layered_window_occludes_safe_screen(
+        true,
+        Some((200, LWA_ALPHA_BIT))
+    ));
+    assert!(!super::affinity::layered_window_occludes_safe_screen(
+        true,
+        Some((40, LWA_ALPHA_BIT))
+    ));
+}
