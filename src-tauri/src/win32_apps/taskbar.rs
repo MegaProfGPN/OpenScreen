@@ -245,6 +245,48 @@ fn is_generic_taskbar_stopword(s: &str) -> bool {
     )
 }
 
+fn taskbar_haystack_matches_keyword_strict(
+    name_spaces: &str,
+    name_compact: &str,
+    automation_id: &str,
+    keyword: &str,
+) -> bool {
+    let kw_spaces = normalize_taskbar_spaces(keyword);
+    if kw_spaces.chars().count() < 2 {
+        return false;
+    }
+    // 1. Exact normalized taskbar button label (after stripping " - N running window(s)"):
+    //    prevents substring leaks like "code" matching "Passcode Vault" or "Code-Private".
+    if !name_spaces.is_empty() && name_spaces == kw_spaces {
+        return true;
+    }
+    let kw_compact = normalize_taskbar_compact(keyword);
+    if kw_compact.chars().count() >= 4 && !name_compact.is_empty() && name_compact == kw_compact {
+        return true;
+    }
+
+    // 2. Exact executable basename match inside `Appid: ...\Foo.exe` for Win32 taskbar pins/apps
+    //    whose visible label differs from the executable stem.
+    let id_trimmed = automation_id.trim();
+    let id_body = id_trimmed
+        .strip_prefix("Appid:")
+        .or_else(|| id_trimmed.strip_prefix("appid:"))
+        .unwrap_or(id_trimmed)
+        .trim();
+    if let Some(exe_name) = id_body.rsplit(['\\', '/']).next() {
+        let exe_lower = exe_name.trim().to_lowercase();
+        if exe_lower.ends_with(".exe") {
+            let exe_stem = stem_from_process(&exe_lower);
+            if !exe_stem.is_empty()
+                && (exe_stem == kw_spaces || normalize_taskbar_spaces(&exe_stem) == kw_spaces)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn taskbar_haystack_matches_keyword(
     name_lower: &str,
     id_lower: &str,
@@ -452,6 +494,17 @@ fn taskbar_button_matches_rule_inner(
                 }
             }
         }
+    }
+
+    if !allow_title_heuristics {
+        return proc_keywords.iter().any(|kw| {
+            taskbar_haystack_matches_keyword_strict(
+                &name_spaces,
+                &name_compact,
+                &button.automation_id,
+                kw,
+            )
+        });
     }
 
     proc_keywords.iter().any(|kw| {

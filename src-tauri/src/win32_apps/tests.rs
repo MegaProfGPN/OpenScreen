@@ -1025,3 +1025,90 @@ fn only_fully_opaque_layers_can_occlude() {
     }
     assert_eq!(layered_alpha(255), LayerOpacity::Opaque);
 }
+
+#[test]
+fn test_strict_taskbar_match_does_not_leak_substring_or_prefixed_apps() {
+    let code_rule = ProtectionRule {
+        id: "app-code".into(),
+        name: "VS Code".into(),
+        short_name: "VS Code".into(),
+        source_label: "Code.exe".into(),
+        match_process: Some("code".into()),
+        match_title_contains: None,
+        match_any: false,
+        category: crate::models::RuleCategory::App,
+        icon_key: "code".into(),
+        enabled: true,
+        allowlisted: true,
+        mode: RedactionMode::Hide,
+        pinned: false,
+    };
+
+    let make_btn = |name: &str, automation_id: &str| TaskbarAppButton {
+        name: name.into(),
+        automation_id: automation_id.into(),
+        rect: WindowRect {
+            x: 700,
+            y: 1152,
+            width: 44,
+            height: 48,
+        },
+        is_app: true,
+    };
+
+    // Real allowlisted VS Code taskbar buttons MUST match
+    assert!(taskbar_button_matches_rule_strict(
+        &make_btn(
+            "Visual Studio Code - 2 running windows",
+            "Appid: Microsoft.VisualStudioCode"
+        ),
+        &code_rule
+    ));
+    assert!(taskbar_button_matches_rule_strict(
+        &make_btn(
+            "Editor",
+            r"Appid: C:\Users\Dev\AppData\Local\Programs\Microsoft VS Code\Code.exe"
+        ),
+        &code_rule
+    ));
+
+    // Unrelated private apps containing "code" as substring or prefix MUST NOT leak on taskbar
+    for (name, aid) in [
+        (
+            "Passcode Vault - 1 running window",
+            "Appid: com.example.passcode",
+        ),
+        ("Barcode Wallet", "Appid: BarcodeWallet"),
+        (
+            "Code-Private - 1 running window",
+            r"Appid: C:\Apps\Code-private.exe",
+        ),
+        ("Decoder Pro", "Appid: DecoderPro"),
+    ] {
+        assert!(
+            !taskbar_button_matches_rule_strict(&make_btn(name, aid), &code_rule),
+            "Allowlisting Code.exe must not expose private taskbar icon {name:?} ({aid:?})"
+        );
+    }
+
+    // Short process stems like Git.exe must not leak "Digital Bank"
+    let git_rule = ProtectionRule {
+        id: "app-git".into(),
+        name: "Git".into(),
+        short_name: "Git".into(),
+        source_label: "git.exe".into(),
+        match_process: Some("git".into()),
+        match_title_contains: None,
+        match_any: false,
+        category: crate::models::RuleCategory::App,
+        icon_key: "appWindow".into(),
+        enabled: true,
+        allowlisted: true,
+        mode: RedactionMode::Hide,
+        pinned: false,
+    };
+    assert!(!taskbar_button_matches_rule_strict(
+        &make_btn("Digital Bank - 1 running window", "Appid: DigitalBank"),
+        &git_rule
+    ));
+}
