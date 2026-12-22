@@ -1,20 +1,20 @@
 # Contributing to OpenScreen
 
-Terima kasih telah tertarik berkontribusi ke **OpenScreen**. Semua kontribusi harus mempertahankan jaminan privasi utama proyek: **offline-first, local-only, zero telemetry, zero DLL injection, dan fail-closed privacy logic**.
+Thank you for your interest in contributing to **OpenScreen**. All contributions must preserve the project's core privacy guarantees: **offline-first, local-only processing, zero telemetry, zero DLL injection, and fail-closed privacy logic**.
 
-## Alur Pengembangan
+## Development Workflow
 
-1. Fork atau buat branch baru dari `main`.
-2. Ikuti alur **TDD (Red → Green → Refactor)** untuk setiap perbaikan logika privasi, capture, state, atau bridge:
-   - Tulis tes regresi yang gagal terlebih dahulu di `src-tauri/src/capture/review_tests.rs`, `src-tauri/src/win32_apps/tests.rs`, `src-tauri/src/persistence.rs`, `src-tauri/src/lib.rs`, atau `tests/openscreen-review.test.mjs`.
-   - Implementasikan perbaikan minimal dan bersih.
-   - Verifikasi kesetaraan logika antara Rust (`models.rs`, `capture/pipeline.rs`) dan TypeScript (`src/lib/openscreen-bridge.ts`).
-3. Gunakan bahasa Inggris untuk source code dan komentar kode.
-4. Untuk perubahan UI, gunakan komponen Wingo UI / Tailwind CSS v4 yang sudah ada dan ikon dari `src/components/TablerIcon.tsx` (`@tabler/icons-react`).
+1. Fork the repository or create a feature branch from `main`.
+2. Follow **TDD (Red → Green → Refactor)** for any change affecting privacy logic, capture/rendering, state transitions, persistence, or IPC/MCP bridges:
+   - Write a failing regression test first in `src-tauri/src/capture/review_tests.rs`, `src-tauri/src/win32_apps/tests.rs`, `src-tauri/src/persistence.rs`, `src-tauri/src/lib.rs`, or `tests/openscreen-review.test.mjs`.
+   - Implement the minimal, clean fix.
+   - Verify rule-matching parity between Rust (`src-tauri/src/models.rs`, `src-tauri/src/capture/pipeline.rs`) and TypeScript (`src/lib/openscreen-bridge.ts`).
+3. Write all source code and code comments in English.
+4. For UI changes, use the existing Wingo UI / Tailwind CSS v4 components and register icons in `src/components/TablerIcon.tsx` (`@tabler/icons-react`).
 
-## Gerbang Verifikasi Wajib Sebelum PR
+## Required Pre-PR Verification Gates
 
-Jalankan seluruh perintah berikut dari root repository di Windows dan pastikan semuanya keluar dengan kode `0`:
+Run all commands below from the repository root on Windows and ensure every command exits with code `0`:
 
 ```powershell
 npm.cmd ci
@@ -27,8 +27,8 @@ cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D w
 git diff --check
 ```
 
-## Kebijakan Data & Pengujian
+## Privacy & Testing Policy
 
-- Gunakan selalu **fixture sintetis** (warna/piksel buatan, judul dummy seperti `"Private"` / `"Notes"`) di dalam unit test, screenshot, dan laporan bug.
-- **Jangan pernah** menyertakan screenshot layar pribadi nyata, judul dokumen pribadi, atau isi `%LOCALAPPDATA%/com.openscreen.privacy/bridge.token` di commit, issue, atau PR.
-- Untuk verifikasi manual pada monitor fisik, ikuti skenario `M1`–`M10` di [test-plan.md](test-plan.md).
+- Always use **synthetic fixtures** (synthetic BGRA pixel buffers and dummy window titles such as `"Private"` or `"Notes"`) in unit tests, screenshots, and bug reports.
+- **Never** include real screen captures, personal document titles, or the contents of `%LOCALAPPDATA%/com.openscreen.privacy/bridge.token` in commits, issues, or pull requests.
+- For manual verification on a physical monitor, follow scenarios `M1`–`M10` in [test-plan.md](test-plan.md).
