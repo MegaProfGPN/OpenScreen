@@ -346,4 +346,25 @@ mod tests {
         assert!(dx >= 2000);
         assert_eq!(dy, 0);
     }
+
+    #[test]
+    fn test_initial_client_size_stays_compact_on_laptop_displays() {
+        assert_eq!(
+            super::lifecycle::compute_initial_client_size(1920, 1200),
+            (1280, 800)
+        );
+        assert_eq!(
+            super::lifecycle::compute_initial_client_size(1920, 1080),
+            (1280, 720)
+        );
+        let (sw, sh) = super::lifecycle::compute_initial_client_size(1366, 768);
+        assert!(
+            sw < 1000 && sh < 600,
+            "small laptop must stay compact: {sw}x{sh}"
+        );
+        assert_eq!(
+            super::lifecycle::compute_initial_client_size(3840, 2160),
+            (1280, 720)
+        );
+    }
 }

@@ -258,24 +258,31 @@ pub fn open_or_focus(
     Ok(true)
 }
 
+pub(super) fn compute_initial_client_size(phys_w: i32, phys_h: i32) -> (i32, i32) {
+    if phys_w <= 0 || phys_h <= 0 {
+        return (1120, 630);
+    }
+    // Keep the initial Safe Screen window compact (~67% of the display, max 1280px wide) so it
+    // never fills the laptop screen, while D3D11 SwapChain & capture remain sharp Full HD 1920px.
+    let target_w = (((phys_w as f32) * 0.67).round() as i32)
+        .clamp(640, 1280)
+        .min(phys_w);
+    let target_h = ((phys_h as f32) * (target_w as f32 / phys_w as f32))
+        .round()
+        .clamp(360.0, 900.0) as i32;
+    (target_w, target_h)
+}
+
 unsafe fn initial_client_size() -> (i32, i32) {
     let screen_dc = GetDC(None);
     if screen_dc.is_invalid() {
-        return (1280, 720);
+        return (1120, 630);
     }
     let pw = GetDeviceCaps(screen_dc, DESKTOPHORZRES);
     let ph = GetDeviceCaps(screen_dc, DESKTOPVERTRES);
     let _ = ReleaseDC(None, screen_dc);
 
-    if pw > 0 && ph > 0 {
-        let target_w = (crate::capture::MAX_CAPTURE_WIDTH as i32).min(pw);
-        let target_h = ((ph as f32) * (target_w as f32 / pw as f32))
-            .round()
-            .clamp(480.0, ph.min(1200) as f32) as i32;
-        (target_w, target_h)
-    } else {
-        (1920, 1080)
-    }
+    compute_initial_client_size(pw, ph)
 }
 
 fn run_window_thread(handle: Arc<SafeScreenHandle>, app: AppHandle, gen: u64, background: bool) {
